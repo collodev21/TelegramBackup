@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -11,7 +14,7 @@ permissions:
 
 jobs:
   build-windows-exe:
-    name: Build TelegramBackup.exe
+    name: Test & Build TelegramBackup.exe
     runs-on: windows-latest
     timeout-minutes: 20
 
@@ -37,19 +40,29 @@ jobs:
         run: |
           python -m py_compile telegram_backup_v3.py drive_backup.py bandwidth.py
 
+      - name: Run core tests
+        shell: pwsh
+        run: |
+          python tests/test_core.py
+
       - name: Build one-file Windows executable
         shell: pwsh
         run: |
           python -m PyInstaller --noconfirm --clean --onefile --windowed `
             --name TelegramBackup `
+            --icon=assets/app_icon.ico `
+            --add-data "assets/app_icon.ico;assets" `
+            --hidden-import=bandwidth `
+            --hidden-import=drive_backup `
             --hidden-import=telegram `
+            --hidden-import=httpx `
             --hidden-import=watchdog.observers `
             --hidden-import=pystray._win32 `
             --collect-all telegram `
+            --collect-all httpx `
             --collect-all watchdog `
             --collect-all pystray `
             --collect-all PIL `
-            --hidden-import=drive_backup `
             --collect-all googleapiclient `
             --collect-all google_auth_oauthlib `
             telegram_backup_v3.py

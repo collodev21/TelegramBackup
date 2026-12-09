@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.0] — 2026-12-09
+
+### Added
+- **Modern big-button UI**: Single-sidebar navigation (removed duplicate top tab bar), live upload progress bar on Dashboard & Activity views, Windows Per-Monitor High-DPI awareness, scrollable Settings / Backup Sources / File Filters pages, refined Dark & Light themes, and custom multi-resolution `assets/app_icon.ico` bundled in the Windows EXE and system tray.
+- **Smart Ignore & advanced file filtering**: Auto-skips `~$*`, `*.tmp`, `*.part`, `*.crdownload`, `Thumbs.db`, `desktop.ini`, and `.DS_Store`, plus custom glob patterns, min/max file size bounds, atomic `on_moved` save detection, and optional `on_modified` watching.
+- **Quick Upload File**: One-click button on the Dashboard to immediately upload any selected file(s) to all active destinations.
+- **Per-folder controls**: Individual Pause/Resume, Open in Explorer, and async Scan buttons for every watched folder.
+- **Quiet Hours schedule**: Automatically pauses and resumes uploads during configurable daytime or overnight schedules without overriding manual pause.
+- **Inline Telegram credentials in Settings**: Edit Bot Token (with Show/Hide toggle) and Chat ID, test live connection, and reconnect directly from Settings.
+- **Retry All Failed**, **CSV stats export**, **Export/Import JSON config**, and **working Start Minimized** (tray or taskbar + `--minimized` CLI flag).
+
+### Performance
+- Async iterative `os.scandir()` file counting and Upload Existing / folder scans (no UI freezes on 100k+ files).
+- Persistent Telegram `HTTPXRequest` connection pooling (`async with Bot(...)`).
+- Live streaming Telegram progress and speed telemetry via `ThrottledReader`.
+- Adaptive Google Drive resumable chunk sizes: 4 MB when unlimited, scaling smoothly down to multiples of 256 KB under bandwidth limits.
+- Atomic (`os.replace`) debounced history writes for both Telegram and Google Drive, plus atomic config & stats saves.
+- HTML-escaped Telegram captions (`parse_mode="HTML"`) preventing formatting crashes on filenames with `_`, `*`, `<`, `>`, or `&`.
+
+### Fixed
+- Initialized missing `DriveUploader.on_speed` callback (preventing `AttributeError` during Google Drive uploads).
+
+### Compatibility
+- 100% backward compatible with existing `.tgbackup_v3_config.json`, `.tgbackup_v3_history.json`, `.tgbackup_v3_drive_token.json`, `.tgbackup_v3_drive_history.json`, and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v4.0.1] — 2026-09-29
 
 ### Fixed

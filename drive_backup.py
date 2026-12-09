@@ -1,10 +1,18 @@
-"""Optional Google Drive backup support for TelegramBackup.
+"""Optional Google Drive backup support for TelegramBackup v5.
 
 The module keeps Google dependencies optional so Telegram-only users can run the
 application without configuring Google Drive. OAuth credentials and tokens stay
 on the local Windows machine and are never written to the repository.
+
+v5.0 improvements:
+  - Fixed missing ``DriveUploader.on_speed`` callback initialization.
+  - Adaptive resumable chunk sizing: 4 MB when unlimited, scaled down to
+    multiples of 256 KB when a bandwidth cap is active.
+  - Atomic debounced history writes to ``.tgbackup_v3_drive_history.json``
+    (100% backward-compatible file path and JSON format).
 """
 
+import json
 import mimetypes
 import os
 import queue
@@ -17,6 +25,9 @@ from bandwidth import BandwidthLimiter
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 DRIVE_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".tgbackup_v3_drive_token.json")
 DRIVE_HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tgbackup_v3_drive_history.json")
+
+MIN_DRIVE_CHUNK = 256 * 1024        # 256 KB (Drive resumable upload quantum)
+UNLIMITED_DRIVE_CHUNK = 4 * 1024 * 1024  # 4 MB when unlimited
 
 _IMPORT_ERROR = None
 try:
@@ -39,21 +50,55 @@ def drive_install_hint():
     return "Install Google Drive support with: pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib"
 
 
-def _load_history():
+def choose_drive_chunk_size(limiter=None) -> int:
+    """Choose an optimal Drive resumable chunk size (multiple of 256 KB).
+
+    Uses 4 MB when unlimited so large files saturate broadband connections with
+    minimal HTTP round-trips; scales down smoothly when a bandwidth limit is set
+    so the shared token bucket controls rate accurately.
+    """
+    limit = int(getattr(limiter, "limit", 0) or 0) if limiter is not None else 0
+    if limit <= 0:
+        return UNLIMITED_DRIVE_CHUNK
+    units = max(1, min(UNLIMITED_DRIVE_CHUNK // MIN_DRIVE_CHUNK, limit // MIN_DRIVE_CHUNK))
+    return units * MIN_DRIVE_CHUNK
+
+
+def _atomic_write_json(path, payload):
+    """Write JSON atomically via temp file + fsync + os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
-        if os.path.exists(DRIVE_HISTORY_FILE):
-            import json
-            with open(DRIVE_HISTORY_FILE, encoding="utf-8") as handle:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _load_history(path=DRIVE_HISTORY_FILE):
+    try:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
                 return set(json.load(handle))
     except Exception:
         pass
     return set()
 
 
-def _save_history(values):
-    import json
-    with open(DRIVE_HISTORY_FILE, "w", encoding="utf-8") as handle:
-        json.dump(sorted(values), handle, indent=2)
+def _save_history(values, path=DRIVE_HISTORY_FILE):
+    _atomic_write_json(path, sorted(values))
 
 
 class GoogleDriveClient:
@@ -86,8 +131,11 @@ class GoogleDriveClient:
         token_dir = os.path.dirname(self.token_path)
         if token_dir:
             os.makedirs(token_dir, exist_ok=True)
-        with open(self.token_path, "w", encoding="utf-8") as handle:
+        tmp_token = f"{self.token_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp_token, "w", encoding="utf-8") as handle:
             handle.write(creds.to_json())
+            handle.flush()
+        os.replace(tmp_token, self.token_path)
 
         self.service = build("drive", "v3", credentials=creds, cache_discovery=False)
         return self.service
@@ -124,13 +172,12 @@ class GoogleDriveClient:
         if folder_id and folder_id.strip():
             metadata["parents"] = [folder_id.strip()]
         mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        chunksize = choose_drive_chunk_size(limiter)
         media = MediaFileUpload(
             str(path),
             mimetype=mime_type,
             resumable=True,
-            # Smaller resumable chunks let the shared limiter control the
-            # actual transfer rate instead of delaying completed files.
-            chunksize=256 * 1024,
+            chunksize=chunksize,
         )
         request = service.files().create(
             body=metadata,
@@ -142,10 +189,8 @@ class GoogleDriveClient:
         last_time = time.monotonic()
         total_size = max(1, path.stat().st_size)
         while response is None:
-            # ``next_chunk`` sends the next resumable chunk. Charge the shared
-            # budget before sending it so Telegram and Drive share one limit.
             sent_before = int(getattr(media, "_progress", 0) or 0)
-            planned = min(256 * 1024, max(0, total_size - sent_before))
+            planned = min(chunksize, max(0, total_size - sent_before))
             if limiter and planned and not limiter.acquire(planned, cancel_event):
                 raise RuntimeError("Upload paused or stopped")
             status, response = request.next_chunk()
@@ -158,27 +203,40 @@ class GoogleDriveClient:
                 if speed_cb and now > last_time:
                     speed_cb(max(0, current_bytes - last_bytes) / (now - last_time))
                 last_bytes, last_time = current_bytes, now
+        if progress_cb:
+            progress_cb(1.0)
+        now = time.monotonic()
+        if speed_cb and now > last_time and total_size > last_bytes:
+            speed_cb((total_size - last_bytes) / max(0.05, now - last_time))
         return response
 
 
 class DriveUploader(threading.Thread):
     """Background queue that uploads new files to Google Drive."""
 
-    def __init__(self, client, folder_id, callbacks, limiter=None, cancel_event=None):
+    HISTORY_DEBOUNCE_SECONDS = 3.0
+
+    def __init__(self, client, folder_id, callbacks, limiter=None, cancel_event=None,
+                 history_path=DRIVE_HISTORY_FILE):
         super().__init__(daemon=True)
         self.client = client
-        self.folder_id = folder_id.strip()
+        self.folder_id = (folder_id or "").strip()
         self.on_log = callbacks["log"]
         self.on_stat = callbacks["stat"]
         self.on_success = callbacks["success"]
         self.on_skip = callbacks["skip"]
+        self.on_speed = callbacks.get("speed", lambda *args, **kwargs: None)
         self.on_item = callbacks.get("item", lambda *args, **kwargs: None)
         self.is_cancelled = callbacks.get("is_cancelled", lambda path: False)
         self.is_online = callbacks.get("is_online", lambda: True)
         self.limiter = limiter or BandwidthLimiter()
         self.cancel_event = cancel_event or threading.Event()
         self.queue = queue.Queue()
-        self.uploaded = _load_history()
+        self.history_path = history_path
+        self.uploaded = _load_history(self.history_path)
+        self._history_lock = threading.Lock()
+        self._history_dirty = False
+        self._last_history_flush = time.monotonic()
         self.active = True
         self.max_retries = 4
 
@@ -186,10 +244,27 @@ class DriveUploader(threading.Thread):
         self.on_item(path, "Google Drive", "Waiting", 0.0, 0)
         self.queue.put(path)
 
+    def _flush_history(self, force=False):
+        with self._history_lock:
+            if not self._history_dirty:
+                return
+            now = time.monotonic()
+            if not force and (now - self._last_history_flush) < self.HISTORY_DEBOUNCE_SECONDS:
+                return
+            snapshot = set(self.uploaded)
+            self._history_dirty = False
+            self._last_history_flush = now
+        try:
+            _save_history(snapshot, self.history_path)
+        except OSError:
+            with self._history_lock:
+                self._history_dirty = True
+
     def stop(self):
         self.active = False
         self.cancel_event.set()
         self.limiter.set_paused(False)
+        self._flush_history(force=True)
 
     def run(self):
         try:
@@ -200,85 +275,97 @@ class DriveUploader(threading.Thread):
             self.active = False
             return
 
-        while self.active:
-            try:
-                path = self.queue.get(timeout=0.4)
-            except queue.Empty:
-                continue
-            if self.is_cancelled(path):
-                self.on_item(path, "Google Drive", "Removed", 0.0, 0)
-                continue
-            if not os.path.exists(path):
-                self.on_log(f"⚠  Drive source gone: {os.path.basename(path)}", "warn")
-                self.on_skip("error")
-                continue
-            try:
-                size = os.path.getsize(path)
-                if size == 0:
-                    self.on_log(f"⚠  Drive skipped empty file: {os.path.basename(path)}", "warn")
+        try:
+            while self.active:
+                try:
+                    path = self.queue.get(timeout=0.4)
+                except queue.Empty:
+                    self._flush_history(force=False)
+                    continue
+                if self.is_cancelled(path):
+                    self.on_item(path, "Google Drive", "Removed", 0.0, 0)
+                    continue
+                if not os.path.exists(path):
+                    self.on_log(f"⚠  Drive source gone: {os.path.basename(path)}", "warn")
                     self.on_skip("error")
                     continue
-                key = f"{path}::{os.path.getmtime(path)}::{size}"
-                if key in self.uploaded:
-                    self.on_log(f"⏭  Drive duplicate: {os.path.basename(path)}", "sub")
-                    self.on_skip("dup")
-                    continue
+                try:
+                    size = os.path.getsize(path)
+                    if size == 0:
+                        self.on_log(f"⚠  Drive skipped empty file: {os.path.basename(path)}", "warn")
+                        self.on_skip("error")
+                        continue
+                    key = f"{path}::{os.path.getmtime(path)}::{size}"
+                    if key in self.uploaded:
+                        self.on_log(f"⏭  Drive duplicate: {os.path.basename(path)}", "sub")
+                        self.on_item(path, "Google Drive", "Duplicate", 1.0, 0)
+                        self.on_skip("dup")
+                        continue
 
-                self.on_item(path, "Google Drive", "Uploading", 0.0, 0)
-                while self.active and not self.is_online():
-                    self.on_item(path, "Google Drive", "Paused", 0.0, 0)
-                    self.on_stat("Offline — waiting for internet connection")
-                    time.sleep(5)
-                if not self.active: break
-                self.on_stat(f"Drive: {os.path.basename(path)}…")
-                success = False
-                for attempt in range(1, self.max_retries + 1):
+                    self.on_item(path, "Google Drive", "Uploading", 0.0, 0)
+                    while self.active and not self.is_online():
+                        self.on_item(path, "Google Drive", "Paused", 0.0, 0)
+                        self.on_stat("Offline — waiting for internet connection")
+                        time.sleep(5)
                     if not self.active:
                         break
-                    try:
-                        self.on_item(path, "Google Drive", "Uploading", 0.0, attempt - 1)
-                        self.client.upload_file(
-                            path,
-                            self.folder_id,
-                            progress_cb=lambda pct: (
-                                self.on_stat(f"Drive {pct * 100:.0f}%: {os.path.basename(path)}"),
-                                self.on_item(path, "Google Drive", "Uploading", pct, attempt - 1),
-                            ),
-                            limiter=self.limiter,
-                            cancel_event=self.cancel_event,
-                            speed_cb=self.on_speed,
-                        )
-                        self.uploaded.add(key)
-                        _save_history(self.uploaded)
-                        self.on_log(f"☁  ✅  {os.path.basename(path)}", "done")
-                        self.on_success(1)
-                        self.on_item(path, "Google Drive", "Completed", 1.0, attempt - 1)
-                        success = True
-                        break
-                    except Exception as exc:
-                        if attempt >= self.max_retries:
-                            self.on_log(
-                                f"❌  Drive upload failed: {os.path.basename(path)} — {exc}",
-                                "err",
+                    self.on_stat(f"Drive: {os.path.basename(path)}…")
+                    success = False
+                    for attempt in range(1, self.max_retries + 1):
+                        if not self.active:
+                            break
+                        try:
+                            self.on_item(path, "Google Drive", "Uploading", 0.0, attempt - 1)
+                            self.client.upload_file(
+                                path,
+                                self.folder_id,
+                                progress_cb=lambda pct, p=path, a=attempt: (
+                                    self.on_stat(f"Drive {pct * 100:.0f}%: {os.path.basename(p)}"),
+                                    self.on_item(p, "Google Drive", "Uploading", pct, a - 1),
+                                ),
+                                limiter=self.limiter,
+                                cancel_event=self.cancel_event,
+                                speed_cb=self.on_speed,
                             )
-                        else:
-                            self.on_log(
-                                f"⚠  Drive retry {attempt}/{self.max_retries}: {exc}",
-                                "warn",
-                            )
-                            self.on_item(path, "Google Drive", "Retrying", 0.0, attempt)
-                            time.sleep(2 ** attempt)
-                if not success and self.active:
-                    self.on_item(path, "Google Drive", "Error", 0.0, self.max_retries)
+                            with self._history_lock:
+                                self.uploaded.add(key)
+                                self._history_dirty = True
+                            self._flush_history(force=False)
+                            self.on_log(f"☁  ✅  {os.path.basename(path)}", "done")
+                            self.on_success(1)
+                            self.on_item(path, "Google Drive", "Completed", 1.0, attempt - 1)
+                            success = True
+                            break
+                        except Exception as exc:
+                            if attempt >= self.max_retries:
+                                self.on_log(
+                                    f"❌  Drive upload failed: {os.path.basename(path)} — {exc}",
+                                    "err",
+                                )
+                            else:
+                                self.on_log(
+                                    f"⚠  Drive retry {attempt}/{self.max_retries}: {exc}",
+                                    "warn",
+                                )
+                                self.on_item(path, "Google Drive", "Retrying", 0.0, attempt)
+                                time.sleep(2 ** attempt)
+                    if not success and self.active:
+                        self.on_item(path, "Google Drive", "Error", 0.0, self.max_retries)
+                        self.on_skip("error")
+                    self.on_stat("Watching…")
+                except Exception as exc:
+                    self.on_log(f"❌  Drive worker error: {exc}", "err")
                     self.on_skip("error")
-                self.on_stat("Watching…")
-            except Exception as exc:
-                self.on_log(f"❌  Drive worker error: {exc}", "err")
-                self.on_skip("error")
+        finally:
+            self._flush_history(force=True)
 
 
 __all__ = [
     "DRIVE_TOKEN_FILE",
+    "DRIVE_HISTORY_FILE",
+    "MIN_DRIVE_CHUNK",
+    "UNLIMITED_DRIVE_CHUNK",
+    "choose_drive_chunk_size",
     "GoogleDriveClient",
     "DriveUploader",
     "drive_available",
