@@ -1,16 +1,40 @@
+import csv
 import io
+import json
 import os
 import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bandwidth import BandwidthLimiter, ThrottledReader
+from drive_backup import (
+    MIN_DRIVE_CHUNK,
+    UNLIMITED_DRIVE_CHUNK,
+    DriveUploader,
+    choose_drive_chunk_size,
+)
 from telegram import InputFile
-from telegram_backup_v3 import FolderWatcher, format_limit, parse_limit
+from telegram_backup_v3 import (
+    FileFilter,
+    FolderWatcher,
+    HistoryStore,
+    StatsManager,
+    build_telegram_caption,
+    count_files,
+    export_config_file,
+    export_stats_csv,
+    format_limit,
+    import_config_file,
+    is_in_quiet_hours,
+    iter_files_scandir,
+    matches_ignore_patterns,
+    parse_limit,
+)
 
 
 class Sink:
@@ -23,40 +47,212 @@ class Sink:
         self.event.set()
 
 
-def test_bandwidth_and_parsing():
+def test_bandwidth_and_streaming_progress():
     assert parse_limit("500 KB/s") == 500 * 1024
     assert parse_limit("2 MB/s") == 2 * 1024 * 1024
     assert format_limit(0) == "Unlimited"
+
+    payload = b"x" * (600 * 1024)
+    progress_events = []
+    speed_events = []
     with tempfile.NamedTemporaryFile(delete=False) as handle:
-        handle.write(b"x" * 128 * 1024)
+        handle.write(payload)
         path = handle.name
     try:
-        limiter = BandwidthLimiter(128 * 1024)
+        limiter = BandwidthLimiter(0)
         with open(path, "rb") as raw:
-            reader = ThrottledReader(raw, limiter, threading.Event())
-            assert len(reader.read()) == 128 * 1024
-        stream = ThrottledReader(io.BytesIO(b"abc"), BandwidthLimiter(128 * 1024), threading.Event())
+            reader = ThrottledReader(
+                raw,
+                limiter,
+                threading.Event(),
+                total_size=len(payload),
+                progress_cb=progress_events.append,
+                speed_cb=speed_events.append,
+                report_interval=0.05,
+            )
+            chunks = []
+            while True:
+                data = reader.read(128 * 1024)
+                if not data:
+                    break
+                chunks.append(data)
+            assert b"".join(chunks) == payload
+            assert reader.bytes_read == len(payload)
+            assert progress_events and progress_events[-1] == 1.0
+            assert speed_events
+
+        stream = ThrottledReader(
+            io.BytesIO(b"abc"),
+            BandwidthLimiter(128 * 1024),
+            threading.Event(),
+            total_size=3,
+        )
         upload_file = InputFile(stream, filename="sample.bin", read_file_handle=False)
         assert upload_file.filename == "sample.bin"
     finally:
         os.unlink(path)
 
 
-def test_file_stability_queueing():
+def test_drive_uploader_on_speed_fix_and_adaptive_chunks():
+    # Adaptive chunks: 4 MB unlimited, 256 KB minimum, multiples of 256 KB when capped
+    assert choose_drive_chunk_size(None) == UNLIMITED_DRIVE_CHUNK
+    assert choose_drive_chunk_size(BandwidthLimiter(0)) == UNLIMITED_DRIVE_CHUNK
+    assert choose_drive_chunk_size(BandwidthLimiter(128 * 1024)) == MIN_DRIVE_CHUNK
+    assert choose_drive_chunk_size(BandwidthLimiter(1024 * 1024)) == 1024 * 1024
+    assert choose_drive_chunk_size(BandwidthLimiter(10 * 1024 * 1024)) == UNLIMITED_DRIVE_CHUNK
+
+    # Verify DriveUploader initializes on_speed safely even when omitted from callbacks
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "drive_hist.json")
+        base_cbs = {
+            "log": lambda *a, **k: None,
+            "stat": lambda *a, **k: None,
+            "success": lambda *a, **k: None,
+            "skip": lambda *a, **k: None,
+        }
+        du_default = DriveUploader(None, "", base_cbs, history_path=hist_path)
+        assert callable(du_default.on_speed)
+        du_default.on_speed(12345.0)  # must not raise
+
+        seen = []
+        du_custom = DriveUploader(None, "", {**base_cbs, "speed": seen.append}, history_path=hist_path)
+        du_custom.on_speed(42.0)
+        assert seen == [42.0]
+
+
+def test_smart_ignore_size_and_watcher_events():
+    # Smart Ignore defaults
+    assert matches_ignore_patterns(r"C:\docs\~$Budget.xlsx", smart_ignore=True)
+    assert matches_ignore_patterns("download.tmp", smart_ignore=True)
+    assert matches_ignore_patterns("video.part", smart_ignore=True)
+    assert matches_ignore_patterns("installer.crdownload", smart_ignore=True)
+    assert matches_ignore_patterns("Thumbs.db", smart_ignore=True)
+    assert not matches_ignore_patterns("report.pdf", smart_ignore=True)
+
+    # Custom patterns
+    assert matches_ignore_patterns("debug.log", smart_ignore=False, custom_patterns=["*.log", "*.bak"])
+    assert not matches_ignore_patterns("notes.txt", smart_ignore=False, custom_patterns=["*.log", "*.bak"])
+
     sink = Sink()
     with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / "growing.bin"
-        watcher = FolderWatcher([sink], [], lambda *_: None, True, 0.2)
-        path.write_bytes(b"first")
-        watcher.on_created(type("Event", (), {"is_directory": False, "src_path": str(path)})())
+        f_filter = FileFilter(
+            exts=[],
+            smart_ignore=True,
+            ignore_patterns=["*.log"],
+            min_size_bytes=5,
+            max_size_bytes=1024,
+        )
+        watcher = FolderWatcher(
+            [sink], [], lambda *_: None,
+            stability_enabled=True, stability_delay=0.2,
+            file_filter=f_filter, watch_modified=True,
+        )
+
+        # Ignored temp file should not enqueue
+        tmp_f = Path(folder) / "~$lock.docx"
+        tmp_f.write_bytes(b"0123456789")
+        watcher.on_created(type("E", (), {"is_directory": False, "src_path": str(tmp_f)})())
+
+        # Too small file (<5 bytes) should be skipped after stability
+        tiny = Path(folder) / "tiny.txt"
+        tiny.write_bytes(b"hi")
+        watcher.on_created(type("E", (), {"is_directory": False, "src_path": str(tiny)})())
+
+        # Normal growing file should enqueue once stable
+        growing = Path(folder) / "growing.bin"
+        growing.write_bytes(b"first")
+        watcher.on_created(type("E", (), {"is_directory": False, "src_path": str(growing)})())
         time.sleep(0.1)
-        with path.open("ab") as handle:
+        with growing.open("ab") as handle:
             handle.write(b"second")
-        assert sink.event.wait(2.0)
-        assert sink.items == [str(path)]
+        assert sink.event.wait(2.5)
+        assert str(growing) in sink.items
+        assert str(tmp_f) not in sink.items
+        assert str(tiny) not in sink.items
+
+        # Atomic save (on_moved) from .tmp -> .docx should enqueue dest_path
+        sink.event.clear()
+        final_doc = Path(folder) / "final.docx"
+        final_doc.write_bytes(b"hello world")
+        watcher.on_moved(type("E", (), {
+            "is_directory": False,
+            "src_path": str(Path(folder) / "save.tmp"),
+            "dest_path": str(final_doc),
+        })())
+        assert sink.event.wait(2.5)
+        assert str(final_doc) in sink.items
+
+        # Optional on_modified should enqueue
+        sink.event.clear()
+        edited = Path(folder) / "edited.txt"
+        edited.write_bytes(b"v2 content")
+        watcher.on_modified(type("E", (), {"is_directory": False, "src_path": str(edited)})())
+        assert sink.event.wait(2.5)
+        assert str(edited) in sink.items
+
+
+def test_scandir_and_atomic_debounced_history():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "tree"
+        (root / "sub").mkdir(parents=True)
+        (root / "a.txt").write_text("a", encoding="utf-8")
+        (root / "sub" / "b.txt").write_text("b", encoding="utf-8")
+        assert count_files(str(root), recursive=False) == 1
+        assert count_files(str(root), recursive=True) == 2
+        assert len(list(iter_files_scandir(str(root), recursive=True))) == 2
+
+        hist_file = Path(tmp) / ".tgbackup_v3_history.json"
+        store = HistoryStore(str(hist_file), debounce_seconds=60.0)
+        store.add("file1::abc")
+        # Not yet flushed due to debounce
+        assert not hist_file.exists()
+        assert "file1::abc" in store
+        # Forced flush writes atomically
+        assert store.flush(force=True)
+        assert hist_file.exists()
+        loaded = json.loads(hist_file.read_text(encoding="utf-8"))
+        assert loaded == ["file1::abc"]
+
+
+def test_html_caption_quiet_hours_csv_and_config_io():
+    cap = build_telegram_caption("Q&A <2026>_final*.pdf", 2048, machine_id="PC01", version="v5.0", author="Made by 3ala")
+    assert "&lt;2026&gt;" in cap
+    assert "Q&amp;A" in cap
+    assert "<b>TelegramBackup v5.0</b>" in cap
+    assert "<code>Q&amp;A &lt;2026&gt;_final*.pdf</code>" in cap
+
+    # Overnight quiet hours 22:00 -> 07:00
+    assert is_in_quiet_hours("22:00", "07:00", datetime(2026, 12, 9, 23, 30))
+    assert is_in_quiet_hours("22:00", "07:00", datetime(2026, 12, 9, 6, 59))
+    assert not is_in_quiet_hours("22:00", "07:00", datetime(2026, 12, 9, 7, 0))
+    assert not is_in_quiet_hours("22:00", "07:00", datetime(2026, 12, 9, 14, 0))
+    # Daytime quiet hours 09:00 -> 17:00
+    assert is_in_quiet_hours("09:00", "17:00", datetime(2026, 12, 9, 12, 0))
+    assert not is_in_quiet_hours("09:00", "17:00", datetime(2026, 12, 9, 18, 0))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Stats CSV export
+        stats = StatsManager(os.path.join(tmp, "stats.json"))
+        stats.record_upload(4096)
+        stats.record_skip()
+        csv_path = os.path.join(tmp, "stats.csv")
+        export_stats_csv(stats.snapshot(), csv_path, avg_speed="512 KB/s", peak_speed="1.2 MB/s")
+        with open(csv_path, encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        assert len(rows) == 4
+        assert rows[1][0] == "Today" and rows[1][2] == "1" and rows[1][3] == "4096"
+
+        # Config export / import round-trip
+        cfg_path = os.path.join(tmp, "exported.json")
+        sample_cfg = {"theme": "light", "smart_ignore": True, "quiet_hours_start": "23:00"}
+        export_config_file(sample_cfg, cfg_path)
+        assert import_config_file(cfg_path) == sample_cfg
 
 
 if __name__ == "__main__":
-    test_bandwidth_and_parsing()
-    test_file_stability_queueing()
+    test_bandwidth_and_streaming_progress()
+    test_drive_uploader_on_speed_fix_and_adaptive_chunks()
+    test_smart_ignore_size_and_watcher_events()
+    test_scandir_and_atomic_debounced_history()
+    test_html_caption_quiet_hours_csv_and_config_io()
     print("core tests passed")

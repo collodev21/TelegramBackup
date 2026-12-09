@@ -1,56 +1,80 @@
 """
-TelegramBackup v3
-=================
-Auto-backup any folder on your Windows PC to a Telegram group or channel.
+TelegramBackup v5.0
+===================
+Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 3.0
+Version : 5.0
 License : MIT
-GitHub  : https://github.com/YOUR_USERNAME/TelegramBackup
+GitHub  : https://github.com/collodev21/TelegramBackup
 
-Features:
-  - Multi-folder watching (unlimited folders simultaneously)
-  - All file types supported (8 categories or everything)
-  - Live upload speed graph
-  - Day / Night theme
-  - Autostart with Windows, system tray, background mode
-  - Flood control: auto-wait and retry on Telegram rate limits
-  - Duplicate prevention via MD5 hashing
-  - Per-machine ID tagging on every upload
-  - 5 skip stat counters (uploaded / skipped / oversized / errors / duplicates)
-
-Requirements:
-  python-telegram-bot >= 21.0
-  watchdog >= 4.0.0
-  pystray >= 0.19.0     (optional — for system tray)
-  Pillow >= 10.0.0      (optional — for system tray icon)
-
-Usage:
-  python telegram_backup_v3.py
-  OR double-click Launch_TelegramBackup.bat
+v5.0 Highlights:
+  - Modern big-button UI with single sidebar (no duplicate top tabs),
+    live upload progress bar, high-DPI Windows support, scrollable pages,
+    refined Dark & Light themes, and custom bundled assets/app_icon.ico.
+  - High-performance engine: async os.scandir() file counting & scans
+    (zero UI freezes on 100k+ files), persistent Telegram HTTPX connection
+    pooling, live streaming Telegram progress via ThrottledReader, adaptive
+    4 MB unlimited Google Drive chunks, atomic debounced history writes,
+    and HTML-escaped captions.
+  - New features: Smart Ignore & custom patterns, min/max size filters,
+    atomic on_moved save detection, optional on_modified watching, Quick
+    Upload File, per-folder Pause/Explorer/Scan controls, Quiet Hours
+    schedule, inline Telegram credentials in Settings, Retry All Failed,
+    CSV stats export, Export/Import config, and working Start Minimized.
+  - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
-import os, sys, json, time, queue, asyncio, hashlib, threading, webbrowser, uuid, socket
+from __future__ import annotations
+
+import asyncio
+import csv
+import ctypes
+import fnmatch
+import hashlib
+import html
+import json
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
 import tkinter as tk
-from tkinter import filedialog, scrolledtext, messagebox, ttk
-from datetime import datetime, date
-from pathlib import Path
 from collections import deque
+from datetime import date, datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
 from bandwidth import BandwidthLimiter, ThrottledReader
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
 from telegram import Bot, InputFile
 from telegram.error import TelegramError
+from telegram.request import HTTPXRequest
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
 
 try:
-    from drive_backup import GoogleDriveClient, DriveUploader, drive_available, drive_install_hint
+    from drive_backup import (
+        DriveUploader,
+        GoogleDriveClient,
+        drive_available,
+        drive_install_hint,
+    )
     DRIVE_MODULE_OK = True
 except ImportError:
     DRIVE_MODULE_OK = False
     GoogleDriveClient = DriveUploader = None
-    def drive_available(): return False
-    def drive_install_hint(): return "Google Drive support is not installed."
+
+    def drive_available():
+        return False
+
+    def drive_install_hint():
+        return "Google Drive support is not installed."
 
 TRAY_OK = False
 try:
@@ -58,142 +82,561 @@ try:
     from PIL import Image, ImageDraw
     TRAY_OK = True
 except ImportError:
-    pass
+    Image = ImageDraw = pystray = None
 
 WIN_OK = False
 try:
     import winreg
     WIN_OK = True
 except ImportError:
-    pass
+    winreg = None
 
+# ── Paths & constants (100% backward compatible with v3/v4) ───────────────────
 CONFIG_FILE  = os.path.join(os.path.expanduser("~"), ".tgbackup_v3_config.json")
 HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tgbackup_v3_history.json")
 STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v4.0"
+VERSION      = "v5.0"
 AUTHOR       = "Made by 3ala"
+
+DEFAULT_SMART_IGNORE_PATTERNS = [
+    "~$*",
+    "*.tmp",
+    "*.temp",
+    "*.part",
+    "*.partial",
+    "*.crdownload",
+    "*.download",
+    "Thumbs.db",
+    "desktop.ini",
+    ".DS_Store",
+]
 
 THEMES = {
     "dark": {
-        "bg":"#07090f","sidebar":"#0c1018","card":"#101520","card2":"#141c28",
-        "border":"#1c2a3a","accent":"#00e5b0","accent2":"#0d99ff","purple":"#a78bfa",
-        "warn":"#fbbf24","err":"#f87171","text":"#e2edf8","sub":"#4d6d8a",
-        "done":"#34d399","inp":"#0a1220","tag":"#0f1d2d","hover":"#182435",
-        "graph_bg":"#060b12","graph_ln":"#00e5b0","graph_fi":"#0d3d28",
+        "bg": "#080c14",
+        "sidebar": "#0d1320",
+        "card": "#121a29",
+        "card2": "#162033",
+        "border": "#22324a",
+        "accent": "#00e5b0",
+        "accent_hover": "#19f5c2",
+        "accent2": "#2596ff",
+        "accent2_hover": "#49a8ff",
+        "purple": "#a78bfa",
+        "warn": "#fbbf24",
+        "err": "#f87171",
+        "text": "#eef4fc",
+        "sub": "#7a95b5",
+        "done": "#34d399",
+        "inp": "#0a101b",
+        "tag": "#192538",
+        "hover": "#1d2c44",
+        "active_nav": "#152a38",
+        "graph_bg": "#070c14",
+        "graph_ln": "#00e5b0",
+        "graph_fi": "#0d3d2f",
+        "prog_bg": "#1a2639",
+        "btn_fg_dark": "#07111a",
     },
     "light": {
-        "bg":"#f0f4f8","sidebar":"#e2eaf2","card":"#ffffff","card2":"#f7fafd",
-        "border":"#cbd5e1","accent":"#0891b2","accent2":"#2563eb","purple":"#7c3aed",
-        "warn":"#d97706","err":"#dc2626","text":"#1e293b","sub":"#64748b",
-        "done":"#059669","inp":"#f8fafc","tag":"#e8f0f8","hover":"#dbeafe",
-        "graph_bg":"#f1f5f9","graph_ln":"#0891b2","graph_fi":"#bae6fd",
+        "bg": "#f1f5f9",
+        "sidebar": "#e6edf5",
+        "card": "#ffffff",
+        "card2": "#f8fafc",
+        "border": "#cbd5e1",
+        "accent": "#0891b2",
+        "accent_hover": "#0e7490",
+        "accent2": "#2563eb",
+        "accent2_hover": "#1d4ed8",
+        "purple": "#7c3aed",
+        "warn": "#d97706",
+        "err": "#dc2626",
+        "text": "#0f172a",
+        "sub": "#475569",
+        "done": "#059669",
+        "inp": "#f8fafc",
+        "tag": "#e2e8f0",
+        "hover": "#dbeafe",
+        "active_nav": "#cffafe",
+        "graph_bg": "#f8fafc",
+        "graph_ln": "#0891b2",
+        "graph_fi": "#bae6fd",
+        "prog_bg": "#e2e8f0",
+        "btn_fg_dark": "#ffffff",
     },
 }
 
 FILE_CATS = {
-    "📄 Documents":   [".pdf",".doc",".docx",".xls",".xlsx",".ppt",".pptx",".txt",".rtf",".odt",".csv"],
-    "🖼️ Images":      [".jpg",".jpeg",".png",".gif",".bmp",".webp",".svg",".tiff",".ico",".heic",".raw"],
-    "🎬 Videos":      [".mp4",".mkv",".avi",".mov",".wmv",".flv",".webm",".m4v",".3gp",".mpeg"],
-    "🎵 Audio":       [".mp3",".wav",".flac",".aac",".ogg",".m4a",".wma",".opus"],
-    "🗜️ Archives":    [".zip",".rar",".7z",".tar",".gz",".bz2",".xz",".iso"],
-    "💻 Code":        [".py",".js",".ts",".html",".css",".java",".cpp",".c",".cs",".php",".go",".rs",".sh",".json",".xml",".sql"],
-    "🗃️ Databases":   [".db",".sqlite",".sqlite3",".mdb",".bak"],
-    "📦 Executables": [".exe",".msi",".apk",".dmg",".deb"],
+    "📄 Documents":   [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".odt", ".csv"],
+    "🖼️ Images":      [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".tiff", ".ico", ".heic", ".raw"],
+    "🎬 Videos":      [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".3gp", ".mpeg"],
+    "🎵 Audio":       [".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".wma", ".opus"],
+    "🗜️ Archives":    [".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"],
+    "💻 Code":        [".py", ".js", ".ts", ".html", ".css", ".java", ".cpp", ".c", ".cs", ".php", ".go", ".rs", ".sh", ".json", ".xml", ".sql"],
+    "🗃️ Databases":   [".db", ".sqlite", ".sqlite3", ".mdb", ".bak"],
+    "📦 Executables": [".exe", ".msi", ".apk", ".dmg", ".deb"],
 }
 
 WIZARD_STEPS = [
-    (1,"Create Bot","🤖"),(2,"Add to Group","👥"),(3,"Bot Token","🔑"),
-    (4,"Chat ID","💬"),(5,"Watch Folders","📁"),(6,"File Types","🗂️"),
-    (7,"Backup Destinations","☁️"),(8,"Launch","🚀"),
+    (1, "Create Bot", "🤖"),
+    (2, "Add to Group", "👥"),
+    (3, "Bot Token", "🔑"),
+    (4, "Chat ID", "💬"),
+    (5, "Watch Folders", "📁"),
+    (6, "File Types", "🗂️"),
+    (7, "Destinations", "☁️"),
+    (8, "Launch", "🚀"),
 ]
+
+# ── DPI, resources & atomic persistence helpers ───────────────────────────────
+
+
+def enable_high_dpi():
+    """Enable per-monitor DPI awareness on Windows before creating Tk root."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def resource_path(relative_path: str) -> str:
+    """Resolve bundled asset path for both source runs and PyInstaller one-file EXE."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    candidate = os.path.join(base, relative_path)
+    if os.path.exists(candidate):
+        return candidate
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative_path)
+
+
+def atomic_write_json(path: str, payload, indent=None):
+    """Atomically write JSON via same-directory temp file + fsync + os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=indent)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
 
 def get_machine_id():
     return hashlib.md5(str(uuid.getnode()).encode()).hexdigest()[:12].upper()
 
-def load_cfg():
+
+def load_cfg(path=CONFIG_FILE):
     try:
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE) as f: return json.load(f)
-    except: pass
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
     return {}
 
-def save_cfg(d):
-    with open(CONFIG_FILE,"w") as f: json.dump(d,f,indent=2)
 
-def load_hist():
+def save_cfg(d, path=CONFIG_FILE):
+    atomic_write_json(path, d, indent=2)
+
+
+def load_hist(path=HISTORY_FILE):
     try:
-        if os.path.exists(HISTORY_FILE):
-            with open(HISTORY_FILE) as f: return set(json.load(f))
-    except: pass
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                return set(json.load(f))
+    except Exception:
+        pass
     return set()
 
-def save_hist(s):
-    with open(HISTORY_FILE,"w") as f: json.dump(list(s),f)
+
+def save_hist(s, path=HISTORY_FILE):
+    atomic_write_json(path, list(s))
+
+
+class HistoryStore:
+    """Thread-safe debounced atomic JSON store for uploaded file keys."""
+
+    def __init__(self, path: str = HISTORY_FILE, debounce_seconds: float = 3.0):
+        self.path = path
+        self.debounce_seconds = max(0.0, float(debounce_seconds))
+        self._lock = threading.Lock()
+        self._items = load_hist(path)
+        self._dirty = False
+        self._last_flush = time.monotonic()
+
+    def __contains__(self, key) -> bool:
+        with self._lock:
+            return key in self._items
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+    def add(self, key: str) -> None:
+        with self._lock:
+            if key not in self._items:
+                self._items.add(key)
+                self._dirty = True
+        self.flush(force=False)
+
+    def flush(self, force: bool = False) -> bool:
+        with self._lock:
+            if not self._dirty:
+                return False
+            now = time.monotonic()
+            if not force and (now - self._last_flush) < self.debounce_seconds:
+                return False
+            snapshot = list(self._items)
+            self._dirty = False
+            self._last_flush = now
+        try:
+            atomic_write_json(self.path, snapshot)
+            return True
+        except OSError:
+            with self._lock:
+                self._dirty = True
+            return False
+
 
 def fhash(p):
-    h=hashlib.md5()
-    with open(p,"rb") as f:
-        for chunk in iter(lambda: f.read(8192),b""): h.update(chunk)
+    h = hashlib.md5()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(128 * 1024), b""):
+            h.update(chunk)
     return h.hexdigest()
 
+
 def get_exe_path():
-    return sys.executable if getattr(sys,"frozen",False) else os.path.abspath(__file__)
+    return sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
 
-def set_autostart(on):
-    if not WIN_OK: return
+
+def set_autostart(on, minimized=False):
+    if not WIN_OK:
+        return
     try:
-        k=winreg.OpenKey(winreg.HKEY_CURRENT_USER,REG_KEY,0,winreg.KEY_SET_VALUE)
-        if on: winreg.SetValueEx(k,APP_NAME,0,winreg.REG_SZ,f'"{get_exe_path()}"')
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_KEY, 0, winreg.KEY_SET_VALUE)
+        if on:
+            exe = get_exe_path()
+            if getattr(sys, "frozen", False):
+                cmd = f'"{exe}"' + (" --minimized" if minimized else "")
+            else:
+                cmd = f'"{sys.executable}" "{exe}"' + (" --minimized" if minimized else "")
+            winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, cmd)
         else:
-            try: winreg.DeleteValue(k,APP_NAME)
-            except: pass
+            try:
+                winreg.DeleteValue(k, APP_NAME)
+            except OSError:
+                pass
         winreg.CloseKey(k)
-    except: pass
+    except OSError:
+        pass
 
-def count_files(folder,recursive=True):
-    try: return sum(1 for p in Path(folder).glob("**/*" if recursive else "*") if p.is_file())
-    except: return 0
+
+def open_in_explorer(folder_path: str) -> bool:
+    """Open a folder in the OS file explorer."""
+    if not folder_path or not os.path.isdir(folder_path):
+        return False
+    try:
+        if sys.platform == "win32":
+            os.startfile(folder_path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", folder_path])
+        else:
+            subprocess.Popen(["xdg-open", folder_path])
+        return True
+    except Exception:
+        return False
+
+
+# ── High-performance iterative os.scandir() traversal ─────────────────────────
+
+
+def iter_files_scandir(folder: str, recursive: bool = True, stop_event: threading.Event | None = None):
+    """Yield file paths under ``folder`` using iterative os.scandir() (safe on 100k+ files)."""
+    if not folder or not os.path.isdir(folder):
+        return
+    stack = [folder]
+    while stack:
+        if stop_event and stop_event.is_set():
+            return
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if stop_event and stop_event.is_set():
+                        return
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            yield entry.path
+                        elif recursive and entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def count_files(folder, recursive=True, stop_event=None):
+    """Fast non-recursive-stack os.scandir() file counter."""
+    total = 0
+    for _ in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event):
+        total += 1
+    return total
+
+
+# ── Smart Ignore, size filtering, captions, Quiet Hours & CSV/Config helpers ──
+
+
+def parse_ignore_patterns(raw) -> list[str]:
+    """Parse custom ignore patterns from a list or comma/newline-delimited string."""
+    if isinstance(raw, (list, tuple, set)):
+        items = raw
+    else:
+        items = re.split(r"[\r\n,;]+", str(raw or ""))
+    return [p.strip() for p in items if str(p).strip()]
+
+
+def matches_ignore_patterns(path: str, smart_ignore: bool = True, custom_patterns=None) -> bool:
+    """Return True if ``path`` should be ignored by Smart Ignore or custom patterns."""
+    name = os.path.basename(path)
+    name_low = name.lower()
+    norm_path = path.replace("\\", "/").lower()
+    patterns = []
+    if smart_ignore:
+        patterns.extend(DEFAULT_SMART_IGNORE_PATTERNS)
+    if custom_patterns:
+        patterns.extend(parse_ignore_patterns(custom_patterns))
+    for pat in patterns:
+        pat_low = pat.lower()
+        if "/" in pat_low or "\\" in pat_low:
+            pat_norm = pat_low.replace("\\", "/")
+            if fnmatch.fnmatch(norm_path, pat_norm) or fnmatch.fnmatch(norm_path, f"*/{pat_norm}"):
+                return True
+        else:
+            if fnmatch.fnmatch(name_low, pat_low):
+                return True
+    return False
+
+
+class FileFilter:
+    """Centralized filter for extensions, Smart Ignore, custom globs, and min/max size."""
+
+    def __init__(
+        self,
+        exts=None,
+        smart_ignore: bool = True,
+        ignore_patterns=None,
+        min_size_bytes: int = 0,
+        max_size_bytes: int = 0,
+    ):
+        self.exts = {e.lower() for e in (exts or [])}
+        self.smart_ignore = bool(smart_ignore)
+        self.ignore_patterns = parse_ignore_patterns(ignore_patterns)
+        self.min_size_bytes = max(0, int(min_size_bytes or 0))
+        self.max_size_bytes = max(0, int(max_size_bytes or 0))
+
+    def should_include_path(self, path: str) -> tuple[bool, str]:
+        """Fast path-only check (extension + Smart Ignore + custom patterns)."""
+        if matches_ignore_patterns(path, self.smart_ignore, self.ignore_patterns):
+            return False, "ignored"
+        if self.exts and Path(path).suffix.lower() not in self.exts:
+            return False, "ext"
+        return True, "ok"
+
+    def should_include_file(self, path: str, size: int | None = None) -> tuple[bool, str]:
+        """Full check including optional min/max size bounds."""
+        ok, reason = self.should_include_path(path)
+        if not ok:
+            return False, reason
+        if self.min_size_bytes or self.max_size_bytes:
+            if size is None:
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    return False, "missing"
+            if self.min_size_bytes and size < self.min_size_bytes:
+                return False, "min_size"
+            if self.max_size_bytes and size > self.max_size_bytes:
+                return False, "max_size"
+        return True, "ok"
+
+
+def build_telegram_caption(
+    filename: str,
+    size_bytes: int,
+    machine_id: str | None = None,
+    version: str = VERSION,
+    author: str = AUTHOR,
+    timestamp: str | None = None,
+) -> str:
+    """Build an HTML-escaped Telegram caption safe for arbitrary filenames."""
+    safe_ver = html.escape(str(version))
+    safe_name = html.escape(os.path.basename(str(filename)))
+    safe_mid = html.escape(str(machine_id or get_machine_id()))
+    safe_author = html.escape(str(author))
+    ts = html.escape(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    return (
+        f"📦 <b>TelegramBackup {safe_ver}</b>\n"
+        f"<code>{safe_name}</code>\n"
+        f"📅 {ts}\n"
+        f"💾 {format_bytes(size_bytes)}  •  🖥️ <code>{safe_mid}</code>\n"
+        f"<i>{safe_author}</i>"
+    )
+
+
+def parse_hhmm(text: str) -> tuple[int, int] | None:
+    """Parse 'HH:MM' 24-hour time string into (hour, minute) or None."""
+    m = re.match(r"^\s*(\d{1,2})\s*:\s*(\d{2})\s*$", str(text or ""))
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh, mm
+    return None
+
+
+def is_in_quiet_hours(start_str: str, end_str: str, now: datetime | None = None) -> bool:
+    """Return True if ``now`` falls inside [start, end), supporting overnight windows."""
+    start = parse_hhmm(start_str)
+    end = parse_hhmm(end_str)
+    if start is None or end is None or start == end:
+        return False
+    current = now or datetime.now()
+    cur_m = current.hour * 60 + current.minute
+    start_m = start[0] * 60 + start[1]
+    end_m = end[0] * 60 + end[1]
+    if start_m < end_m:
+        return start_m <= cur_m < end_m
+    return cur_m >= start_m or cur_m < end_m
+
+
+def export_stats_csv(snapshot: dict, path: str, avg_speed: str = "0 KB/s", peak_speed: str = "0 KB/s"):
+    """Export Today / Session / All-Time stats snapshot to a CSV file."""
+    data = snapshot.get("data", {})
+    session = snapshot.get("session", {})
+    rows = [
+        ("Today", data.get("today", {})),
+        ("Current Session", session),
+        ("All Time", data.get("all_time", {})),
+    ]
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "Period", "Date/Started", "Uploaded Files", "Data Bytes",
+            "Data Human", "Errors", "Skipped", "Avg Speed", "Peak Speed",
+        ])
+        for label, bucket in rows:
+            b_bytes = int(bucket.get("bytes", 0) or 0)
+            date_info = (
+                data.get("date", "")
+                if label == "Today"
+                else (session.get("start_time", "") if label == "Current Session" else "All")
+            )
+            writer.writerow([
+                label,
+                date_info,
+                int(bucket.get("uploaded", 0) or 0),
+                b_bytes,
+                format_bytes(b_bytes),
+                int(bucket.get("errors", 0) or 0),
+                int(bucket.get("skipped", 0) or 0),
+                avg_speed if label == "Current Session" else "",
+                peak_speed if label == "Current Session" else "",
+            ])
+
+
+def export_config_file(config_dict: dict, path: str):
+    """Export configuration dictionary to a JSON file atomically."""
+    atomic_write_json(path, config_dict, indent=2)
+
+
+def import_config_file(path: str) -> dict:
+    """Read and validate an exported JSON configuration file."""
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("Configuration file must contain a JSON object.")
+    return data
 
 
 def format_bytes(value):
     value = float(value or 0)
-    if value >= 1024 ** 3: return f"{value / 1024 ** 3:.2f} GB"
-    if value >= 1024 ** 2: return f"{value / 1024 ** 2:.2f} MB"
-    if value >= 1024: return f"{value / 1024:.1f} KB"
+    if value >= 1024 ** 3:
+        return f"{value / 1024 ** 3:.2f} GB"
+    if value >= 1024 ** 2:
+        return f"{value / 1024 ** 2:.2f} MB"
+    if value >= 1024:
+        return f"{value / 1024:.1f} KB"
     return f"{int(value)} B"
 
 
 def format_limit(value):
     value = int(value or 0)
-    if not value: return "Unlimited"
-    if value % (1024 * 1024) == 0: return f"{value // (1024 * 1024)} MB/s"
+    if not value:
+        return "Unlimited"
+    if value % (1024 * 1024) == 0:
+        return f"{value // (1024 * 1024)} MB/s"
     return f"{value // 1024} KB/s"
 
 
 def parse_limit(value):
     text = str(value or "").strip().lower().replace("/s", "")
-    if not text or text in {"unlimited", "off", "none", "0"}: return 0
+    if not text or text in {"unlimited", "off", "none", "0"}:
+        return 0
     try:
-        if text.endswith("mb"): return max(0, int(float(text[:-2].strip()) * 1024 * 1024))
-        if text.endswith("kb"): return max(0, int(float(text[:-2].strip()) * 1024))
+        if text.endswith("mb"):
+            return max(0, int(float(text[:-2].strip()) * 1024 * 1024))
+        if text.endswith("kb"):
+            return max(0, int(float(text[:-2].strip()) * 1024))
         return max(0, int(float(text))) * 1024
-    except (TypeError, ValueError): return 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def safe_int(value, default, minimum=None):
-    try: result=int(float(str(value).strip()))
-    except (TypeError, ValueError): result=default
-    return max(minimum,result) if minimum is not None else result
+    try:
+        result = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        result = default
+    return max(minimum, result) if minimum is not None else result
 
 
 def safe_float(value, default, minimum=None, maximum=None):
-    try: result=float(str(value).strip())
-    except (TypeError, ValueError): result=default
-    if minimum is not None: result=max(minimum,result)
-    if maximum is not None: result=min(maximum,result)
+    try:
+        result = float(str(value).strip())
+    except (TypeError, ValueError):
+        result = default
+    if minimum is not None:
+        result = max(minimum, result)
+    if maximum is not None:
+        result = min(maximum, result)
     return result
 
 
@@ -210,1431 +653,3289 @@ def network_available():
             return False
 
 
+# ── Stats Manager ─────────────────────────────────────────────────────────────
+
+
 class StatsManager:
-    """Small, rate-limited JSON store for daily, session, and all-time stats."""
+    """Small, rate-limited atomic JSON store for daily, session, and all-time stats."""
+
     def __init__(self, path=STATS_FILE):
-        self.path = path; self.lock = threading.Lock(); self.last_write = 0.0
+        self.path = path
+        self.lock = threading.Lock()
+        self.last_write = 0.0
         self.data = {"date": date.today().isoformat(), "today": {}, "all_time": {}}
         try:
-            with open(path, encoding="utf-8") as handle: self.data.update(json.load(handle))
-        except (OSError, ValueError, TypeError): pass
+            with open(path, encoding="utf-8") as handle:
+                loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    self.data.update(loaded)
+        except (OSError, ValueError, TypeError):
+            pass
         if self.data.get("date") != date.today().isoformat():
-            self.data["date"] = date.today().isoformat(); self.data["today"] = {}
-        self.session = {"start_time": datetime.now().isoformat(), "uploaded": 0, "bytes": 0, "errors": 0, "skipped": 0}
+            self.data["date"] = date.today().isoformat()
+            self.data["today"] = {}
+        self.session = {
+            "start_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "uploaded": 0,
+            "bytes": 0,
+            "errors": 0,
+            "skipped": 0,
+        }
 
     def record_upload(self, size=0):
         with self.lock:
+            self._rollover_day_locked()
             for bucket in (self.data.setdefault("today", {}), self.data.setdefault("all_time", {})):
                 bucket["uploaded"] = bucket.get("uploaded", 0) + 1
                 bucket["bytes"] = bucket.get("bytes", 0) + int(size or 0)
-            self.session["uploaded"] += 1; self.session["bytes"] += int(size or 0); self._flush_locked()
+            self.session["uploaded"] += 1
+            self.session["bytes"] += int(size or 0)
+            self._flush_locked()
 
     def record_error(self):
         with self.lock:
+            self._rollover_day_locked()
             for bucket in (self.data.setdefault("today", {}), self.data.setdefault("all_time", {})):
                 bucket["errors"] = bucket.get("errors", 0) + 1
-            self.session["errors"] += 1; self._flush_locked()
+            self.session["errors"] += 1
+            self._flush_locked()
 
     def record_skip(self):
         with self.lock:
+            self._rollover_day_locked()
             for bucket in (self.data.setdefault("today", {}), self.data.setdefault("all_time", {})):
                 bucket["skipped"] = bucket.get("skipped", 0) + 1
-            self.session["skipped"] += 1; self._flush_locked()
+            self.session["skipped"] += 1
+            self._flush_locked()
 
-    def _flush_locked(self):
+    def _rollover_day_locked(self):
+        today_iso = date.today().isoformat()
+        if self.data.get("date") != today_iso:
+            self.data["date"] = today_iso
+            self.data["today"] = {}
+
+    def flush(self):
+        with self.lock:
+            self._flush_locked(force=True)
+
+    def _flush_locked(self, force=False):
         now = time.monotonic()
-        if now - self.last_write < 5: return
+        if not force and now - self.last_write < 5:
+            return
         self.last_write = now
         try:
-            with open(self.path, "w", encoding="utf-8") as handle: json.dump(self.data, handle, indent=2)
-        except OSError: pass
+            atomic_write_json(self.path, self.data, indent=2)
+        except OSError:
+            pass
 
     def snapshot(self):
-        with self.lock: return json.loads(json.dumps({"data": self.data, "session": self.session}))
+        with self.lock:
+            return json.loads(json.dumps({"data": self.data, "session": self.session}))
+
+
+# ── Telegram Uploader (persistent HTTPX pool + streaming progress + atomic hist)
 
 
 class Uploader(threading.Thread):
-    def __init__(self,token,chat_id,cbs,limiter=None,cancel_event=None):
+    def __init__(self, token, chat_id, cbs, limiter=None, cancel_event=None, history_path=HISTORY_FILE):
         super().__init__(daemon=True)
-        self.token,self.chat_id=token,chat_id
-        self.on_log=cbs["log"]; self.on_stat=cbs["stat"]
-        self.on_count=cbs["count"]; self.on_skip=cbs["skip"]; self.on_speed=cbs["speed"]
-        self.on_item=cbs.get("item",lambda *args,**kwargs: None)
-        self.is_online=cbs.get("is_online",lambda: True)
-        self.is_cancelled=cbs.get("is_cancelled",lambda path: False)
-        self.limiter=limiter or BandwidthLimiter()
-        self.cancel_event=cancel_event or threading.Event()
-        self.q=queue.Queue(); self.uploaded=load_hist(); self.active=True
-        self.DELAY = 1.5   # minimum seconds between uploads (polite rate)
+        self.token, self.chat_id = token, chat_id
+        self.on_log = cbs["log"]
+        self.on_stat = cbs["stat"]
+        self.on_count = cbs["count"]
+        self.on_skip = cbs["skip"]
+        self.on_speed = cbs["speed"]
+        self.on_item = cbs.get("item", lambda *args, **kwargs: None)
+        self.is_online = cbs.get("is_online", lambda: True)
+        self.is_cancelled = cbs.get("is_cancelled", lambda path: False)
+        self.limiter = limiter or BandwidthLimiter()
+        self.cancel_event = cancel_event or threading.Event()
+        self.q = queue.Queue()
+        self.history = HistoryStore(history_path, debounce_seconds=3.0)
+        self.uploaded = self.history._items  # backward-compatible attribute
+        self.active = True
+        self.DELAY = 1.5
         self.MAX_RETRIES = 5
 
-    def enqueue(self,path):
-        self.on_item(path,"Telegram","Waiting",0.0,0); self.q.put(path)
+    def enqueue(self, path):
+        self.on_item(path, "Telegram", "Waiting", 0.0, 0)
+        self.q.put(path)
+
     def stop(self):
-        self.active=False
+        self.active = False
         self.cancel_event.set()
+        self.history.flush(force=True)
 
     def run(self):
-        loop=asyncio.new_event_loop(); asyncio.set_event_loop(loop)
-        loop.run_until_complete(self._loop())
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._loop())
+        finally:
+            self.history.flush(force=True)
+            loop.close()
+
+    def _build_request(self):
+        kwargs = {
+            "connection_pool_size": 8,
+            "pool_timeout": 30.0,
+            "connect_timeout": 30.0,
+            "read_timeout": 120.0,
+            "write_timeout": 120.0,
+        }
+        try:
+            return HTTPXRequest(media_write_timeout=120.0, **kwargs)
+        except TypeError:
+            return HTTPXRequest(**kwargs)
 
     async def _loop(self):
-        bot=Bot(token=self.token)
-        while self.active:
-            try: path=self.q.get(timeout=0.4)
-            except queue.Empty: continue
-            if self.is_cancelled(path):
-                self.on_item(path,"Telegram","Removed",0.0,0); continue
-            if not os.path.exists(path):
-                self.on_log(f"⚠  Gone: {os.path.basename(path)}","warn"); self.on_item(path,"Telegram","Error",0.0,0); self.on_skip("error"); continue
-            key=f"{path}::{fhash(path)}"
-            if key in self.uploaded:
-                self.on_log(f"⏭  Duplicate: {os.path.basename(path)}","sub"); self.on_item(path,"Telegram","Duplicate",1.0,0); self.on_skip("dup"); continue
-            sz=os.path.getsize(path)
-            if sz>MAX_SIZE:
-                self.on_log(f"⛔  >50MB: {os.path.basename(path)}","warn"); self.on_item(path,"Telegram","Skipped",0.0,0); self.on_skip("size"); continue
-            if sz==0:
-                self.on_log(f"⚠  Empty: {os.path.basename(path)}","warn"); self.on_item(path,"Telegram","Error",0.0,0); self.on_skip("error"); continue
-
-            self.on_item(path,"Telegram","Waiting",0.0,0)
-            while self.active and not self.is_online():
-                self.on_item(path,"Telegram","Paused",0.0,0)
-                self.on_stat("Offline — waiting for internet connection")
-                time.sleep(5)
-            if not self.active: break
-            self.on_item(path,"Telegram","Uploading",0.0,0)
-            self.on_stat(f"Uploading {os.path.basename(path)}…")
-            cap=(f"📦 *TelegramBackup {VERSION}*\n`{os.path.basename(path)}`\n"
-                 f"📅 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-                 f"💾 {sz/1024:.1f} KB  •  🖥️ `{get_machine_id()}`\n_{AUTHOR}_")
-
-            # ── Retry loop with flood-wait handling ──────────────────────────
-            success = False
-            for attempt in range(1, self.MAX_RETRIES + 1):
-                if not self.active: break
+        request = self._build_request()
+        async with Bot(token=self.token, request=request) as bot:
+            while self.active:
                 try:
-                    t0=time.time()
-                    with open(path,"rb") as doc:
-                        throttled=ThrottledReader(doc,self.limiter,self.cancel_event)
-                        upload_file=InputFile(throttled, filename=os.path.basename(path), read_file_handle=False)
-                        self.on_item(path,"Telegram","Uploading",None,attempt-1)
-                        await bot.send_document(
-                            chat_id=self.chat_id, document=upload_file, caption=cap,
-                            parse_mode="Markdown",
-                            read_timeout=90, write_timeout=90, connect_timeout=30)
-                    elapsed=max(time.time()-t0, 0.1)
-                    self.on_speed(sz/elapsed)
-                    self.uploaded.add(key); save_hist(self.uploaded)
-                    self.on_log(f"✅  {os.path.basename(path)}  ({sz/1024:.0f} KB)","done")
-                    self.on_item(path,"Telegram","Completed",1.0,attempt-1)
-                    self.on_count(1)
-                    success = True
-                    # polite delay between sends to avoid hitting rate limits
-                    await asyncio.sleep(self.DELAY)
-                    break
-
-                except TelegramError as e:
-                    msg = str(e)
-                    # Extract retry_after from FloodControl / RetryAfter errors
-                    retry_after = None
-                    if hasattr(e, "retry_after") and e.retry_after:
-                        retry_after = int(e.retry_after) + 2   # +2 safety buffer
-                    else:
-                        # Parse "Retry in X seconds" from message text
-                        import re
-                        m = re.search(r"retry[^\d]*(\d+)", msg, re.IGNORECASE)
-                        if m: retry_after = int(m.group(1)) + 2
-
-                    if retry_after:
-                        self.on_log(
-                            f"⏳  Flood control — waiting {retry_after}s before retry "
-                            f"(attempt {attempt}/{self.MAX_RETRIES})  [{os.path.basename(path)}]",
-                            "warn")
-                        self.on_item(path,"Telegram","Retrying",None,attempt)
-                        self.on_stat(f"⏳ Flood wait {retry_after}s…")
-                        # Count down visibly every 5 seconds
-                        waited = 0
-                        while waited < retry_after and self.active:
-                            chunk = min(5, retry_after - waited)
-                            await asyncio.sleep(chunk)
-                            waited += chunk
-                            remaining = retry_after - waited
-                            if remaining > 0:
-                                self.on_stat(f"⏳ Resuming in {remaining}s…")
-                        # Put file back at front for retry (re-queue)
-                        continue   # retry the same file
-
-                    else:
-                        self.on_log(f"❌  Telegram: {e}  (attempt {attempt}/{self.MAX_RETRIES})","err")
-                        if attempt < self.MAX_RETRIES:
-                            backoff = 2 ** attempt   # 2, 4, 8, 16 …
-                            self.on_log(f"   Retrying in {backoff}s…","sub")
-                            self.on_item(path,"Telegram","Retrying",None,attempt)
-                            await asyncio.sleep(backoff)
-                        continue
-
-                except Exception as e:
-                    self.on_log(f"❌  {e}","err")
-                    self.on_item(path,"Telegram","Retrying" if attempt < self.MAX_RETRIES else "Error",None,attempt)
-                    if attempt < self.MAX_RETRIES:
-                        await asyncio.sleep(2 ** attempt)
+                    path = self.q.get(timeout=0.4)
+                except queue.Empty:
+                    self.history.flush(force=False)
+                    continue
+                if self.is_cancelled(path):
+                    self.on_item(path, "Telegram", "Removed", 0.0, 0)
+                    continue
+                if not os.path.exists(path):
+                    self.on_log(f"⚠  Gone: {os.path.basename(path)}", "warn")
+                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self.on_skip("error")
+                    continue
+                try:
+                    sz = os.path.getsize(path)
+                except OSError:
+                    self.on_log(f"⚠  Unreadable: {os.path.basename(path)}", "warn")
+                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self.on_skip("error")
+                    continue
+                if sz > MAX_SIZE:
+                    self.on_log(f"⛔  >50MB: {os.path.basename(path)}", "warn")
+                    self.on_item(path, "Telegram", "Skipped", 0.0, 0)
+                    self.on_skip("size")
+                    continue
+                if sz == 0:
+                    self.on_log(f"⚠  Empty: {os.path.basename(path)}", "warn")
+                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self.on_skip("error")
+                    continue
+                try:
+                    key = f"{path}::{fhash(path)}"
+                except OSError as exc:
+                    self.on_log(f"❌  Read error: {os.path.basename(path)} — {exc}", "err")
+                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self.on_skip("error")
+                    continue
+                if key in self.history:
+                    self.on_log(f"⏭  Duplicate: {os.path.basename(path)}", "sub")
+                    self.on_item(path, "Telegram", "Duplicate", 1.0, 0)
+                    self.on_skip("dup")
                     continue
 
-            if not success and self.active:
-                self.on_log(f"💀  Gave up after {self.MAX_RETRIES} attempts: {os.path.basename(path)}","err")
-                self.on_item(path,"Telegram","Error",0.0,self.MAX_RETRIES)
-                self.on_skip("error")
+                self.on_item(path, "Telegram", "Waiting", 0.0, 0)
+                while self.active and not self.is_online():
+                    self.on_item(path, "Telegram", "Paused", 0.0, 0)
+                    self.on_stat("Offline — waiting for internet connection")
+                    await asyncio.sleep(5)
+                if not self.active:
+                    break
 
-            self.on_stat("Watching…")
+                self.on_item(path, "Telegram", "Uploading", 0.0, 0)
+                self.on_stat(f"Uploading {os.path.basename(path)}…")
+                cap = build_telegram_caption(os.path.basename(path), sz)
+
+                # ── Retry loop with flood-wait handling ──────────────────────
+                success = False
+                for attempt in range(1, self.MAX_RETRIES + 1):
+                    if not self.active:
+                        break
+                    try:
+                        t0 = time.monotonic()
+                        with open(path, "rb") as doc:
+                            throttled = ThrottledReader(
+                                doc,
+                                self.limiter,
+                                self.cancel_event,
+                                total_size=sz,
+                                progress_cb=lambda pct, p=path, a=attempt: (
+                                    self.on_item(p, "Telegram", "Uploading", pct, a - 1),
+                                    self.on_stat(f"Telegram {pct * 100:.0f}%: {os.path.basename(p)}"),
+                                ),
+                                speed_cb=self.on_speed,
+                            )
+                            upload_file = InputFile(
+                                throttled,
+                                filename=os.path.basename(path),
+                                read_file_handle=False,
+                            )
+                            self.on_item(path, "Telegram", "Uploading", 0.0, attempt - 1)
+                            await bot.send_document(
+                                chat_id=self.chat_id,
+                                document=upload_file,
+                                caption=cap,
+                                parse_mode="HTML",
+                                read_timeout=120,
+                                write_timeout=120,
+                                connect_timeout=30,
+                            )
+                        if throttled.cancelled or self.cancel_event.is_set():
+                            raise RuntimeError("Upload cancelled")
+                        elapsed = max(time.monotonic() - t0, 0.1)
+                        self.on_speed(sz / elapsed)
+                        self.history.add(key)
+                        self.on_log(f"✅  {os.path.basename(path)}  ({format_bytes(sz)})", "done")
+                        self.on_item(path, "Telegram", "Completed", 1.0, attempt - 1)
+                        self.on_count(1)
+                        success = True
+                        if self.DELAY > 0:
+                            await asyncio.sleep(self.DELAY)
+                        break
+
+                    except TelegramError as e:
+                        msg = str(e)
+                        retry_after = None
+                        if hasattr(e, "retry_after") and e.retry_after:
+                            retry_after = int(e.retry_after) + 2
+                        else:
+                            m = re.search(r"retry[^\d]*(\d+)", msg, re.IGNORECASE)
+                            if m:
+                                retry_after = int(m.group(1)) + 2
+
+                        if retry_after:
+                            self.on_log(
+                                f"⏳  Flood control — waiting {retry_after}s before retry "
+                                f"(attempt {attempt}/{self.MAX_RETRIES})  [{os.path.basename(path)}]",
+                                "warn",
+                            )
+                            self.on_item(path, "Telegram", "Retrying", 0.0, attempt)
+                            self.on_stat(f"⏳ Flood wait {retry_after}s…")
+                            waited = 0
+                            while waited < retry_after and self.active:
+                                chunk = min(5, retry_after - waited)
+                                await asyncio.sleep(chunk)
+                                waited += chunk
+                                remaining = retry_after - waited
+                                if remaining > 0:
+                                    self.on_stat(f"⏳ Resuming in {remaining}s…")
+                            continue
+                        else:
+                            self.on_log(f"❌  Telegram: {e}  (attempt {attempt}/{self.MAX_RETRIES})", "err")
+                            if attempt < self.MAX_RETRIES:
+                                backoff = 2 ** attempt
+                                self.on_log(f"   Retrying in {backoff}s…", "sub")
+                                self.on_item(path, "Telegram", "Retrying", 0.0, attempt)
+                                await asyncio.sleep(backoff)
+                            continue
+
+                    except Exception as e:
+                        if not self.active or self.cancel_event.is_set():
+                            break
+                        self.on_log(f"❌  {e}", "err")
+                        self.on_item(
+                            path,
+                            "Telegram",
+                            "Retrying" if attempt < self.MAX_RETRIES else "Error",
+                            0.0,
+                            attempt,
+                        )
+                        if attempt < self.MAX_RETRIES:
+                            await asyncio.sleep(2 ** attempt)
+                        continue
+
+                if not success and self.active:
+                    self.on_log(
+                        f"💀  Gave up after {self.MAX_RETRIES} attempts: {os.path.basename(path)}",
+                        "err",
+                    )
+                    self.on_item(path, "Telegram", "Error", 0.0, self.MAX_RETRIES)
+                    self.on_skip("error")
+
+                self.on_stat("Watching…")
+
+
+# ── Folder Watcher (Smart Ignore + atomic on_moved + optional on_modified) ────
 
 
 class FolderWatcher(FileSystemEventHandler):
-    def __init__(self,sinks,exts,log_cb,stability_enabled=True,stability_delay=2.0):
-        self.sinks,self.exts,self.log=sinks,exts,log_cb
-        self.stability_enabled=stability_enabled; self.stability_delay=max(0.2,float(stability_delay or 2))
-        self._pending=set(); self._lock=threading.Lock()
-    def on_created(self,event):
-        if event.is_directory: return
-        p=event.src_path
-        if self.exts and Path(p).suffix.lower() not in self.exts: return
+    def __init__(
+        self,
+        sinks,
+        exts,
+        log_cb,
+        stability_enabled=True,
+        stability_delay=2.0,
+        file_filter: FileFilter | None = None,
+        watch_modified: bool = False,
+        is_paused_cb=None,
+    ):
+        self.sinks = sinks
+        self.exts = {e.lower() for e in (exts or [])}
+        self.log = log_cb
+        self.stability_enabled = stability_enabled
+        self.stability_delay = max(0.2, float(stability_delay or 2.0))
+        self.file_filter = file_filter or FileFilter(exts=self.exts, smart_ignore=True)
+        self.watch_modified = bool(watch_modified)
+        self.is_paused_cb = is_paused_cb or (lambda: False)
+        self._pending = set()
+        self._recent_mod = {}
+        self._lock = threading.Lock()
+
+    def _handle_path(self, path: str, label: str = "New"):
+        if not path or self.is_paused_cb():
+            return
+        ok, _reason = self.file_filter.should_include_path(path)
+        if not ok:
+            return
         with self._lock:
-            if p in self._pending: return
-            self._pending.add(p)
-        self.log(f"📄  New: {os.path.basename(p)}","accent2")
-        threading.Thread(target=self._wait_and_enqueue,args=(p,),daemon=True).start()
-    def _wait_and_enqueue(self,p):
+            if path in self._pending:
+                return
+            self._pending.add(path)
+        self.log(f"📄  {label}: {os.path.basename(path)}", "accent2")
+        threading.Thread(target=self._wait_and_enqueue, args=(path,), daemon=True).start()
+
+    def on_created(self, event):
+        if getattr(event, "is_directory", False):
+            return
+        self._handle_path(event.src_path, "New")
+
+    def on_moved(self, event):
+        """Catch atomic saves (e.g. Word/VS Code/Chrome temp -> final filename)."""
+        if getattr(event, "is_directory", False):
+            return
+        dest = getattr(event, "dest_path", "")
+        if dest:
+            self._handle_path(dest, "Saved")
+
+    def on_modified(self, event):
+        if not self.watch_modified or getattr(event, "is_directory", False):
+            return
+        path = getattr(event, "src_path", "")
+        if not path:
+            return
+        now = time.monotonic()
+        with self._lock:
+            last = self._recent_mod.get(path, 0.0)
+            if now - last < max(1.0, self.stability_delay * 1.5):
+                return
+            self._recent_mod[path] = now
+            if len(self._recent_mod) > 2000:
+                cutoff = now - 60.0
+                self._recent_mod = {k: v for k, v in self._recent_mod.items() if v >= cutoff}
+        self._handle_path(path, "Modified")
+
+    def _wait_and_enqueue(self, p):
         try:
             if self.stability_enabled:
-                last=None
+                last = None
                 while os.path.exists(p):
-                    try: state=(os.path.getsize(p),os.path.getmtime(p))
-                    except OSError: state=None
-                    if state and state==last: break
-                    last=state; time.sleep(self.stability_delay)
-            if os.path.exists(p):
-                for sink in self.sinks: sink.enqueue(p)
+                    try:
+                        state = (os.path.getsize(p), os.path.getmtime(p))
+                    except OSError:
+                        state = None
+                    if state and state == last:
+                        break
+                    last = state
+                    time.sleep(self.stability_delay)
+            if os.path.exists(p) and not self.is_paused_cb():
+                ok, reason = self.file_filter.should_include_file(p)
+                if not ok:
+                    if reason in {"min_size", "max_size"}:
+                        self.log(f"⏭  Size filter skipped: {os.path.basename(p)}", "sub")
+                    return
+                for sink in self.sinks:
+                    sink.enqueue(p)
         finally:
-            with self._lock: self._pending.discard(p)
+            with self._lock:
+                self._pending.discard(p)
+
+
+# ── Custom Modern Widgets ─────────────────────────────────────────────────────
+
+
+class ScrollableFrame(tk.Frame):
+    """Smooth vertically scrollable container with mousewheel & width sync."""
+
+    def __init__(self, parent, bg, **kw):
+        super().__init__(parent, bg=bg, **kw)
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self, bg=bg, bd=0, highlightthickness=0)
+        self.vscroll = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas, bg=bg)
+        self.inner.grid_columnconfigure(0, weight=1)
+        self._win_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.canvas.configure(yscrollcommand=self.vscroll.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.vscroll.grid(row=0, column=1, sticky="ns")
+
+        self.inner.bind("<Configure>", self._on_inner_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<Enter>", self._bind_wheel)
+        self.canvas.bind("<Leave>", self._unbind_wheel)
+        self.inner.bind("<Enter>", self._bind_wheel)
+        self.inner.bind("<Leave>", self._unbind_wheel)
+
+    def _on_inner_configure(self, _event=None):
+        try:
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def _on_canvas_configure(self, event):
+        try:
+            self.canvas.itemconfigure(self._win_id, width=event.width)
+        except tk.TclError:
+            pass
+
+    def _bind_wheel(self, _event=None):
+        try:
+            self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+            self.canvas.bind_all("<Button-4>", self._on_mousewheel)
+            self.canvas.bind_all("<Button-5>", self._on_mousewheel)
+        except tk.TclError:
+            pass
+
+    def _unbind_wheel(self, _event=None):
+        try:
+            self.canvas.unbind_all("<MouseWheel>")
+            self.canvas.unbind_all("<Button-4>")
+            self.canvas.unbind_all("<Button-5>")
+        except tk.TclError:
+            pass
+
+    def _on_mousewheel(self, event):
+        try:
+            if not self.canvas.winfo_exists():
+                return
+            bbox = self.canvas.bbox("all")
+            if not bbox or (bbox[3] - bbox[1]) <= self.canvas.winfo_height():
+                return
+            if getattr(event, "num", None) == 4:
+                delta = -1
+            elif getattr(event, "num", None) == 5:
+                delta = 1
+            else:
+                delta = int(-1 * (event.delta / 120)) if event.delta else 0
+            if delta:
+                self.canvas.yview_scroll(delta, "units")
+        except tk.TclError:
+            pass
+
+
+class LiveProgressBar(tk.Canvas):
+    """Crisp flat rounded progress bar matching the active theme."""
+
+    def __init__(self, parent, C, height=10, **kw):
+        super().__init__(parent, bg=C["prog_bg"], height=height, bd=0, highlightthickness=0, **kw)
+        self.C = C
+        self._value = 0.0
+        self.bind("<Configure>", lambda _e: self._draw())
+
+    def set_progress(self, value: float | None):
+        self._value = 0.0 if value is None else max(0.0, min(1.0, float(value)))
+        self._draw()
+
+    def _draw(self):
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 2 or h < 2:
+                return
+            self.delete("all")
+            self.create_rectangle(0, 0, w, h, fill=self.C["prog_bg"], outline="")
+            fill_w = int(w * self._value)
+            if fill_w > 0:
+                color = self.C["done"] if self._value >= 0.999 else self.C["accent"]
+                self.create_rectangle(0, 0, fill_w, h, fill=color, outline="")
+        except tk.TclError:
+            pass
 
 
 class SpeedGraph(tk.Canvas):
-    N=60
-    def __init__(self,parent,C,**kw):
-        super().__init__(parent,bg=C["graph_bg"],bd=0,highlightthickness=0,**kw)
-        self.C=C; self.pts=deque([0]*self.N,maxlen=self.N)
-        self.bind("<Configure>",lambda e:self._draw())
-    def push(self,v):
-        self.pts.append(v); self._draw()
+    N = 60
+
+    def __init__(self, parent, C, **kw):
+        super().__init__(parent, bg=C["graph_bg"], bd=0, highlightthickness=0, **kw)
+        self.C = C
+        self.pts = deque([0.0] * self.N, maxlen=self.N)
+        self.bind("<Configure>", lambda _e: self._draw())
+
+    def push(self, v):
+        self.pts.append(float(v or 0.0))
+        self._draw()
+
     def _draw(self):
-        C=self.C; w,h=self.winfo_width(),self.winfo_height()
-        if w<4 or h<4: return
+        C = self.C
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4 or h < 4:
+            return
         self.delete("all")
         for i in range(4):
-            y=int(h*i/4)
-            self.create_line(0,y,w,y,fill=C["border"],dash=(2,6))
-        pts=list(self.pts); mx=max(max(pts),1)
-        xs=[int(w*i/(self.N-1)) for i in range(self.N)]
-        ys=[int(h-(v/mx)*(h-4)) for v in pts]
-        poly=[0,h]+[x for pair in zip(xs,ys) for x in pair]+[w,h]
-        self.create_polygon(poly,fill=C["graph_fi"],outline="")
-        for i in range(len(xs)-1):
-            self.create_line(xs[i],ys[i],xs[i+1],ys[i+1],fill=C["graph_ln"],width=2,smooth=True)
-        pk=max(pts)
-        lbl=f"{pk/1024:.1f} KB/s" if pk<1048576 else f"{pk/1048576:.2f} MB/s"
-        self.create_text(w-6,6,text=lbl,anchor="ne",fill=C["graph_ln"],font=("Consolas",8))
+            y = int(h * i / 4)
+            self.create_line(0, y, w, y, fill=C["border"], dash=(2, 6))
+        pts = list(self.pts)
+        mx = max(max(pts), 1.0)
+        xs = [int(w * i / (self.N - 1)) for i in range(self.N)]
+        ys = [int(h - (v / mx) * (h - 6)) for v in pts]
+        poly = [0, h] + [x for pair in zip(xs, ys) for x in pair] + [w, h]
+        self.create_polygon(poly, fill=C["graph_fi"], outline="")
+        for i in range(len(xs) - 1):
+            self.create_line(xs[i], ys[i], xs[i + 1], ys[i + 1], fill=C["graph_ln"], width=2, smooth=True)
+        pk = max(pts)
+        lbl = f"{pk / 1024:.1f} KB/s" if pk < 1048576 else f"{pk / 1048576:.2f} MB/s"
+        self.create_text(w - 8, 6, text=f"Peak {lbl}", anchor="ne", fill=C["graph_ln"], font=("Consolas", 8, "bold"))
+
+
+# ── Main Application ──────────────────────────────────────────────────────────
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, start_minimized_arg: bool = False):
+        enable_high_dpi()
         super().__init__()
         self.title(f"TelegramBackup {VERSION}  •  {AUTHOR}")
-        self.geometry("980x680"); self.minsize(860,560); self.resizable(True,True)
-        cfg=load_cfg()
-        self.theme_name=tk.StringVar(value=cfg.get("theme","dark"))
-        self.C=THEMES[self.theme_name.get()]
-        self.v_token=tk.StringVar(value=cfg.get("token",""))
-        self.v_chat=tk.StringVar(value=cfg.get("chat_id",""))
-        self.v_telegram_enabled=tk.BooleanVar(value=cfg.get("telegram_enabled",True))
-        self.v_drive_enabled=tk.BooleanVar(value=cfg.get("drive_enabled",False))
-        self.v_drive_credentials=tk.StringVar(value=cfg.get("drive_credentials",""))
-        self.v_drive_folder_id=tk.StringVar(value=cfg.get("drive_folder_id",""))
-        self.v_drive_folder_name=tk.StringVar(value=cfg.get("drive_folder_name","TelegramBackup"))
-        self.v_drive_status=tk.StringVar(value="Not configured")
-        self.v_sub=tk.BooleanVar(value=cfg.get("subfolders",True))
-        self.v_autostart=tk.BooleanVar(value=cfg.get("autostart",False))
-        self.v_bg_mode=tk.BooleanVar(value=cfg.get("bg_mode",True))
-        self.v_min_tray=tk.BooleanVar(value=cfg.get("min_tray",True))
-        self.v_all_files=tk.BooleanVar(value=cfg.get("all_files",True))
-        self.v_start_minimized=tk.BooleanVar(value=cfg.get("start_minimized",False))
-        self.v_notifications=tk.BooleanVar(value=cfg.get("notifications",True))
-        self.v_stability_enabled=tk.BooleanVar(value=cfg.get("stability_enabled",True))
-        self.v_stability_delay=tk.StringVar(value=str(cfg.get("stability_delay",2)))
-        self.v_retry_count=tk.StringVar(value=str(cfg.get("retry_count",5)))
-        self.v_retry_delay=tk.StringVar(value=str(cfg.get("retry_delay",2)))
-        self.v_bandwidth=tk.StringVar(value=str(cfg.get("bandwidth_limit",0)))
-        self.v_limit_label=tk.StringVar(value=format_limit(parse_limit(cfg.get("bandwidth_limit",0))))
-        self.v_custom_bandwidth=tk.StringVar(value=str(cfg.get("custom_bandwidth", "")))
-        self.v_pause_offline=tk.BooleanVar(value=cfg.get("pause_when_offline",True))
-        self.v_network_interval=tk.StringVar(value=str(cfg.get("network_check_interval",30)))
-        self.v_queue_warning=tk.StringVar(value=str(cfg.get("queue_warning",2500)))
-        self.v_status=tk.StringVar(value="⏹  Stopped")
-        self.v_current=tk.StringVar(value="No active upload")
-        self.v_destination=tk.StringVar(value="—")
-        self.v_queue=tk.StringVar(value="0")
-        self.v_avg_speed=tk.StringVar(value="0 KB/s")
-        self.v_peak_speed=tk.StringVar(value="0 KB/s")
-        self.v_today_data=tk.StringVar(value="0 B")
-        self.v_health=tk.StringVar(value="Healthy")
-        self.v_summary=tk.StringVar(value="Destination: —    Queue: 0    Speed: 0 KB/s    Health: Healthy")
-        self.v_uploaded=tk.StringVar(value="0"); self.v_skipped=tk.StringVar(value="0")
-        self.v_size_skip=tk.StringVar(value="0"); self.v_err_skip=tk.StringVar(value="0")
-        self.v_dup_skip=tk.StringVar(value="0")
-        self.v_folders_n=tk.StringVar(value="0 folders"); self.v_files_n=tk.StringVar(value="0 files")
-        self.v_speed=tk.StringVar(value="0 KB/s")
-        saved_cats=set(cfg.get("categories",list(FILE_CATS.keys())))
-        self.v_cats={c:tk.BooleanVar(value=(c in saved_cats)) for c in FILE_CATS}
-        self.watch_folders=cfg.get("watch_folders",[])
-        self.n_uploaded=self.n_skipped=self.n_size=self.n_err=self.n_dup=0
-        self.speed_hist=deque([0.0]*60,maxlen=60)
-        self.uploader=None; self.drive_uploader=None; self.drive_client=None; self.sinks=[]; self.observers=[]; self.running=False
-        self.paused=False; self.pause_event=threading.Event(); self.pause_event.clear()
-        self.limiter=BandwidthLimiter(parse_limit(self.v_bandwidth.get()))
-        self.cancel_event=threading.Event(); self.network_last=None; self.network_last_check=0.0
-        self.stats=StatsManager(); self.queue_items={}; self.queue_order=[]; self.cancelled_paths=set()
-        self.tray_icon=None; self._quitting=False
-        self.cur_step=0; self.step_done=[False]*8
-        self._active_tab="main"; self._log_lines=[]; self._log_filter=tk.StringVar(value="All"); self._log_search=tk.StringVar()
-        self.ui_events=queue.Queue(); self.log_lock=threading.Lock()
+        self.geometry("1120x740")
+        self.minsize(920, 620)
+        self.resizable(True, True)
+        self._start_minimized_arg = bool(start_minimized_arg)
+
+        cfg = load_cfg()
+        theme_val = cfg.get("theme", "dark")
+        if theme_val not in THEMES:
+            theme_val = "dark"
+        self.theme_name = tk.StringVar(value=theme_val)
+        self.C = THEMES[theme_val]
+
+        # Core settings (100% backward-compatible keys + v5 defaults)
+        self.v_token = tk.StringVar(value=cfg.get("token", ""))
+        self.v_chat = tk.StringVar(value=cfg.get("chat_id", ""))
+        self.v_show_token = tk.BooleanVar(value=False)
+        self.v_telegram_enabled = tk.BooleanVar(value=cfg.get("telegram_enabled", True))
+        self.v_drive_enabled = tk.BooleanVar(value=cfg.get("drive_enabled", False))
+        self.v_drive_credentials = tk.StringVar(value=cfg.get("drive_credentials", ""))
+        self.v_drive_folder_id = tk.StringVar(value=cfg.get("drive_folder_id", ""))
+        self.v_drive_folder_name = tk.StringVar(value=cfg.get("drive_folder_name", "TelegramBackup"))
+        self.v_drive_status = tk.StringVar(value="Ready" if cfg.get("drive_credentials") else "Not configured")
+
+        self.v_sub = tk.BooleanVar(value=cfg.get("subfolders", True))
+        self.v_autostart = tk.BooleanVar(value=cfg.get("autostart", False))
+        self.v_bg_mode = tk.BooleanVar(value=cfg.get("bg_mode", True))
+        self.v_min_tray = tk.BooleanVar(value=cfg.get("min_tray", True))
+        self.v_all_files = tk.BooleanVar(value=cfg.get("all_files", True))
+        self.v_start_minimized = tk.BooleanVar(value=cfg.get("start_minimized", False))
+        self.v_notifications = tk.BooleanVar(value=cfg.get("notifications", True))
+        self.v_stability_enabled = tk.BooleanVar(value=cfg.get("stability_enabled", True))
+        self.v_stability_delay = tk.StringVar(value=str(cfg.get("stability_delay", 2)))
+        self.v_retry_count = tk.StringVar(value=str(cfg.get("retry_count", 5)))
+        self.v_retry_delay = tk.StringVar(value=str(cfg.get("retry_delay", 2)))
+        self.v_bandwidth = tk.StringVar(value=str(cfg.get("bandwidth_limit", 0)))
+        self.v_limit_label = tk.StringVar(value=format_limit(parse_limit(cfg.get("bandwidth_limit", 0))))
+        self.v_custom_bandwidth = tk.StringVar(value=str(cfg.get("custom_bandwidth", "")))
+        self.v_pause_offline = tk.BooleanVar(value=cfg.get("pause_when_offline", True))
+        self.v_network_interval = tk.StringVar(value=str(cfg.get("network_check_interval", 30)))
+        self.v_queue_warning = tk.StringVar(value=str(cfg.get("queue_warning", 2500)))
+
+        # v5.0 Smart Ignore, size filters, modified watch & Quiet Hours
+        self.v_smart_ignore = tk.BooleanVar(value=cfg.get("smart_ignore", True))
+        self.v_ignore_patterns = tk.StringVar(value=", ".join(parse_ignore_patterns(cfg.get("ignore_patterns", []))))
+        self.v_min_size_kb = tk.StringVar(value=str(cfg.get("min_file_size_kb", 0)))
+        self.v_max_size_mb = tk.StringVar(value=str(cfg.get("max_file_size_mb", 0)))
+        self.v_watch_modified = tk.BooleanVar(value=cfg.get("watch_modified", False))
+        self.v_quiet_enabled = tk.BooleanVar(value=cfg.get("quiet_hours_enabled", False))
+        self.v_quiet_start = tk.StringVar(value=str(cfg.get("quiet_hours_start", "22:00")))
+        self.v_quiet_end = tk.StringVar(value=str(cfg.get("quiet_hours_end", "07:00")))
+
+        # Live UI StringVars
+        self.v_status = tk.StringVar(value="⏹  Stopped")
+        self.v_current = tk.StringVar(value="Idle — ready for new files")
+        self.v_destination = tk.StringVar(value="—")
+        self.v_progress_pct = tk.StringVar(value="0%")
+        self.v_queue = tk.StringVar(value="0")
+        self.v_avg_speed = tk.StringVar(value="0 KB/s")
+        self.v_peak_speed = tk.StringVar(value="0 KB/s")
+        self.v_today_data = tk.StringVar(value="0 B")
+        self.v_health = tk.StringVar(value="Healthy")
+        self.v_summary = tk.StringVar(value="Queue: 0  •  Speed: 0 KB/s  •  Health: Healthy")
+        self.v_uploaded = tk.StringVar(value="0")
+        self.v_skipped = tk.StringVar(value="0")
+        self.v_size_skip = tk.StringVar(value="0")
+        self.v_err_skip = tk.StringVar(value="0")
+        self.v_dup_skip = tk.StringVar(value="0")
+        self.v_folders_n = tk.StringVar(value="0 folders")
+        self.v_files_n = tk.StringVar(value="Scanning…")
+        self.v_speed = tk.StringVar(value="0 KB/s")
+
+        saved_cats = set(cfg.get("categories", list(FILE_CATS.keys())))
+        self.v_cats = {c: tk.BooleanVar(value=(c in saved_cats)) for c in FILE_CATS}
+        self.watch_folders = list(cfg.get("watch_folders", []))
+        self.paused_folders = set(cfg.get("paused_folders", []))
+        self.folder_counts = {}
+        self._counting_files = False
+        self._scan_stop = threading.Event()
+
+        self.n_uploaded = self.n_skipped = self.n_size = self.n_err = self.n_dup = 0
+        self.speed_hist = deque([0.0] * 60, maxlen=60)
+        self.current_progress = 0.0
+        self.uploader = None
+        self.drive_uploader = None
+        self.drive_client = None
+        self.sinks = []
+        self.observers = []
+        self.running = False
+        self.paused = False
+        self._quiet_paused = False
+        self.limiter = BandwidthLimiter(parse_limit(self.v_bandwidth.get()))
+        self.cancel_event = threading.Event()
+        self.network_last = None
+        self.network_last_check = 0.0
+        self.stats = StatsManager()
+        self.queue_items = {}
+        self.queue_order = []
+        self.cancelled_paths = set()
+        self.tray_icon = None
+        self._quitting = False
+
+        self.cur_step = 0
+        self.step_done = [False] * 8
+        self._active_tab = "main"
+        self._log_lines = []
+        self._log_filter = tk.StringVar(value="All")
+        self._log_search = tk.StringVar()
+        self._log_search_trace_id = None
+        self.ui_events = queue.Queue()
+        self.log_lock = threading.Lock()
+
         has_telegram = self.v_telegram_enabled.get() and cfg.get("token") and cfg.get("chat_id")
         has_drive = self.v_drive_enabled.get() and cfg.get("drive_credentials")
         if (has_telegram or has_drive) and self.watch_folders:
-            self.cur_step=8
-            for i in range(8): self.step_done[i]=True
+            self.cur_step = 8
+            for i in range(8):
+                self.step_done[i] = True
+
+        self._set_window_icon()
+        self._configure_ttk_styles()
         self.configure(bg=self.C["bg"])
         self._build_layout()
-        self.protocol("WM_DELETE_WINDOW",self._on_close)
-        if self.cur_step==8: self.after(500,self._start_backup)
-        self._refresh_fc(); self.after(100,self._poll_ui_events)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        if self.cur_step == 8:
+            self.after(400, self._start_backup)
+            if self.v_start_minimized.get() or self._start_minimized_arg:
+                self.after(150, self._apply_start_minimized)
+        self._refresh_fc()
+        self.after(100, self._poll_ui_events)
+        self.after(5000, self._quiet_hours_tick)
+
+    # ── Window icon & ttk styling ─────────────────────────────────────────────
+
+    def _set_window_icon(self):
+        ico = resource_path(os.path.join("assets", "app_icon.ico"))
+        if os.path.isfile(ico):
+            try:
+                self.iconbitmap(ico)
+            except Exception:
+                pass
+            if TRAY_OK and Image is not None:
+                try:
+                    from PIL import ImageTk
+                    with Image.open(ico) as im:
+                        self._tk_icon = ImageTk.PhotoImage(im.convert("RGBA").resize((32, 32)))
+                        self.iconphoto(True, self._tk_icon)
+                except Exception:
+                    pass
+
+    def _configure_ttk_styles(self):
+        C = self.C
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Treeview",
+            background=C["bg"],
+            foreground=C["text"],
+            fieldbackground=C["bg"],
+            borderwidth=0,
+            rowheight=28,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Treeview.Heading",
+            background=C["card2"],
+            foreground=C["sub"],
+            borderwidth=0,
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", C["active_nav"])],
+            foreground=[("selected", C["accent"])],
+        )
+        style.configure(
+            "Vertical.TScrollbar",
+            background=C["tag"],
+            troughcolor=C["bg"],
+            bordercolor=C["bg"],
+            arrowcolor=C["sub"],
+            relief="flat",
+        )
+
+    def _apply_start_minimized(self):
+        if self._quitting:
+            return
+        if self.v_min_tray.get() and TRAY_OK:
+            self.withdraw()
+            if not self.tray_icon:
+                self._start_tray()
+            self._log("🔔  Started minimized to system tray.", "sub")
+        else:
+            self.iconify()
+            self._log("🔔  Started minimized to taskbar.", "sub")
 
     def _apply_theme(self):
-        self.C=THEMES[self.theme_name.get()]; self.configure(bg=self.C["bg"])
+        self.C = THEMES[self.theme_name.get()]
+        self._configure_ttk_styles()
+        self.configure(bg=self.C["bg"])
 
     def _toggle_theme(self):
-        self.theme_name.set("light" if self.theme_name.get()=="dark" else "dark")
-        self._apply_theme(); self._save(); self._rebuild()
+        self.theme_name.set("light" if self.theme_name.get() == "dark" else "dark")
+        self._apply_theme()
+        self._save()
+        self._rebuild()
 
     def _rebuild(self):
-        for w in self.winfo_children(): w.destroy()
+        for w in self.winfo_children():
+            w.destroy()
         self._build_layout()
-        if self.cur_step==8 and hasattr(self,"log_box"): self._repopulate_log()
+        if self.cur_step == 8 and hasattr(self, "log_box"):
+            self._repopulate_log()
+
+    # ── Modern Big-Button helper ──────────────────────────────────────────────
+
+    def _big_btn(self, parent, text, command, bg=None, fg=None, hover=None,
+                 padx=18, pady=10, font=("Segoe UI", 10, "bold"), state="normal"):
+        C = self.C
+        bg = bg or C["tag"]
+        fg = fg or C["text"]
+        hover = hover or C["hover"]
+        btn = tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=bg,
+            fg=fg,
+            activebackground=hover,
+            activeforeground=fg,
+            font=font,
+            relief="flat",
+            bd=0,
+            cursor="hand2",
+            padx=padx,
+            pady=pady,
+            state=state,
+        )
+        btn._base_bg = bg
+        btn._hover_bg = hover
+
+        def _enter(_e, b=btn):
+            if str(b["state"]) != "disabled":
+                b.configure(bg=b._hover_bg)
+
+        def _leave(_e, b=btn):
+            b.configure(bg=b._base_bg)
+
+        btn.bind("<Enter>", _enter)
+        btn.bind("<Leave>", _leave)
+        return btn
+
+    # ── Layout & Single Sidebar (no duplicate top tabs) ───────────────────────
 
     def _build_layout(self):
-        C=self.C
-        self.grid_rowconfigure(0,weight=1); self.grid_columnconfigure(0,weight=0); self.grid_columnconfigure(1,weight=1)
-        self.sidebar=tk.Frame(self,bg=C["sidebar"],width=244)
-        self.sidebar.grid(row=0,column=0,sticky="nsew"); self.sidebar.grid_propagate(False)
-        self.content=tk.Frame(self,bg=C["bg"])
-        self.content.grid(row=0,column=1,sticky="nsew")
-        self.content.grid_rowconfigure(0,weight=1); self.content.grid_columnconfigure(0,weight=1)
-        self._build_sidebar(); self._render_page()
+        C = self.C
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1)
+        self.sidebar = tk.Frame(self, bg=C["sidebar"], width=256)
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar.grid_propagate(False)
+        self.content = tk.Frame(self, bg=C["bg"])
+        self.content.grid(row=0, column=1, sticky="nsew")
+        self.content.grid_rowconfigure(0, weight=1)
+        self.content.grid_columnconfigure(0, weight=1)
+        self._build_sidebar()
+        self._render_page()
 
     def _build_sidebar(self):
-        C=self.C
-        for w in self.sidebar.winfo_children(): w.destroy()
-        # accent stripe
-        tk.Frame(self.sidebar,bg=C["accent"],height=3).pack(fill="x")
-        # logo
-        top=tk.Frame(self.sidebar,bg=C["sidebar"]); top.pack(fill="x",pady=(14,0))
-        tk.Label(top,text="📡",font=("Segoe UI Emoji",26),bg=C["sidebar"],fg=C["accent"]).pack()
-        tk.Label(top,text="TelegramBackup",font=("Consolas",12,"bold"),bg=C["sidebar"],fg=C["text"]).pack()
-        tk.Label(top,text=f"{VERSION}  •  {AUTHOR}",font=("Consolas",8,"italic"),bg=C["sidebar"],fg=C["accent"]).pack()
-        tk.Label(top,text=f"🖥️  {get_machine_id()}",font=("Consolas",8),bg=C["sidebar"],fg=C["sub"]).pack(pady=(2,10))
+        C = self.C
+        for w in self.sidebar.winfo_children():
+            w.destroy()
+
+        tk.Frame(self.sidebar, bg=C["accent"], height=3).pack(fill="x")
+
+        # Brand header
+        top = tk.Frame(self.sidebar, bg=C["sidebar"])
+        top.pack(fill="x", pady=(16, 10), padx=14)
+        tk.Label(top, text="📡", font=("Segoe UI Emoji", 26), bg=C["sidebar"], fg=C["accent"]).pack()
+        tk.Label(top, text="TelegramBackup", font=("Segoe UI", 13, "bold"), bg=C["sidebar"], fg=C["text"]).pack()
+        tk.Label(top, text=f"{VERSION}  •  {AUTHOR}", font=("Segoe UI", 9, "bold"), bg=C["sidebar"], fg=C["accent"]).pack(pady=(1, 0))
+        tk.Label(top, text=f"PC ID: {get_machine_id()}", font=("Consolas", 8), bg=C["sidebar"], fg=C["sub"]).pack(pady=(2, 0))
         self._sdiv()
-        if self.cur_step<8:
-            for i,(num,title,icon) in enumerate(WIZARD_STEPS):
-                ic=i==self.cur_step; id_=self.step_done[i]; il=i>self.cur_step
-                bg=C["hover"] if ic else C["sidebar"]
-                fg=C["accent"] if ic else (C["done"] if id_ else (C["sub"] if il else C["text"]))
-                dbg=C["accent"] if ic else (C["done"] if id_ else C["border"])
-                dfg=C["sidebar"] if (ic or id_) else C["sub"]
-                dt="✓" if (id_ and not ic) else str(num)
-                row=tk.Frame(self.sidebar,bg=bg); row.pack(fill="x",padx=6,pady=1)
-                if not il: row.configure(cursor="hand2"); row.bind("<Button-1>",lambda e,x=i:self._goto(x))
-                tk.Label(row,text=dt,width=2,font=("Consolas",8,"bold"),bg=dbg,fg=dfg,pady=2).pack(side="left",padx=(8,6),pady=6)
-                tk.Label(row,text=f"{icon}  {title}",font=("Consolas",8),bg=bg,fg=fg).pack(side="left",pady=6)
+
+        if self.cur_step < 8:
+            for i, (num, title, icon) in enumerate(WIZARD_STEPS):
+                ic = i == self.cur_step
+                id_ = self.step_done[i]
+                il = i > self.cur_step
+                bg = C["active_nav"] if ic else C["sidebar"]
+                fg = C["accent"] if ic else (C["done"] if id_ else (C["sub"] if il else C["text"]))
+                dbg = C["accent"] if ic else (C["done"] if id_ else C["border"])
+                dfg = C["btn_fg_dark"] if (ic or id_) else C["sub"]
+                dt = "✓" if (id_ and not ic) else str(num)
+                row = tk.Frame(self.sidebar, bg=bg)
+                row.pack(fill="x", padx=8, pady=2)
+                if not il:
+                    row.configure(cursor="hand2")
+                    row.bind("<Button-1>", lambda _e, x=i: self._goto(x))
+                b_lbl = tk.Label(row, text=dt, width=2, font=("Segoe UI", 8, "bold"), bg=dbg, fg=dfg, pady=2)
+                b_lbl.pack(side="left", padx=(8, 8), pady=6)
+                t_lbl = tk.Label(row, text=f"{icon}  {title}", font=("Segoe UI", 9, "bold" if ic else "normal"), bg=bg, fg=fg)
+                t_lbl.pack(side="left", pady=6)
+                if not il:
+                    b_lbl.bind("<Button-1>", lambda _e, x=i: self._goto(x))
+                    t_lbl.bind("<Button-1>", lambda _e, x=i: self._goto(x))
         else:
-            for lbl,tab,icon in [
-                ("Dashboard","main","📊"),
-                ("Backup Sources","folders","📁"),
-                ("Destinations","destinations","☁"),
-                ("File Filters","filetypes","🗂"),
-                ("Activity","activity","☷"),
-                ("Statistics","stats","▥"),
-                ("Settings","settings","⚙"),
-            ]:
-                cmd=lambda x=tab:self._switch_tab(x)
-                act=self._active_tab==tab
-                bg=C["hover"] if act else C["sidebar"]; fg=C["accent"] if act else C["text"]
-                f=tk.Frame(self.sidebar,bg=bg,cursor="hand2"); f.pack(fill="x",padx=6,pady=1)
-                f.bind("<Button-1>",lambda e,c=cmd:c())
-                f.bind("<Enter>",lambda e,fr=f:fr.configure(bg=C["hover"]))
-                f.bind("<Leave>",lambda e,fr=f,ob=bg:fr.configure(bg=ob))
-                tk.Label(f,text=f"{icon}  {lbl}",font=("Segoe UI",9),bg=bg,fg=fg).pack(side="left",padx=14,pady=9)
+            nav_items = [
+                ("Dashboard", "main", "📊"),
+                ("Backup Sources", "folders", "📁"),
+                ("Destinations", "destinations", "☁️"),
+                ("File Filters", "filetypes", "🗂️"),
+                ("Activity & Queue", "activity", "📋"),
+                ("Statistics", "stats", "📈"),
+                ("Settings", "settings", "⚙️"),
+            ]
+            for lbl, tab, icon in nav_items:
+                act = self._active_tab == tab
+                bg = C["active_nav"] if act else C["sidebar"]
+                fg = C["accent"] if act else C["text"]
+                row = tk.Frame(self.sidebar, bg=bg, cursor="hand2")
+                row.pack(fill="x", padx=10, pady=2)
+                if act:
+                    tk.Frame(row, bg=C["accent"], width=4).pack(side="left", fill="y")
+                else:
+                    tk.Frame(row, bg=bg, width=4).pack(side="left", fill="y")
+                text_lbl = tk.Label(
+                    row,
+                    text=f"{icon}   {lbl}",
+                    font=("Segoe UI", 10, "bold" if act else "normal"),
+                    bg=bg,
+                    fg=fg,
+                    anchor="w",
+                )
+                text_lbl.pack(side="left", fill="x", expand=True, padx=10, pady=10)
+                cmd = lambda _e=None, x=tab: self._switch_tab(x)
+                row.bind("<Button-1>", cmd)
+                text_lbl.bind("<Button-1>", cmd)
+                if not act:
+                    def _on_in(_e, r=row, l=text_lbl):
+                        r.configure(bg=C["hover"])
+                        l.configure(bg=C["hover"])
+                    def _on_out(_e, r=row, l=text_lbl, ob=bg):
+                        r.configure(bg=ob)
+                        l.configure(bg=ob)
+                    row.bind("<Enter>", _on_in)
+                    row.bind("<Leave>", _on_out)
+                    text_lbl.bind("<Enter>", _on_in)
+                    text_lbl.bind("<Leave>", _on_out)
+
+        # Push footer to bottom
+        spacer = tk.Frame(self.sidebar, bg=C["sidebar"])
+        spacer.pack(fill="both", expand=True)
+
         self._sdiv()
-        self._status_lbl=tk.Label(self.sidebar,textvariable=self.v_status,font=("Consolas",8),bg=C["sidebar"],fg=C["accent"],width=28,anchor="w"); self._status_lbl.pack(padx=10,pady=(4,2))
-        rw=tk.Frame(self.sidebar,bg=C["sidebar"]); rw.pack(fill="x",padx=8,pady=2)
-        for var,lbl,clr in [(self.v_uploaded,"✅ sent",C["done"]),(self.v_skipped,"⏭ skip",C["warn"])]:
-            f=tk.Frame(rw,bg=C["tag"]); f.pack(side="left",expand=True,fill="x",padx=2)
-            tk.Label(f,textvariable=var,font=("Consolas",11,"bold"),bg=C["tag"],fg=clr,width=6,anchor="center").pack()
-            tk.Label(f,text=lbl,font=("Consolas",7),bg=C["tag"],fg=C["sub"]).pack(pady=(0,4))
-        self._sdiv()
-        is_dark=self.theme_name.get()=="dark"
-        tk.Label(self.sidebar,text="●  "+("Ready" if self.running else "Stopped"),font=("Segoe UI",9,"bold"),bg=C["sidebar"],fg=C["done"] if self.running else C["sub"]).pack(anchor="w",padx=14,pady=(8,2))
-        tk.Button(self.sidebar,text="☀  Light Mode" if is_dark else "☾  Dark Mode",
-                  command=self._toggle_theme,bg=C["tag"],fg=C["text"],font=("Consolas",9),
-                  relief="flat",cursor="hand2",pady=6).pack(fill="x",padx=10,pady=(4,12))
+        self._status_lbl = tk.Label(
+            self.sidebar,
+            textvariable=self.v_status,
+            font=("Segoe UI", 9, "bold"),
+            bg=C["sidebar"],
+            fg=C["done"] if (self.running and not self.paused and not self._quiet_paused) else C["warn"],
+            anchor="w",
+            wraplength=228,
+            justify="left",
+        )
+        self._status_lbl.pack(fill="x", padx=14, pady=(4, 6))
+
+        rw = tk.Frame(self.sidebar, bg=C["sidebar"])
+        rw.pack(fill="x", padx=10, pady=(0, 6))
+        for var, lbl, clr in [(self.v_uploaded, "Uploaded", C["done"]), (self.v_skipped, "Skipped", C["warn"])]:
+            card = tk.Frame(rw, bg=C["tag"])
+            card.pack(side="left", expand=True, fill="x", padx=3)
+            tk.Label(card, textvariable=var, font=("Consolas", 12, "bold"), bg=C["tag"], fg=clr).pack(pady=(5, 0))
+            tk.Label(card, text=lbl, font=("Segoe UI", 8), bg=C["tag"], fg=C["sub"]).pack(pady=(0, 5))
+
+        is_dark = self.theme_name.get() == "dark"
+        self._big_btn(
+            self.sidebar,
+            "☀️  Light Theme" if is_dark else "🌙  Dark Theme",
+            self._toggle_theme,
+            bg=C["tag"],
+            fg=C["text"],
+            hover=C["hover"],
+            padx=10,
+            pady=8,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(fill="x", padx=12, pady=(4, 14))
 
     def _sdiv(self):
-        tk.Frame(self.sidebar,bg=self.C["border"],height=1).pack(fill="x",padx=10,pady=4)
+        tk.Frame(self.sidebar, bg=self.C["border"], height=1).pack(fill="x", padx=12, pady=5)
 
     def _render_page(self):
-        for w in self.content.winfo_children(): w.destroy()
-        if self.cur_step==8: self._page_dashboard()
-        else: [self._p1,self._p2,self._p3,self._p4,self._p5,self._p6,self._p7,self._p8][self.cur_step]()
+        for w in self.content.winfo_children():
+            w.destroy()
+        if self.cur_step == 8:
+            self._page_dashboard()
+        else:
+            [self._p1, self._p2, self._p3, self._p4, self._p5, self._p6, self._p7, self._p8][self.cur_step]()
 
-    def _goto(self,idx): self.cur_step=idx; self._build_sidebar(); self._render_page()
-    def _goto_wizard(self): self.cur_step=0; self._build_sidebar(); self._render_page()
-    def _switch_tab(self,tab):
-        self._active_tab=tab; self._build_sidebar()
-        for w in self.content.winfo_children(): w.destroy()
-        self._page_dashboard()
+    def _goto(self, idx):
+        self.cur_step = idx
+        self._build_sidebar()
+        self._render_page()
+
+    def _goto_wizard(self):
+        self.cur_step = 0
+        self._build_sidebar()
+        self._render_page()
+
+    def _switch_tab(self, tab):
+        self._active_tab = tab
+        self._build_sidebar()
+        self._render_page()
 
     # ── Wizard helpers ────────────────────────────────────────────────────────
+
     def _outer(self):
-        C=self.C; f=tk.Frame(self.content,bg=C["bg"])
-        f.grid(row=0,column=0,sticky="nsew",padx=32,pady=24); f.grid_columnconfigure(0,weight=1)
+        C = self.C
+        f = tk.Frame(self.content, bg=C["bg"])
+        f.grid(row=0, column=0, sticky="nsew", padx=32, pady=24)
+        f.grid_columnconfigure(0, weight=1)
         return f
 
-    def _whdr(self,parent):
-        C=self.C; num,title,icon=WIZARD_STEPS[self.cur_step]
-        tk.Label(parent,text=f"STEP {num} OF 8",font=("Consolas",8),bg=C["bg"],fg=C["sub"]).grid(row=0,column=0,sticky="w")
-        hf=tk.Frame(parent,bg=C["bg"]); hf.grid(row=1,column=0,sticky="w",pady=(2,16))
-        tk.Label(hf,text=icon+" ",font=("Segoe UI Emoji",20),bg=C["bg"]).pack(side="left")
-        tk.Label(hf,text=title,font=("Consolas",20,"bold"),bg=C["bg"],fg=C["text"]).pack(side="left")
+    def _whdr(self, parent):
+        C = self.C
+        num, title, icon = WIZARD_STEPS[self.cur_step]
+        tk.Label(parent, text=f"STEP {num} OF 8", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["accent"]).grid(row=0, column=0, sticky="w")
+        hf = tk.Frame(parent, bg=C["bg"])
+        hf.grid(row=1, column=0, sticky="w", pady=(2, 16))
+        tk.Label(hf, text=icon + " ", font=("Segoe UI Emoji", 20), bg=C["bg"]).pack(side="left")
+        tk.Label(hf, text=title, font=("Segoe UI", 20, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
 
-    def _wbox(self,parent,lines,row=0):
-        C=self.C; b=tk.Frame(parent,bg=C["card"],highlightbackground=C["border"],highlightthickness=1)
-        b.grid(row=row,column=0,sticky="ew",pady=(0,10))
-        for i,(icon,text) in enumerate(lines):
-            r=tk.Frame(b,bg=C["card"]); r.pack(fill="x",padx=14,pady=(8 if i==0 else 2,2 if i<len(lines)-1 else 8))
-            tk.Label(r,text=icon,font=("Segoe UI Emoji",12),bg=C["card"]).pack(side="left",padx=(0,8))
-            tk.Label(r,text=text,font=("Consolas",9),bg=C["card"],fg=C["text"],wraplength=500,justify="left").pack(side="left",fill="x",expand=True)
+    def _wbox(self, parent, lines, row=0):
+        C = self.C
+        b = tk.Frame(parent, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        b.grid(row=row, column=0, sticky="ew", pady=(0, 12))
+        for i, (icon, text) in enumerate(lines):
+            r = tk.Frame(b, bg=C["card"])
+            r.pack(fill="x", padx=16, pady=(10 if i == 0 else 3, 3 if i < len(lines) - 1 else 10))
+            tk.Label(r, text=icon, font=("Segoe UI Emoji", 12), bg=C["card"]).pack(side="left", padx=(0, 10))
+            tk.Label(r, text=text, font=("Segoe UI", 10), bg=C["card"], fg=C["text"], wraplength=580, justify="left").pack(side="left", fill="x", expand=True)
 
-    def _wtip(self,parent,text,row=0,color=None):
-        C=self.C; color=color or C["warn"]
-        f=tk.Frame(parent,bg=C["tag"],highlightbackground=color,highlightthickness=1)
-        f.grid(row=row,column=0,sticky="ew",pady=(0,8))
-        tk.Label(f,text=text,font=("Consolas",8),bg=C["tag"],fg=color,wraplength=560,justify="left",pady=8).pack(padx=12,anchor="w")
+    def _wtip(self, parent, text, row=0, color=None):
+        C = self.C
+        color = color or C["warn"]
+        f = tk.Frame(parent, bg=C["tag"], highlightbackground=color, highlightthickness=1)
+        f.grid(row=row, column=0, sticky="ew", pady=(0, 10))
+        tk.Label(f, text=text, font=("Segoe UI", 9), bg=C["tag"], fg=color, wraplength=620, justify="left", pady=8).pack(padx=14, anchor="w")
 
-    def _wlink(self,parent,text,url,row=0):
-        C=self.C
-        tk.Button(parent,text=f"🌐  {text}",command=lambda:webbrowser.open(url),
-                  bg=C["accent2"],fg="white",font=("Consolas",9),relief="flat",cursor="hand2",padx=12,pady=5
-                  ).grid(row=row,column=0,sticky="w",pady=(0,10))
+    def _wlink(self, parent, text, url, row=0):
+        C = self.C
+        self._big_btn(
+            parent,
+            f"🌐  {text}",
+            lambda: webbrowser.open(url),
+            bg=C["accent2"],
+            fg="white",
+            hover=C["accent2_hover"],
+            padx=14,
+            pady=8,
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=row, column=0, sticky="w", pady=(0, 10))
 
-    def _wentry(self,parent,label,var,row=0,show=""):
-        C=self.C
-        tk.Label(parent,text=label,font=("Consolas",8,"bold"),bg=C["bg"],fg=C["sub"]).grid(row=row,column=0,sticky="w",pady=(10,2))
-        e=tk.Entry(parent,textvariable=var,font=("Consolas",11),bg=C["inp"],fg=C["text"],relief="flat",
-                   insertbackground=C["text"],bd=0,show=show,highlightbackground=C["border"],highlightthickness=1)
-        e.grid(row=row+1,column=0,sticky="ew",ipady=8)
+    def _wentry(self, parent, label, var, row=0, show="", pad_x=0):
+        C = self.C
+        pbg = parent.cget("bg")
+        tk.Label(parent, text=label, font=("Segoe UI", 8, "bold"), bg=pbg, fg=C["sub"]).grid(
+            row=row, column=0, sticky="w", padx=pad_x, pady=(8, 2)
+        )
+        e = tk.Entry(
+            parent,
+            textvariable=var,
+            font=("Consolas", 10),
+            bg=C["inp"],
+            fg=C["text"],
+            relief="flat",
+            insertbackground=C["text"],
+            bd=0,
+            show=show,
+            highlightbackground=C["border"],
+            highlightthickness=1,
+        )
+        e.grid(row=row + 1, column=0, sticky="ew", padx=pad_x, ipady=8)
         return e
 
-    def _wfb(self,parent,row):
-        C=self.C; lbl=tk.Label(parent,text="",font=("Consolas",8),bg=C["bg"],fg=C["warn"])
-        lbl.grid(row=row,column=0,sticky="w",pady=2); return lbl
+    def _wfb(self, parent, row):
+        C = self.C
+        pbg = parent.cget("bg")
+        lbl = tk.Label(parent, text="", font=("Segoe UI", 9), bg=pbg, fg=C["warn"], wraplength=600, justify="left")
+        lbl.grid(row=row, column=0, sticky="w", pady=3)
+        return lbl
 
-    def _wnav(self,parent,row,back=True,next_cmd=None,next_text="Next  →"):
-        C=self.C; f=tk.Frame(parent,bg=C["bg"]); f.grid(row=row,column=0,sticky="ew",pady=(16,0))
-        if back and self.cur_step>0:
-            tk.Button(f,text="← Back",command=lambda:self._goto(self.cur_step-1),
-                      bg=C["tag"],fg=C["sub"],font=("Consolas",9),relief="flat",cursor="hand2",padx=14,pady=7).pack(side="left")
+    def _wnav(self, parent, row, back=True, next_cmd=None, next_text="Next  →"):
+        C = self.C
+        f = tk.Frame(parent, bg=parent.cget("bg"))
+        f.grid(row=row, column=0, sticky="ew", pady=(18, 0))
+        if back and self.cur_step > 0:
+            self._big_btn(
+                f, "← Back", lambda: self._goto(self.cur_step - 1),
+                bg=C["tag"], fg=C["text"], hover=C["hover"], padx=16, pady=9, font=("Segoe UI", 10),
+            ).pack(side="left")
         if next_cmd:
-            tk.Button(f,text=next_text,command=next_cmd,
-                      bg=C["accent"],fg=C["sidebar"],font=("Consolas",10,"bold"),relief="flat",cursor="hand2",padx=22,pady=7).pack(side="right")
+            self._big_btn(
+                f, next_text, next_cmd,
+                bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=24, pady=9, font=("Segoe UI", 10, "bold"),
+            ).pack(side="right")
 
     # ── Wizard pages ──────────────────────────────────────────────────────────
+
     def _p1(self):
-        b=self._outer(); self._whdr(b)
-        self._wbox(b,[("1️⃣","Open Telegram and search for @BotFather."),
-                      ("2️⃣","Send /newbot — pick a name and a username ending in 'bot'."),
-                      ("3️⃣","BotFather sends a TOKEN — copy it, you need it in Step 3.")],row=2)
-        self._wlink(b,"Open @BotFather","https://t.me/BotFather",row=3)
-        self._wtip(b,"💡  Token looks like:  1234567890:REPLACE_WITH_BOT_TOKEN",row=4)
-        tk.Checkbutton(b,text="  Enable Telegram Backup",variable=self.v_telegram_enabled,
-                       bg=self.C["bg"],fg=self.C["text"],selectcolor=self.C["tag"],
-                       activebackground=self.C["bg"],font=("Consolas",10,"bold"),cursor="hand2").grid(row=5,column=0,sticky="w",pady=(4,0))
-        tk.Label(b,text="Uncheck this if you want Google Drive only.",font=("Consolas",8),bg=self.C["bg"],fg=self.C["sub"]).grid(row=6,column=0,sticky="w")
-        self._wnav(b,20,back=False,next_cmd=lambda:self._next(0),next_text="Continue  →")
+        b = self._outer()
+        self._whdr(b)
+        self._wbox(
+            b,
+            [
+                ("1️⃣", "Open Telegram and search for @BotFather."),
+                ("2️⃣", "Send /newbot — pick a name and a username ending in 'bot'."),
+                ("3️⃣", "BotFather sends a TOKEN — copy it, you need it in Step 3."),
+            ],
+            row=2,
+        )
+        self._wlink(b, "Open @BotFather", "https://t.me/BotFather", row=3)
+        self._wtip(b, "💡  Token looks like:  1234567890:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxx", row=4)
+        tk.Checkbutton(
+            b,
+            text="  Enable Telegram Backup",
+            variable=self.v_telegram_enabled,
+            bg=self.C["bg"],
+            fg=self.C["text"],
+            selectcolor=self.C["tag"],
+            activebackground=self.C["bg"],
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+        ).grid(row=5, column=0, sticky="w", pady=(6, 0))
+        tk.Label(b, text="Uncheck this if you want Google Drive only.", font=("Segoe UI", 9), bg=self.C["bg"], fg=self.C["sub"]).grid(row=6, column=0, sticky="w")
+        self._wnav(b, 20, back=False, next_cmd=lambda: self._next(0), next_text="Continue  →")
 
     def _p2(self):
-        b=self._outer(); self._whdr(b)
+        b = self._outer()
+        self._whdr(b)
         if not self.v_telegram_enabled.get():
-            self._wbox(b,[("☁️","Telegram Backup is disabled."),("✅","Continue to the folder and Google Drive setup.")],row=2)
-            self._wnav(b,20,next_cmd=lambda:self._next(1),next_text="Skip Telegram  →")
+            self._wbox(b, [("☁️", "Telegram Backup is disabled."), ("✅", "Continue to the folder and Google Drive setup.")], row=2)
+            self._wnav(b, 20, next_cmd=lambda: self._next(1), next_text="Skip Telegram  →")
             return
-        self._wbox(b,[("1️⃣","Open your Telegram group or channel."),
-                      ("2️⃣","Tap group name → Add Members → search your bot username."),
-                      ("3️⃣","For channels: make it Admin with Post Messages permission."),
-                      ("4️⃣","Add @userinfobot to the group — it replies instantly with the group ID.")],row=2)
-        self._wlink(b,"Open @userinfobot","https://t.me/userinfobot",row=3)
-        self._wtip(b,"💡  Group IDs are negative: -1001234567890  |  Channel: @mychannel",row=4,color=self.C["accent"])
-        self._wnav(b,20,next_cmd=lambda:self._next(1),next_text="Bot is in group  →")
+        self._wbox(
+            b,
+            [
+                ("1️⃣", "Open your Telegram group or channel."),
+                ("2️⃣", "Tap group name → Add Members → search your bot username."),
+                ("3️⃣", "For channels: make it Admin with Post Messages permission."),
+                ("4️⃣", "Add @userinfobot to the group — it replies instantly with the group ID."),
+            ],
+            row=2,
+        )
+        self._wlink(b, "Open @userinfobot", "https://t.me/userinfobot", row=3)
+        self._wtip(b, "💡  Group IDs are negative: -1001234567890  |  Channel: @mychannel", row=4, color=self.C["accent"])
+        self._wnav(b, 20, next_cmd=lambda: self._next(1), next_text="Bot is in group  →")
 
     def _p3(self):
-        C=self.C; b=self._outer(); b.grid_columnconfigure(0,weight=1); self._whdr(b)
+        C = self.C
+        b = self._outer()
+        self._whdr(b)
         if not self.v_telegram_enabled.get():
-            self._wbox(b,[("☁️","Telegram Backup is disabled."),("✅","No bot token is needed for Google Drive-only mode.")],row=2)
-            self._wnav(b,20,next_cmd=lambda:self._next(2),next_text="Skip Telegram  →")
+            self._wbox(b, [("☁️", "Telegram Backup is disabled."), ("✅", "No bot token is needed for Google Drive-only mode.")], row=2)
+            self._wnav(b, 20, next_cmd=lambda: self._next(2), next_text="Skip Telegram  →")
             return
-        self._wentry(b,"BOT TOKEN",self.v_token,row=2)
-        self.fb3=self._wfb(b,4)
-        tk.Button(b,text="🔍  Test Connection",command=self._test_token,
-                  bg=C["tag"],fg=C["text"],font=("Consolas",9),relief="flat",cursor="hand2",padx=12,pady=5
-                  ).grid(row=5,column=0,sticky="w",pady=(6,0))
-        self._wnav(b,20,next_cmd=self._val3)
+        self._wentry(b, "BOT TOKEN", self.v_token, row=2)
+        self.fb3 = self._wfb(b, 4)
+        self._big_btn(
+            b,
+            "🔍  Test Connection",
+            lambda: self._test_telegram_token(self.fb3),
+            bg=C["tag"],
+            fg=C["text"],
+            hover=C["hover"],
+            padx=16,
+            pady=8,
+            font=("Segoe UI", 9, "bold"),
+        ).grid(row=5, column=0, sticky="w", pady=(8, 0))
+        self._wnav(b, 20, next_cmd=self._val3)
+
+    def _test_telegram_token(self, feedback_label):
+        t = self.v_token.get().strip()
+        if not t:
+            if feedback_label and feedback_label.winfo_exists():
+                feedback_label.config(text="⚠  Paste bot token first.", fg=self.C["warn"])
+            return
+        if feedback_label and feedback_label.winfo_exists():
+            feedback_label.config(text="⏳  Connecting to Telegram…", fg=self.C["sub"])
+
+        async def _check():
+            async with Bot(token=t) as bot:
+                info = await bot.get_me()
+                return f"✅  Connected as @{info.username} ({info.first_name})", True
+
+        def run():
+            loop = asyncio.new_event_loop()
+            try:
+                msg, ok = loop.run_until_complete(_check())
+            except Exception as exc:
+                msg, ok = f"❌  {exc}", False
+            finally:
+                loop.close()
+
+            def _apply():
+                if feedback_label and feedback_label.winfo_exists():
+                    feedback_label.config(text=msg, fg=self.C["done"] if ok else self.C["err"])
+
+            self._post_ui(_apply)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _test_token(self):
-        t=self.v_token.get().strip()
-        if not t: self.fb3.config(text="⚠  Paste token first."); return
-        self.fb3.config(text="⏳  Connecting…",fg=self.C["sub"]); self.update()
-        async def _t():
-            try: info=await Bot(token=t).get_me(); return f"✅  @{info.username}",True
-            except Exception as e: return f"❌  {e}",False
-        def run():
-            loop=asyncio.new_event_loop(); msg,ok=loop.run_until_complete(_t()); loop.close()
-            self.fb3.config(text=msg,fg=self.C["done"] if ok else self.C["err"])
-        threading.Thread(target=run,daemon=True).start()
+        self._test_telegram_token(getattr(self, "fb3", None))
 
     def _val3(self):
-        if not self.v_telegram_enabled.get(): self._next(2); return
-        if not self.v_token.get().strip(): self.fb3.config(text="⚠  Token required."); return
+        if not self.v_telegram_enabled.get():
+            self._next(2)
+            return
+        if not self.v_token.get().strip():
+            self.fb3.config(text="⚠  Token required.")
+            return
         self._next(2)
 
     def _p4(self):
-        C=self.C; b=self._outer(); b.grid_columnconfigure(0,weight=1); self._whdr(b)
+        C = self.C
+        b = self._outer()
+        self._whdr(b)
         if not self.v_telegram_enabled.get():
-            self._wbox(b,[("☁️","Telegram Backup is disabled."),("✅","No chat or group ID is needed for Google Drive-only mode.")],row=2)
-            self._wnav(b,20,next_cmd=lambda:self._next(3),next_text="Skip Telegram  →")
+            self._wbox(b, [("☁️", "Telegram Backup is disabled."), ("✅", "No chat or group ID is needed for Google Drive-only mode.")], row=2)
+            self._wnav(b, 20, next_cmd=lambda: self._next(3), next_text="Skip Telegram  →")
             return
-        self._wentry(b,"CHAT / GROUP ID  (e.g. -1001234567890 or @channel)",self.v_chat,row=2)
-        self.fb4=self._wfb(b,4)
-        self._wtip(b,"💡  Add @userinfobot to your group — it posts the ID instantly.",row=5,color=self.C["accent2"])
-        self._wnav(b,20,next_cmd=self._val4)
+        self._wentry(b, "CHAT / GROUP ID  (e.g. -1001234567890 or @channel)", self.v_chat, row=2)
+        self.fb4 = self._wfb(b, 4)
+        self._wtip(b, "💡  Add @userinfobot to your group — it posts the ID instantly.", row=5, color=C["accent2"])
+        self._wnav(b, 20, next_cmd=self._val4)
 
     def _val4(self):
-        if not self.v_telegram_enabled.get(): self._next(3); return
-        if not self.v_chat.get().strip(): self.fb4.config(text="⚠  Chat ID required."); return
+        if not self.v_telegram_enabled.get():
+            self._next(3)
+            return
+        if not self.v_chat.get().strip():
+            self.fb4.config(text="⚠  Chat ID required.")
+            return
         self._next(3)
 
     def _p5(self):
-        C=self.C; b=self._outer(); b.grid_columnconfigure(0,weight=1); self._whdr(b)
-        tk.Label(b,text="Add one or more folders. Any new file dropped in them goes straight to Telegram.",
-                 font=("Consolas",9),bg=C["bg"],fg=C["sub"],justify="left"
-                 ).grid(row=2,column=0,sticky="w",pady=(0,10))
-        lf=tk.Frame(b,bg=C["card"],highlightbackground=C["border"],highlightthickness=1)
-        lf.grid(row=3,column=0,sticky="ew",pady=(0,8)); lf.grid_columnconfigure(0,weight=1)
-        self._flf=lf; self._render_folder_list(lf)
-        br=tk.Frame(b,bg=C["bg"]); br.grid(row=4,column=0,sticky="w")
-        tk.Button(br,text="➕  Add Folder",command=lambda:self._add_folder_wiz(lf),
-                  bg=C["accent"],fg=C["sidebar"],font=("Consolas",9,"bold"),relief="flat",cursor="hand2",padx=14,pady=7).pack(side="left",padx=(0,8))
-        tk.Checkbutton(b,text="  Include subfolders (recursive)",variable=self.v_sub,
-                       bg=C["bg"],fg=C["text"],selectcolor=C["tag"],activebackground=C["bg"],
-                       font=("Consolas",9),cursor="hand2").grid(row=5,column=0,sticky="w",pady=(8,0))
-        self.fb5=self._wfb(b,6); self._wnav(b,20,next_cmd=self._val5)
+        C = self.C
+        b = self._outer()
+        self._whdr(b)
+        tk.Label(
+            b,
+            text="Add one or more folders. Any new file dropped in them is backed up automatically.",
+            font=("Segoe UI", 10),
+            bg=C["bg"],
+            fg=C["sub"],
+            justify="left",
+        ).grid(row=2, column=0, sticky="w", pady=(0, 10))
+        lf = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        lf.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        lf.grid_columnconfigure(0, weight=1)
+        self._flf = lf
+        self._render_folder_list(lf)
+        br = tk.Frame(b, bg=C["bg"])
+        br.grid(row=4, column=0, sticky="w")
+        self._big_btn(
+            br, "➕  Add Folder", lambda: self._add_folder_wiz(lf),
+            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=9,
+        ).pack(side="left", padx=(0, 8))
+        tk.Checkbutton(
+            b,
+            text="  Include subfolders (recursive)",
+            variable=self.v_sub,
+            bg=C["bg"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["bg"],
+            font=("Segoe UI", 10),
+            cursor="hand2",
+        ).grid(row=5, column=0, sticky="w", pady=(10, 0))
+        self.fb5 = self._wfb(b, 6)
+        self._wnav(b, 20, next_cmd=self._val5)
 
-    def _render_folder_list(self,frame):
-        C=self.C
-        for w in frame.winfo_children(): w.destroy()
+    def _render_folder_list(self, frame):
+        C = self.C
+        for w in frame.winfo_children():
+            w.destroy()
         if not self.watch_folders:
-            tk.Label(frame,text="  No folders yet. Click ➕ Add Folder.",font=("Consolas",9),
-                     bg=C["card"],fg=C["sub"],pady=14).pack(anchor="w",padx=14); return
-        for i,folder in enumerate(self.watch_folders):
-            r=tk.Frame(frame,bg=C["card"]); r.pack(fill="x",padx=10,pady=4); r.grid_columnconfigure(1,weight=1)
-            tk.Label(r,text="📁",font=("Segoe UI Emoji",12),bg=C["card"]).grid(row=0,column=0,padx=(0,8))
-            tk.Label(r,text=folder,font=("Consolas",8),bg=C["card"],fg=C["text"],anchor="w",wraplength=420).grid(row=0,column=1,sticky="w")
-            idx=i
-            tk.Button(r,text="✕",command=lambda x=idx:self._rm_folder(x,frame),
-                      bg=C["err"],fg="white",font=("Consolas",8),relief="flat",cursor="hand2",padx=6,pady=2).grid(row=0,column=2,padx=(8,0))
+            tk.Label(frame, text="  No folders yet. Click ➕ Add Folder.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"], pady=16).pack(anchor="w", padx=14)
+            return
+        for i, folder in enumerate(self.watch_folders):
+            r = tk.Frame(frame, bg=C["card"])
+            r.pack(fill="x", padx=12, pady=5)
+            r.grid_columnconfigure(1, weight=1)
+            tk.Label(r, text="📁", font=("Segoe UI Emoji", 12), bg=C["card"]).grid(row=0, column=0, padx=(0, 8))
+            tk.Label(r, text=folder, font=("Consolas", 9), bg=C["card"], fg=C["text"], anchor="w", wraplength=520).grid(row=0, column=1, sticky="w")
+            tk.Button(
+                r, text="✕", command=lambda x=i: self._rm_folder(x, frame),
+                bg=C["err"], fg="white", font=("Segoe UI", 9, "bold"), relief="flat", cursor="hand2", padx=8, pady=3,
+            ).grid(row=0, column=2, padx=(8, 0))
 
-    def _add_folder_wiz(self,frame):
-        f=filedialog.askdirectory(title="Select folder to watch")
-        if f and f not in self.watch_folders: self.watch_folders.append(f); self._render_folder_list(frame)
+    def _add_folder_wiz(self, frame):
+        f = filedialog.askdirectory(title="Select folder to watch")
+        if f and f not in self.watch_folders:
+            self.watch_folders.append(f)
+            self._render_folder_list(frame)
 
-    def _rm_folder(self,idx,frame):
-        if 0<=idx<len(self.watch_folders): self.watch_folders.pop(idx); self._render_folder_list(frame)
+    def _rm_folder(self, idx, frame):
+        if 0 <= idx < len(self.watch_folders):
+            self.watch_folders.pop(idx)
+            self._render_folder_list(frame)
 
     def _val5(self):
-        if not self.watch_folders: self.fb5.config(text="⚠  Add at least one folder."); return
+        if not self.watch_folders:
+            self.fb5.config(text="⚠  Add at least one folder.")
+            return
         self._next(4)
 
     def _p6(self):
-        C=self.C; b=self._outer(); b.grid_columnconfigure(0,weight=1); self._whdr(b)
-        af=tk.Frame(b,bg=C["card"],highlightbackground=C["accent"],highlightthickness=1)
-        af.grid(row=2,column=0,sticky="ew",pady=(0,10))
-        tk.Checkbutton(af,text="  ✅  Back up ALL file types (recommended)",variable=self.v_all_files,
-                       command=self._tog6,bg=C["card"],fg=C["accent"],selectcolor=C["tag"],
-                       activebackground=C["card"],font=("Consolas",10,"bold"),cursor="hand2").pack(anchor="w",padx=12,pady=10)
-        tk.Label(b,text="— OR — pick categories:",font=("Consolas",8),bg=C["bg"],fg=C["sub"]).grid(row=3,column=0,sticky="w",pady=(0,6))
-        cf=tk.Frame(b,bg=C["bg"]); cf.grid(row=4,column=0,sticky="ew"); cf.grid_columnconfigure((0,1,2,3),weight=1)
-        self.cat_chks6={}
-        for idx,(cat,exts) in enumerate(FILE_CATS.items()):
-            ri,ci=divmod(idx,4)
-            ff=tk.Frame(cf,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); ff.grid(row=ri,column=ci,padx=3,pady=3,sticky="ew")
-            chk=tk.Checkbutton(ff,text=cat,variable=self.v_cats[cat],bg=C["card"],fg=C["text"],selectcolor=C["tag"],
-                               activebackground=C["card"],font=("Consolas",8),cursor="hand2",command=self._unchk6)
-            chk.pack(anchor="w",padx=8,pady=4)
-            tk.Label(ff,text=f"{len(exts)} types",font=("Consolas",7),bg=C["card"],fg=C["sub"]).pack(anchor="w",padx=20,pady=(0,3))
-            self.cat_chks6[cat]=chk
-        self._tog6(); self._wnav(b,20,next_cmd=lambda:self._next(5))
+        C = self.C
+        b = self._outer()
+        self._whdr(b)
+        af = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        af.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        tk.Checkbutton(
+            af,
+            text="  ✅  Back up ALL file types (recommended)",
+            variable=self.v_all_files,
+            command=self._tog6,
+            bg=C["card"],
+            fg=C["accent"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+        ).pack(anchor="w", padx=14, pady=12)
+        tk.Label(b, text="— OR — pick categories:", font=("Segoe UI", 9), bg=C["bg"], fg=C["sub"]).grid(row=3, column=0, sticky="w", pady=(0, 6))
+        cf = tk.Frame(b, bg=C["bg"])
+        cf.grid(row=4, column=0, sticky="ew")
+        cf.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        self.cat_chks6 = {}
+        for idx, (cat, exts) in enumerate(FILE_CATS.items()):
+            ri, ci = divmod(idx, 4)
+            ff = tk.Frame(cf, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            ff.grid(row=ri, column=ci, padx=4, pady=4, sticky="ew")
+            chk = tk.Checkbutton(
+                ff, text=cat, variable=self.v_cats[cat], bg=C["card"], fg=C["text"],
+                selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9, "bold"),
+                cursor="hand2", command=self._unchk6,
+            )
+            chk.pack(anchor="w", padx=10, pady=(6, 2))
+            tk.Label(ff, text=f"{len(exts)} extensions", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=22, pady=(0, 6))
+            self.cat_chks6[cat] = chk
+        self._tog6()
+        self._wnav(b, 20, next_cmd=lambda: self._next(5))
 
     def _tog6(self):
-        st="disabled" if self.v_all_files.get() else "normal"
-        if hasattr(self,"cat_chks6"):
-            for chk in self.cat_chks6.values(): chk.configure(state=st)
+        st = "disabled" if self.v_all_files.get() else "normal"
+        if hasattr(self, "cat_chks6"):
+            for chk in self.cat_chks6.values():
+                chk.configure(state=st)
 
-    def _unchk6(self): self.v_all_files.set(False); self._tog6()
+    def _unchk6(self):
+        self.v_all_files.set(False)
+        self._tog6()
 
     def _p7(self):
-        C=self.C; b=self._outer(); b.grid_columnconfigure(0,weight=1); self._whdr(b)
-        dest=tk.Frame(b,bg=C["card"],highlightbackground=C["accent"],highlightthickness=1)
-        dest.grid(row=2,column=0,sticky="ew",pady=(0,8)); dest.grid_columnconfigure(1,weight=1)
-        tk.Label(dest,text="BACKUP DESTINATIONS",font=("Consolas",8,"bold"),bg=C["card"],fg=C["sub"]).grid(row=0,column=0,columnspan=2,sticky="w",padx=12,pady=(10,4))
-        tk.Checkbutton(dest,text="  Telegram Backup",variable=self.v_telegram_enabled,
-                       bg=C["card"],fg=C["text"],selectcolor=C["tag"],activebackground=C["card"],
-                       font=("Consolas",10,"bold"),cursor="hand2").grid(row=1,column=0,sticky="w",padx=12,pady=5)
-        tk.Checkbutton(dest,text="  Google Drive Backup",variable=self.v_drive_enabled,
-                       command=self._toggle_destination_controls,bg=C["card"],fg=C["text"],selectcolor=C["tag"],activebackground=C["card"],
-                       font=("Consolas",10,"bold"),cursor="hand2").grid(row=2,column=0,sticky="w",padx=12,pady=5)
-        tk.Label(dest,text="Choose either service or enable both. New files will be sent to every enabled destination.",
-                 font=("Consolas",8),bg=C["card"],fg=C["sub"],wraplength=520,justify="left").grid(row=3,column=0,columnspan=2,sticky="w",padx=12,pady=(2,10))
+        C = self.C
+        sf = ScrollableFrame(self.content, bg=C["bg"])
+        sf.grid(row=0, column=0, sticky="nsew", padx=24, pady=18)
+        b = sf.inner
+        self._whdr(b)
 
-        drive=tk.Frame(b,bg=C["card"],highlightbackground=C["border"],highlightthickness=1)
-        drive.grid(row=3,column=0,sticky="ew",pady=(0,8)); drive.grid_columnconfigure(0,weight=1)
-        tk.Label(drive,text="GOOGLE DRIVE SETUP",font=("Consolas",8,"bold"),bg=C["card"],fg=C["sub"]).grid(row=0,column=0,sticky="w",padx=12,pady=(10,2))
-        tk.Label(drive,text="Select the OAuth desktop credentials JSON downloaded from Google Cloud Console. It stays on this PC.",font=("Consolas",8),bg=C["card"],fg=C["sub"],wraplength=560,justify="left").grid(row=1,column=0,sticky="w",padx=12,pady=(0,6))
-        self._wentry(drive,"GOOGLE CREDENTIALS JSON",self.v_drive_credentials,row=2)
-        br=tk.Frame(drive,bg=C["card"]); br.grid(row=4,column=0,sticky="w",padx=12,pady=(6,2))
-        tk.Button(br,text="📂 Browse",command=self._browse_drive_credentials,bg=C["tag"],fg=C["text"],font=("Consolas",8),relief="flat",cursor="hand2",padx=10,pady=5).pack(side="left",padx=(0,6))
-        tk.Button(br,text="🔗 Connect & Test",command=lambda:self._test_drive_connection(getattr(self,"fb_drive_wiz",None)),bg=C["accent2"],fg="white",font=("Consolas",8,"bold"),relief="flat",cursor="hand2",padx=10,pady=5).pack(side="left",padx=(0,6))
-        tk.Button(br,text="➕ Create Drive Folder",command=self._create_drive_folder,bg=C["accent"],fg=C["sidebar"],font=("Consolas",8,"bold"),relief="flat",cursor="hand2",padx=10,pady=5).pack(side="left")
-        self.fb_drive_wiz=self._wfb(drive,5); self.fb_drive_wiz.grid_configure(padx=12)
-        self._wentry(drive,"DRIVE FOLDER ID  (optional; leave empty for My Drive root)",self.v_drive_folder_id,row=6)
+        dest = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        dest.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        dest.grid_columnconfigure(1, weight=1)
+        tk.Label(dest, text="BACKUP DESTINATIONS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 4))
+        tk.Checkbutton(dest, text="  Telegram Backup", variable=self.v_telegram_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 10, "bold"), cursor="hand2").grid(row=1, column=0, sticky="w", padx=14, pady=4)
+        tk.Checkbutton(dest, text="  Google Drive Backup", variable=self.v_drive_enabled, command=self._toggle_destination_controls, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 10, "bold"), cursor="hand2").grid(row=2, column=0, sticky="w", padx=14, pady=4)
+        tk.Label(dest, text="Choose either service or enable both. New files are sent to every enabled destination.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"], wraplength=600, justify="left").grid(row=3, column=0, columnspan=2, sticky="w", padx=14, pady=(2, 10))
+
+        drive = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        drive.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        drive.grid_columnconfigure(0, weight=1)
+        tk.Label(drive, text="GOOGLE DRIVE SETUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 2))
+        tk.Label(drive, text="Select the OAuth desktop credentials JSON downloaded from Google Cloud Console. It stays on this PC.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"], wraplength=620, justify="left").grid(row=1, column=0, sticky="w", padx=14, pady=(0, 6))
+        self._wentry(drive, "GOOGLE CREDENTIALS JSON", self.v_drive_credentials, row=2, pad_x=14)
+        br = tk.Frame(drive, bg=C["card"])
+        br.grid(row=4, column=0, sticky="w", padx=14, pady=(8, 4))
+        self._big_btn(br, "📂 Browse", self._browse_drive_credentials, bg=C["tag"], fg=C["text"], padx=12, pady=6, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self._big_btn(br, "🔗 Connect & Test", lambda: self._test_drive_connection(getattr(self, "fb_drive_wiz", None)), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(br, "➕ Create Drive Folder", self._create_drive_folder, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.fb_drive_wiz = self._wfb(drive, 5)
+        self.fb_drive_wiz.grid_configure(padx=14)
+        self._wentry(drive, "DRIVE FOLDER ID  (optional; leave empty for My Drive root)", self.v_drive_folder_id, row=6, pad_x=14)
+        tk.Frame(drive, bg=C["card"], height=10).grid(row=8, column=0)
         self._toggle_destination_controls()
 
-        opts=[(self.v_autostart,"🚀  Start with Windows","Launches on every boot automatically."),
-              (self.v_bg_mode,"🔄  Run in background","Keeps backing up after closing the window."),
-              (self.v_min_tray,"🔔  Minimize to tray","X hides to system tray instead of quitting.")]
-        for i,(var,lbl,desc) in enumerate(opts):
-            f=tk.Frame(b,bg=C["card"],highlightbackground=C["border"],highlightthickness=1)
-            f.grid(row=4+i,column=0,sticky="ew",pady=4); f.grid_columnconfigure(1,weight=1)
-            tk.Checkbutton(f,variable=var,bg=C["card"],selectcolor=C["tag"],activebackground=C["card"],cursor="hand2").grid(row=0,column=0,padx=(12,6),pady=8)
-            inf=tk.Frame(f,bg=C["card"]); inf.grid(row=0,column=1,sticky="ew",pady=8)
-            tk.Label(inf,text=lbl,font=("Consolas",9,"bold"),bg=C["card"],fg=C["text"]).pack(anchor="w")
-            tk.Label(inf,text=desc,font=("Consolas",8),bg=C["card"],fg=C["sub"]).pack(anchor="w")
-        if not TRAY_OK: self._wtip(b,"⚠  Tray needs: pip install pystray pillow",row=8)
-        self._wnav(b,20,next_cmd=self._val7)
+        opts = [
+            (self.v_autostart, "🚀  Start with Windows", "Launches automatically on every login."),
+            (self.v_bg_mode, "🔄  Run in background", "Keeps backing up after closing the window."),
+            (self.v_min_tray, "🔔  Minimize to tray", "Close button hides to the system tray."),
+        ]
+        for i, (var, lbl, desc) in enumerate(opts):
+            f = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            f.grid(row=4 + i, column=0, sticky="ew", pady=4)
+            f.grid_columnconfigure(1, weight=1)
+            tk.Checkbutton(f, variable=var, bg=C["card"], selectcolor=C["tag"], activebackground=C["card"], cursor="hand2").grid(row=0, column=0, padx=(14, 8), pady=10)
+            inf = tk.Frame(f, bg=C["card"])
+            inf.grid(row=0, column=1, sticky="ew", pady=10)
+            tk.Label(inf, text=lbl, font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["text"]).pack(anchor="w")
+            tk.Label(inf, text=desc, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w")
+        if not TRAY_OK:
+            self._wtip(b, "⚠  Tray needs: pip install pystray pillow", row=8)
+        self._wnav(b, 20, next_cmd=self._val7)
 
     def _current_drive_feedback(self):
         for name in ("fb_drive_wiz", "fb_drive"):
-            feedback=getattr(self,name,None)
+            feedback = getattr(self, name, None)
             try:
-                if feedback and feedback.winfo_exists(): return feedback
+                if feedback and feedback.winfo_exists():
+                    return feedback
             except tk.TclError:
                 pass
         return None
 
     def _toggle_destination_controls(self):
-        feedback=self._current_drive_feedback()
+        feedback = self._current_drive_feedback()
         if feedback:
-            enabled=self.v_drive_enabled.get()
-            state="normal" if enabled else "disabled"
+            enabled = self.v_drive_enabled.get()
+            state = "normal" if enabled else "disabled"
             try:
                 for child in feedback.master.winfo_children():
-                    if isinstance(child,(tk.Entry,tk.Button)):
+                    if isinstance(child, (tk.Entry, tk.Button)):
                         child.configure(state=state)
+                    elif isinstance(child, tk.Frame):
+                        for sub in child.winfo_children():
+                            if isinstance(sub, (tk.Entry, tk.Button)):
+                                sub.configure(state=state)
             except tk.TclError:
                 pass
-        if hasattr(self,"_drive_toggle_btn"):
-            self._drive_toggle_btn.configure(text="☁  Google Drive Backup: ON" if self.v_drive_enabled.get() else "☁  Google Drive Backup: OFF")
 
     def _browse_drive_credentials(self):
-        path=filedialog.askopenfilename(title="Select Google OAuth desktop credentials JSON",filetypes=[("JSON files","*.json"),("All files","*.*")])
-        if path: self.v_drive_credentials.set(path)
+        path = filedialog.askopenfilename(
+            title="Select Google OAuth desktop credentials JSON",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if path:
+            self.v_drive_credentials.set(path)
 
-    def _set_drive_feedback(self,feedback,text,color=None):
-        if feedback and feedback.winfo_exists(): feedback.config(text=text,fg=color or self.C["sub"])
+    def _set_drive_feedback(self, feedback, text, color=None):
+        if feedback and feedback.winfo_exists():
+            feedback.config(text=text, fg=color or self.C["sub"])
         self.v_drive_status.set(text)
 
-    def _test_drive_connection(self,feedback=None):
+    def _test_drive_connection(self, feedback=None):
         if not self.v_drive_credentials.get().strip():
-            self._set_drive_feedback(feedback,"⚠  Select credentials.json first.",self.C["warn"]); return
+            self._set_drive_feedback(feedback, "⚠  Select credentials.json first.", self.C["warn"])
+            return
         if not drive_available():
-            self._set_drive_feedback(feedback,"⚠  "+drive_install_hint(),self.C["warn"]); return
-        self._set_drive_feedback(feedback,"⏳  Google authorization will open in your browser…",self.C["sub"])
+            self._set_drive_feedback(feedback, "⚠  " + drive_install_hint(), self.C["warn"])
+            return
+        self._set_drive_feedback(feedback, "⏳  Google authorization will open in your browser…", self.C["sub"])
+
         def run():
             try:
-                client=GoogleDriveClient(self.v_drive_credentials.get().strip())
-                client.test_connection(); self.drive_client=client
-                self.after(0,lambda:self._set_drive_feedback(feedback,"✅  Google Drive connected.",self.C["done"]))
+                client = GoogleDriveClient(self.v_drive_credentials.get().strip())
+                client.test_connection()
+                self.drive_client = client
+                self._post_ui(self._set_drive_feedback, feedback, "✅  Google Drive connected.", self.C["done"])
             except Exception as exc:
-                self.after(0,lambda:self._set_drive_feedback(feedback,"❌  "+str(exc),self.C["err"]))
-        threading.Thread(target=run,daemon=True).start()
+                self._post_ui(self._set_drive_feedback, feedback, "❌  " + str(exc), self.C["err"])
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _create_drive_folder(self):
         if not self.v_drive_enabled.get():
-            self.v_drive_enabled.set(True); self._toggle_destination_controls()
+            self.v_drive_enabled.set(True)
+            self._toggle_destination_controls()
         if not self.v_drive_credentials.get().strip():
             self._browse_drive_credentials()
-        if not self.v_drive_credentials.get().strip(): return
+        if not self.v_drive_credentials.get().strip():
+            return
         if not drive_available():
-            self._set_drive_feedback(self._current_drive_feedback(),"⚠  "+drive_install_hint(),self.C["warn"]); return
-        feedback=self._current_drive_feedback()
-        self._set_drive_feedback(feedback,"⏳  Connecting to Google Drive…",self.C["sub"])
+            self._set_drive_feedback(self._current_drive_feedback(), "⚠  " + drive_install_hint(), self.C["warn"])
+            return
+        feedback = self._current_drive_feedback()
+        self._set_drive_feedback(feedback, "⏳  Connecting to Google Drive…", self.C["sub"])
+
         def run():
             try:
-                client=self.drive_client or GoogleDriveClient(self.v_drive_credentials.get().strip())
-                client.ensure_service(); result=client.create_folder(self.v_drive_folder_name.get().strip() or "TelegramBackup")
-                self.drive_client=client; self.after(0,lambda:(self.v_drive_folder_id.set(result.get("id","")),self._set_drive_feedback(feedback,"✅  Folder ready: "+result.get("name","TelegramBackup"),self.C["done"])))
+                client = self.drive_client or GoogleDriveClient(self.v_drive_credentials.get().strip())
+                client.ensure_service()
+                result = client.create_folder(self.v_drive_folder_name.get().strip() or "TelegramBackup")
+                self.drive_client = client
+                fid = result.get("id", "")
+                fname = result.get("name", "TelegramBackup")
+                self._post_ui(lambda: (self.v_drive_folder_id.set(fid), self._set_drive_feedback(feedback, f"✅  Folder ready: {fname}", self.C["done"])))
             except Exception as exc:
-                self.after(0,lambda:self._set_drive_feedback(feedback,"❌  "+str(exc),self.C["err"]))
-        threading.Thread(target=run,daemon=True).start()
+                self._post_ui(self._set_drive_feedback, feedback, "❌  " + str(exc), self.C["err"])
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _val7(self):
         if not self.v_telegram_enabled.get() and not self.v_drive_enabled.get():
-            self.fb_drive_wiz.config(text="⚠  Enable Telegram Backup, Google Drive Backup, or both.",fg=self.C["warn"]); return
+            self.fb_drive_wiz.config(text="⚠  Enable Telegram Backup, Google Drive Backup, or both.", fg=self.C["warn"])
+            return
         if self.v_telegram_enabled.get() and (not self.v_token.get().strip() or not self.v_chat.get().strip()):
-            self.fb_drive_wiz.config(text="⚠  Telegram is enabled but its token or chat ID is missing.",fg=self.C["warn"]); return
+            self.fb_drive_wiz.config(text="⚠  Telegram is enabled but its token or chat ID is missing.", fg=self.C["warn"])
+            return
         if self.v_drive_enabled.get() and not self.v_drive_credentials.get().strip():
-            self.fb_drive_wiz.config(text="⚠  Google Drive is enabled but credentials.json is missing.",fg=self.C["warn"]); return
+            self.fb_drive_wiz.config(text="⚠  Google Drive is enabled but credentials.json is missing.", fg=self.C["warn"])
+            return
         self._next(6)
 
     def _p8(self):
-        C=self.C; b=self._outer(); b.grid_columnconfigure(0,weight=1)
-        tk.Label(b,text="STEP 8 OF 8",font=("Consolas",8),bg=C["bg"],fg=C["sub"]).grid(row=0,column=0,sticky="w")
-        hf=tk.Frame(b,bg=C["bg"]); hf.grid(row=1,column=0,sticky="w",pady=(2,14))
-        tk.Label(hf,text="🚀 ",font=("Segoe UI Emoji",20),bg=C["bg"]).pack(side="left")
-        tk.Label(hf,text="Review & Launch",font=("Consolas",20,"bold"),bg=C["bg"],fg=C["text"]).pack(side="left")
-        card=tk.Frame(b,bg=C["card"],highlightbackground=C["accent"],highlightthickness=1)
-        card.grid(row=2,column=0,sticky="ew",pady=(0,14))
-        fl="\n".join(f"  • {f}" for f in self.watch_folders) if self.watch_folders else "None"
-        es="All types" if self.v_all_files.get() else ", ".join(c for c,v in self.v_cats.items() if v.get()) or "None"
-        dests=[]
-        if self.v_telegram_enabled.get(): dests.append("Telegram")
-        if self.v_drive_enabled.get(): dests.append("Google Drive")
-        rows=[("🖥️  Machine ID",get_machine_id()),
-              ("🎯  Destinations",", ".join(dests) or "None"),
-              ("🔑  Token",self.v_token.get()[:24]+"…" if len(self.v_token.get())>24 else self.v_token.get()) if self.v_telegram_enabled.get() else ("🔑  Token","Disabled"),
-              ("💬  Chat ID",self.v_chat.get() if self.v_telegram_enabled.get() else "Disabled"),("📁  Folders",fl),
-              ("📂  Subfolders","Yes" if self.v_sub.get() else "No"),
-              ("🗂️  File Types",es),("🚀  Autostart","Yes" if self.v_autostart.get() else "No"),
-              ("🔄  Background","Yes" if self.v_bg_mode.get() else "No"),
-              ("🔔  Tray","Yes" if self.v_min_tray.get() else "No")]
-        for i,(k,v) in enumerate(rows):
-            r=tk.Frame(card,bg=C["card"]); r.pack(fill="x",padx=14,pady=(8 if i==0 else 2,2 if i<len(rows)-1 else 8))
-            tk.Label(r,text=k,font=("Consolas",8),bg=C["card"],fg=C["sub"],width=18,anchor="w").pack(side="left")
-            tk.Label(r,text=v,font=("Consolas",8,"bold"),bg=C["card"],fg=C["text"],wraplength=380,anchor="w",justify="left").pack(side="left",fill="x",expand=True)
-        tk.Button(b,text="🚀  Launch TelegramBackup",command=self._launch,
-                  bg=C["accent"],fg=C["sidebar"],font=("Consolas",13,"bold"),relief="flat",cursor="hand2",pady=14
-                  ).grid(row=3,column=0,sticky="ew")
-        self._wnav(b,20,back=True,next_cmd=None)
+        C = self.C
+        b = self._outer()
+        tk.Label(b, text="STEP 8 OF 8", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["accent"]).grid(row=0, column=0, sticky="w")
+        hf = tk.Frame(b, bg=C["bg"])
+        hf.grid(row=1, column=0, sticky="w", pady=(2, 14))
+        tk.Label(hf, text="🚀 ", font=("Segoe UI Emoji", 20), bg=C["bg"]).pack(side="left")
+        tk.Label(hf, text="Review & Launch", font=("Segoe UI", 20, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
+        card = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        card.grid(row=2, column=0, sticky="ew", pady=(0, 16))
+        fl = "\n".join(f"• {f}" for f in self.watch_folders) if self.watch_folders else "None"
+        es = "All types" if self.v_all_files.get() else ", ".join(c for c, v in self.v_cats.items() if v.get()) or "None"
+        dests = []
+        if self.v_telegram_enabled.get():
+            dests.append("Telegram")
+        if self.v_drive_enabled.get():
+            dests.append("Google Drive")
+        tok_preview = self.v_token.get()[:24] + "…" if len(self.v_token.get()) > 24 else self.v_token.get()
+        rows = [
+            ("🖥️  Machine ID", get_machine_id()),
+            ("🎯  Destinations", ", ".join(dests) or "None"),
+            ("🔑  Token", tok_preview if self.v_telegram_enabled.get() else "Disabled"),
+            ("💬  Chat ID", self.v_chat.get() if self.v_telegram_enabled.get() else "Disabled"),
+            ("📁  Folders", fl),
+            ("📂  Subfolders", "Yes" if self.v_sub.get() else "No"),
+            ("🗂️  File Types", es),
+            ("🚀  Autostart", "Yes" if self.v_autostart.get() else "No"),
+            ("🔄  Background", "Yes" if self.v_bg_mode.get() else "No"),
+            ("🔔  Tray", "Yes" if self.v_min_tray.get() else "No"),
+        ]
+        for i, (k, v) in enumerate(rows):
+            r = tk.Frame(card, bg=C["card"])
+            r.pack(fill="x", padx=16, pady=(10 if i == 0 else 3, 3 if i < len(rows) - 1 else 10))
+            tk.Label(r, text=k, font=("Segoe UI", 9), bg=C["card"], fg=C["sub"], width=18, anchor="w").pack(side="left")
+            tk.Label(r, text=v, font=("Consolas", 9, "bold"), bg=C["card"], fg=C["text"], wraplength=440, anchor="w", justify="left").pack(side="left", fill="x", expand=True)
+        self._big_btn(
+            b, "🚀  Launch TelegramBackup", self._launch,
+            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=24, pady=14, font=("Segoe UI", 12, "bold"),
+        ).grid(row=3, column=0, sticky="ew")
+        self._wnav(b, 20, back=True, next_cmd=None)
 
-    # ── Dashboard ─────────────────────────────────────────────────────────────
-    def _toggle_destination(self,which):
-        if which=="telegram": self.v_telegram_enabled.set(not self.v_telegram_enabled.get())
-        else: self.v_drive_enabled.set(not self.v_drive_enabled.get())
+    # ── Dashboard Router (Single Sidebar — NO duplicate top tab bar!) ─────────
+
+    def _toggle_destination(self, which):
+        if which == "telegram":
+            self.v_telegram_enabled.set(not self.v_telegram_enabled.get())
+        else:
+            self.v_drive_enabled.set(not self.v_drive_enabled.get())
         if not self.v_telegram_enabled.get() and not self.v_drive_enabled.get():
-            if which=="telegram": self.v_telegram_enabled.set(True)
-            else: self.v_drive_enabled.set(True)
+            if which == "telegram":
+                self.v_telegram_enabled.set(True)
+            else:
+                self.v_drive_enabled.set(True)
             messagebox.showwarning("Backup destination", "At least one backup destination must remain enabled.")
             return
         self._save()
-        if self.running: self._restart_backup()
-        self._build_sidebar(); self._render_page()
-
-    # ── Dashboard ─────────────────────────────────────────────────────────────
-    def _page_dashboard(self):
-        C=self.C; tab=self._active_tab
-        outer=tk.Frame(self.content,bg=C["bg"])
-        outer.grid(row=0,column=0,sticky="nsew",padx=20,pady=14)
-        outer.grid_rowconfigure(2,weight=1); outer.grid_columnconfigure(0,weight=1)
-        tb=tk.Frame(outer,bg=C["bg"]); tb.grid(row=0,column=0,sticky="ew",pady=(0,10))
-        for tid,tlbl in [("main","Dashboard"),("folders","Backup Sources"),("destinations","Destinations"),("filetypes","File Filters"),("activity","Activity"),("stats","Statistics"),("settings","Settings")]:
-            act=tab==tid
-            tk.Button(tb,text=tlbl,command=lambda x=tid:self._switch_tab(x),
-                      bg=C["accent"] if act else C["tag"],fg=C["sidebar"] if act else C["sub"],
-                      font=("Consolas",9,"bold" if act else "normal"),relief="flat",cursor="hand2",padx=12,pady=5
-                      ).pack(side="left",padx=(0,4))
-        if tab=="main": self._tab_main(outer)
-        elif tab=="folders": self._tab_folders(outer)
-        elif tab=="destinations": self._tab_destinations(outer)
-        elif tab=="filetypes": self._tab_filetypes(outer)
-        elif tab=="activity": self._tab_activity(outer)
-        elif tab=="stats": self._tab_stats(outer)
-        elif tab=="settings": self._tab_settings(outer)
-        elif tab=="log": self._tab_activity(outer)
-
-    def _tab_main(self,outer):
-        C=self.C; outer.grid_rowconfigure(5,weight=1)
-        status=tk.Frame(outer,bg=C["card"],highlightbackground=C["accent"],highlightthickness=1); status.grid(row=1,column=0,sticky="ew",pady=(0,8)); status.grid_columnconfigure(1,weight=1)
-        tk.Label(status,textvariable=self.v_status,font=("Segoe UI",13,"bold"),bg=C["card"],fg=C["done"] if self.running else C["warn"]).grid(row=0,column=0,sticky="w",padx=14,pady=(10,2))
-        tk.Label(status,textvariable=self.v_current,font=("Segoe UI",10),bg=C["card"],fg=C["text"]).grid(row=1,column=0,sticky="w",padx=14,pady=(0,10))
-        tk.Label(status,textvariable=self.v_summary,font=("Segoe UI",9),bg=C["card"],fg=C["sub"]).grid(row=0,column=1,rowspan=2,sticky="e",padx=14)
-        # backup destination controls
-        dest=tk.Frame(outer,bg=C["bg"]); dest.grid(row=2,column=0,sticky="ew",pady=(0,8))
-        dest.grid_columnconfigure((0,1),weight=1)
-        telegram_on=self.v_telegram_enabled.get(); drive_on=self.v_drive_enabled.get()
-        self._telegram_dest_btn=tk.Button(dest,text="📡  Telegram Backup  " + ("ON" if telegram_on else "OFF"),
-                  command=lambda:self._toggle_destination("telegram"),bg=C["accent"] if telegram_on else C["tag"],
-                  fg=C["sidebar"] if telegram_on else C["sub"],font=("Consolas",10,"bold"),relief="flat",cursor="hand2",pady=9)
-        self._telegram_dest_btn.grid(row=0,column=0,sticky="ew",padx=(0,4))
-        self._drive_dest_btn=tk.Button(dest,text="☁️  Google Drive Backup  " + ("ON" if drive_on else "OFF"),
-                  command=lambda:self._toggle_destination("drive"),bg=C["accent2"] if drive_on else C["tag"],
-                  fg="white" if drive_on else C["sub"],font=("Consolas",10,"bold"),relief="flat",cursor="hand2",pady=9)
-        self._drive_dest_btn.grid(row=0,column=1,sticky="ew",padx=(4,0))
-        status="Google Drive is ready." if self.v_drive_credentials.get() else "Google Drive is not configured yet."
-        tk.Label(dest,text=status,font=("Consolas",8),bg=C["bg"],fg=C["done"] if self.v_drive_credentials.get() else C["sub"]).grid(row=1,column=1,sticky="w",padx=(8,0),pady=(3,0))
-        tk.Button(dest,text="⚙ Configure Google Drive",command=lambda:self._switch_tab("settings"),bg=C["bg"],fg=C["accent2"],font=("Consolas",8,"underline"),relief="flat",cursor="hand2",bd=0).grid(row=1,column=0,sticky="w",padx=(8,0),pady=(3,0))
-        # stat cards
-        sc=tk.Frame(outer,bg=C["bg"]); sc.grid(row=3,column=0,sticky="ew",pady=(0,8))
-        sc.grid_columnconfigure((0,1,2,3,4,5),weight=1)
-        for col,(icon,lbl,var,clr) in enumerate([
-            ("✓","UPLOADED",self.v_uploaded,C["done"]),
-            ("↳","SKIPPED",self.v_skipped,C["warn"]),
-            ("!","ERRORS",self.v_err_skip,C["err"]),
-            ("↻","DUPES",self.v_dup_skip,C["sub"]),
-            ("⇩","PENDING",self.v_queue,C["accent2"]),
-            ("≈","TODAY",self.v_today_data,C["purple"]),
-        ]):
-            f=tk.Frame(sc,bg=C["card"],highlightbackground=C["border"],highlightthickness=1)
-            f.grid(row=0,column=col,padx=3,sticky="ew"); f.grid_columnconfigure(0,weight=1)
-            tk.Label(f,text=icon,font=("Segoe UI Emoji",18),bg=C["card"]).pack(pady=(8,0))
-            tk.Label(f,textvariable=var,font=("Consolas",20,"bold"),bg=C["card"],fg=clr,width=5,anchor="center").pack()
-            tk.Label(f,text=lbl,font=("Consolas",7),bg=C["card"],fg=C["sub"]).pack(pady=(0,8))
-        # middle
-        mid=tk.Frame(outer,bg=C["bg"]); mid.grid(row=4,column=0,sticky="ew",pady=(0,8))
-        mid.grid_columnconfigure(0,weight=1); mid.grid_columnconfigure(1,weight=2)
-        fi=tk.Frame(mid,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); fi.grid(row=0,column=0,sticky="nsew",padx=(0,6))
-        tk.Label(fi,text="📁  Watching",font=("Consolas",9,"bold"),bg=C["card"],fg=C["sub"]).pack(anchor="w",padx=12,pady=(10,2))
-        tk.Label(fi,textvariable=self.v_folders_n,font=("Consolas",18,"bold"),bg=C["card"],fg=C["accent"],width=14,anchor="w").pack(anchor="w",padx=12)
-        tk.Label(fi,textvariable=self.v_files_n,font=("Consolas",11),bg=C["card"],fg=C["text"],width=18,anchor="w").pack(anchor="w",padx=12,pady=(2,10))
-        gc=tk.Frame(mid,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); gc.grid(row=0,column=1,sticky="nsew")
-        gh=tk.Frame(gc,bg=C["card"]); gh.pack(fill="x",padx=12,pady=(8,2))
-        tk.Label(gh,text="📶  Upload Speed",font=("Consolas",9,"bold"),bg=C["card"],fg=C["sub"]).pack(side="left")
-        tk.Label(gh,textvariable=self.v_speed,font=("Consolas",8),bg=C["card"],fg=C["accent"],width=14,anchor="e").pack(side="right")
-        self.graph=SpeedGraph(gc,C,height=80); self.graph.pack(fill="x",padx=8,pady=(0,8))
-        for v in self.speed_hist: self.graph.push(v)
-        # log
-        lf=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1)
-        lf.grid(row=5,column=0,sticky="nsew"); lf.grid_rowconfigure(1,weight=1); lf.grid_columnconfigure(0,weight=1)
-        lh=tk.Frame(lf,bg=C["card"]); lh.grid(row=0,column=0,sticky="ew",padx=12,pady=(8,4))
-        tk.Label(lh,text="📋  Live Activity",font=("Consolas",9,"bold"),bg=C["card"],fg=C["sub"]).pack(side="left")
-        tk.Button(lh,text="Clear",command=self._clear_log,bg=C["tag"],fg=C["sub"],font=("Consolas",8),relief="flat",cursor="hand2",padx=8,pady=2).pack(side="right")
-        self.log_box=scrolledtext.ScrolledText(lf,bg=C["bg"],fg=C["text"],font=("Consolas",9),relief="flat",bd=0,state="disabled",wrap="word")
-        self.log_box.grid(row=1,column=0,sticky="nsew",padx=8,pady=(0,8))
-        for tg,cl in [("done",C["done"]),("accent2",C["accent2"]),("warn",C["warn"]),("err",C["err"]),("sub",C["sub"]),("accent",C["accent"])]:
-            self.log_box.tag_configure(tg,foreground=cl)
-        self._repopulate_log()
-        # controls
-        ctrl=tk.Frame(outer,bg=C["bg"]); ctrl.grid(row=6,column=0,sticky="ew",pady=(8,0))
-        self.btn_start=tk.Button(ctrl,text="▶  Start",command=self._start_backup,bg=C["accent"],fg=C["sidebar"],font=("Consolas",10,"bold"),relief="flat",cursor="hand2",padx=16,pady=7)
-        self.btn_start.pack(side="left",padx=(0,6))
-        self.btn_stop=tk.Button(ctrl,text="⏹  Stop",command=self._stop_backup,bg=C["tag"],fg=C["sub"],font=("Consolas",10),relief="flat",cursor="hand2",padx=16,pady=7,state="disabled")
-        self.btn_stop.pack(side="left",padx=(0,6))
-        self.btn_pause=tk.Button(ctrl,text="⏸  Pause uploads",command=self._pause_resume,bg=C["tag"],fg=C["text"],font=("Segoe UI",9),relief="flat",cursor="hand2",padx=14,pady=7)
-        self.btn_pause.pack(side="left",padx=(6,0))
-        tk.Button(ctrl,text="📤  Upload Existing Files",command=self._upload_all,bg=C["accent2"],fg="white",font=("Segoe UI",9),relief="flat",cursor="hand2",padx=14,pady=7).pack(side="left",padx=(6,0))
-        if self.running: self.btn_start.config(state="disabled"); self.btn_stop.config(state="normal",bg=C["err"],fg="white")
-
-    def _tab_destinations(self,outer):
-        C=self.C
-        tk.Label(outer,text="Destinations",font=("Segoe UI",16,"bold"),bg=C["bg"],fg=C["text"]).grid(row=1,column=0,sticky="w",pady=(0,10))
-        holder=tk.Frame(outer,bg=C["bg"]); holder.grid(row=2,column=0,sticky="ew"); holder.grid_columnconfigure((0,1),weight=1)
-        cards=[("Telegram Backup", "telegram", self.v_telegram_enabled, C["accent"], "Bot API destination; existing token and chat configuration are preserved."),
-               ("Google Drive Backup", "drive", self.v_drive_enabled, C["accent2"], "OAuth-protected resumable destination; credentials and tokens stay local.")]
-        for col,(title,which,var,color,desc) in enumerate(cards):
-            card=tk.Frame(holder,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); card.grid(row=0,column=col,sticky="nsew",padx=(0 if col==0 else 6,6 if col==0 else 0)); card.grid_columnconfigure(0,weight=1)
-            tk.Label(card,text=title,font=("Segoe UI",12,"bold"),bg=C["card"],fg=C["text"]).grid(row=0,column=0,sticky="w",padx=14,pady=(14,4))
-            status="Connected" if var.get() and (which=="telegram" and self.v_token.get() or which=="drive" and self.v_drive_credentials.get()) else ("Disabled" if not var.get() else "Authentication required")
-            tk.Label(card,text="●  "+status,font=("Segoe UI",10,"bold"),bg=C["card"],fg=C["done"] if status=="Connected" else C["warn"]).grid(row=1,column=0,sticky="w",padx=14)
-            tk.Label(card,text=desc,font=("Segoe UI",9),wraplength=300,justify="left",bg=C["card"],fg=C["sub"]).grid(row=2,column=0,sticky="w",padx=14,pady=(6,10))
-            tk.Label(card,text=f"Queue: {self._destination_queue(which)}    Uploaded: {self.n_uploaded}",font=("Segoe UI",9),bg=C["card"],fg=C["text"]).grid(row=3,column=0,sticky="w",padx=14,pady=(0,10))
-            tk.Button(card,text="Disable" if var.get() else "Enable",command=lambda x=which:self._toggle_destination(x),bg=color if var.get() else C["tag"],fg=C["sidebar"] if var.get() else C["text"],font=("Segoe UI",9,"bold"),relief="flat",cursor="hand2",padx=12,pady=6).grid(row=4,column=0,sticky="w",padx=14,pady=(0,14))
-        tk.Label(outer,text="At least one destination must remain enabled. Use Settings to test or reconfigure Google Drive.",font=("Segoe UI",9),bg=C["bg"],fg=C["sub"]).grid(row=3,column=0,sticky="w",pady=(12,0))
-
-    def _destination_queue(self,which):
-        return sum(1 for item in self.queue_items.values() if item.get("destination")==("Telegram" if which=="telegram" else "Google Drive") and item.get("status") in {"Waiting","Uploading","Retrying","Paused"})
-
-    def _tab_activity(self,outer):
-        C=self.C; outer.grid_rowconfigure(3,weight=2); outer.grid_rowconfigure(5,weight=1); outer.grid_columnconfigure(0,weight=1)
-        tk.Label(outer,text="Activity & Queue",font=("Segoe UI",16,"bold"),bg=C["bg"],fg=C["text"]).grid(row=1,column=0,sticky="w",pady=(0,8))
-        current=tk.Frame(outer,bg=C["card"],highlightbackground=C["accent"],highlightthickness=1); current.grid(row=2,column=0,sticky="ew",pady=(0,8)); current.grid_columnconfigure(1,weight=1)
-        tk.Label(current,text="CURRENT UPLOAD",font=("Segoe UI",8,"bold"),bg=C["card"],fg=C["sub"]).grid(row=0,column=0,sticky="w",padx=12,pady=(9,2))
-        tk.Label(current,textvariable=self.v_current,font=("Segoe UI",11,"bold"),bg=C["card"],fg=C["text"]).grid(row=1,column=0,sticky="w",padx=12,pady=(0,9))
-        tk.Label(current,textvariable=self.v_destination,font=("Segoe UI",10),bg=C["card"],fg=C["accent"]).grid(row=1,column=1,sticky="e",padx=12)
-        frame=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); frame.grid(row=3,column=0,sticky="nsew"); frame.grid_rowconfigure(0,weight=1); frame.grid_columnconfigure(0,weight=1)
-        cols=("file","size","source","destination","status","progress","retry")
-        self.queue_tree=ttk.Treeview(frame,columns=cols,show="headings",selectmode="extended")
-        heads={"file":"File","size":"Size","source":"Source","destination":"Destination","status":"Status","progress":"Progress","retry":"Retries"}
-        for col in cols: self.queue_tree.heading(col,text=heads[col]); self.queue_tree.column(col,width=110,anchor="w")
-        self.queue_tree.column("file",width=230); self.queue_tree.column("source",width=170)
-        self.queue_tree.grid(row=0,column=0,sticky="nsew"); sb=ttk.Scrollbar(frame,orient="vertical",command=self.queue_tree.yview); sb.grid(row=0,column=1,sticky="ns"); self.queue_tree.configure(yscrollcommand=sb.set)
-        controls=tk.Frame(outer,bg=C["bg"]); controls.grid(row=4,column=0,sticky="w",pady=(8,0))
-        for text,cmd in [("Retry selected",self._retry_selected),("Remove from queue",self._remove_selected), ("Clear completed",lambda:self._clear_queue_by_status("Completed")),("Clear failed",lambda:self._clear_queue_by_status("Error")),("Clear all activity",self._clear_all_activity)]:
-            tk.Button(controls,text=text,command=cmd,bg=C["tag"],fg=C["text"],font=("Segoe UI",9),relief="flat",cursor="hand2",padx=10,pady=6).pack(side="left",padx=(0,5))
-        log_head=tk.Frame(outer,bg=C["bg"]); log_head.grid(row=5,column=0,sticky="ew",pady=(10,5))
-        tk.Label(log_head,text="Activity log",font=("Segoe UI",11,"bold"),bg=C["bg"],fg=C["text"]).pack(side="left")
-        tk.Entry(log_head,textvariable=self._log_search,font=("Segoe UI",9),bg=C["inp"],fg=C["text"],relief="flat",width=24).pack(side="left",padx=10)
-        tk.OptionMenu(log_head,self._log_filter,"All","Info","Success","Warning","Error").pack(side="left")
-        tk.Button(log_head,text="Copy",command=self._copy_log,bg=C["tag"],fg=C["text"],font=("Segoe UI",8),relief="flat",cursor="hand2").pack(side="right",padx=3)
-        tk.Button(log_head,text="Export",command=self._export_log,bg=C["tag"],fg=C["text"],font=("Segoe UI",8),relief="flat",cursor="hand2").pack(side="right",padx=3)
-        tk.Button(log_head,text="Clear visible",command=self._clear_log,bg=C["tag"],fg=C["text"],font=("Segoe UI",8),relief="flat",cursor="hand2").pack(side="right",padx=3)
-        log_frame=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); log_frame.grid(row=6,column=0,sticky="nsew"); log_frame.grid_rowconfigure(0,weight=1); log_frame.grid_columnconfigure(0,weight=1)
-        self.log_box=scrolledtext.ScrolledText(log_frame,bg=C["bg"],fg=C["text"],font=("Consolas",8),relief="flat",bd=0,state="disabled",height=6,wrap="word"); self.log_box.grid(row=0,column=0,sticky="nsew",padx=8,pady=8)
-        for tg,cl in [("done",C["done"]),("accent2",C["accent2"]),("warn",C["warn"]),("err",C["err"]),("sub",C["sub"]),("accent",C["accent"])]: self.log_box.tag_configure(tg,foreground=cl)
-        self._log_search.trace_add("write",lambda *_:self._repopulate_log())
-        self._repopulate_queue(); self._repopulate_log()
-
-    def _tab_stats(self,outer):
-        C=self.C
-        tk.Label(outer,text="Statistics",font=("Segoe UI",16,"bold"),bg=C["bg"],fg=C["text"]).grid(row=1,column=0,sticky="w",pady=(0,10))
-        snap=self.stats.snapshot(); today=snap["data"].get("today",{}); session=snap["session"]; all_time=snap["data"].get("all_time",{})
-        sections=[("Today",today),("Current session",session),("All time",all_time)]
-        for row,(title,bucket) in enumerate(sections,start=2):
-            card=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); card.grid(row=row,column=0,sticky="ew",pady=5); card.grid_columnconfigure(1,weight=1)
-            tk.Label(card,text=title,font=("Segoe UI",11,"bold"),bg=C["card"],fg=C["text"]).grid(row=0,column=0,sticky="w",padx=14,pady=10)
-            vals=f"Uploaded: {bucket.get('uploaded',0):,}    Data: {format_bytes(bucket.get('bytes',0))}    Errors: {bucket.get('errors',0):,}    Skipped: {bucket.get('skipped',0):,}"
-            tk.Label(card,text=vals,font=("Segoe UI",9),bg=C["card"],fg=C["sub"]).grid(row=0,column=1,sticky="w",padx=14)
-        tk.Label(outer,text=f"Session started: {session.get('start_time','—')}    Average: {self.v_avg_speed.get()}    Peak: {self.v_peak_speed.get()}",font=("Segoe UI",9),bg=C["bg"],fg=C["sub"]).grid(row=5,column=0,sticky="w",pady=(10,0))
-
-    def _tab_folders(self,outer):
-        C=self.C; outer.grid_rowconfigure(2,weight=1)
-        tk.Label(outer,text="📁  Watched Folders",font=("Consolas",14,"bold"),bg=C["bg"],fg=C["text"]).grid(row=1,column=0,sticky="w",pady=(0,10))
-        frame=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1)
-        frame.grid(row=2,column=0,sticky="nsew"); frame.grid_columnconfigure(0,weight=1)
-        self._render_folder_dash(frame)
-        br=tk.Frame(outer,bg=C["bg"]); br.grid(row=3,column=0,sticky="w",pady=(10,0))
-        tk.Button(br,text="➕  Add Folder",command=lambda:self._add_folder_dash(frame),bg=C["accent"],fg=C["sidebar"],font=("Consolas",9,"bold"),relief="flat",cursor="hand2",padx=14,pady=7).pack(side="left",padx=(0,8))
         if self.running:
-            tk.Button(br,text="🔄  Restart Watching",command=self._restart_backup,bg=C["accent2"],fg="white",font=("Consolas",9),relief="flat",cursor="hand2",padx=14,pady=7).pack(side="left")
+            self._restart_backup()
+        self._build_sidebar()
+        self._render_page()
 
-    def _render_folder_dash(self,frame):
-        C=self.C
-        for w in frame.winfo_children(): w.destroy()
+    def _page_dashboard(self):
+        C = self.C
+        tab = self._active_tab
+        outer = tk.Frame(self.content, bg=C["bg"])
+        outer.grid(row=0, column=0, sticky="nsew", padx=24, pady=18)
+        outer.grid_columnconfigure(0, weight=1)
+
+        if tab == "main":
+            self._tab_main(outer)
+        elif tab == "folders":
+            self._tab_folders(outer)
+        elif tab == "destinations":
+            self._tab_destinations(outer)
+        elif tab == "filetypes":
+            self._tab_filetypes(outer)
+        elif tab in ("activity", "log"):
+            self._tab_activity(outer)
+        elif tab == "stats":
+            self._tab_stats(outer)
+        elif tab == "settings":
+            self._tab_settings(outer)
+
+    def _page_header(self, parent, title, subtitle="", row=0):
+        C = self.C
+        hdr = tk.Frame(parent, bg=C["bg"])
+        hdr.grid(row=row, column=0, sticky="ew", pady=(0, 12))
+        hdr.grid_columnconfigure(0, weight=1)
+        tk.Label(hdr, text=title, font=("Segoe UI", 18, "bold"), bg=C["bg"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+        if subtitle:
+            tk.Label(hdr, text=subtitle, font=("Segoe UI", 9), bg=C["bg"], fg=C["sub"]).grid(row=1, column=0, sticky="w", pady=(2, 0))
+        return hdr
+
+    # ── Tab: Main Dashboard ───────────────────────────────────────────────────
+
+    def _tab_main(self, outer):
+        C = self.C
+        outer.grid_rowconfigure(5, weight=1)
+
+        # Header + Quick Status pill
+        hdr = self._page_header(outer, "Dashboard", "Real-time multi-destination backup overview", row=0)
+        tk.Label(hdr, textvariable=self.v_summary, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["text"], padx=12, pady=6).grid(row=0, column=1, rowspan=2, sticky="e")
+
+        # Hero Status + Live Progress Bar card
+        status_card = tk.Frame(outer, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        status_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        status_card.grid_columnconfigure(0, weight=1)
+
+        top_row = tk.Frame(status_card, bg=C["card"])
+        top_row.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+        top_row.grid_columnconfigure(0, weight=1)
+        tk.Label(top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["done"] if self.running else C["warn"]).grid(row=0, column=0, sticky="w")
+        tk.Label(top_row, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).grid(row=0, column=1, sticky="e")
+
+        mid_row = tk.Frame(status_card, bg=C["card"])
+        mid_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+        mid_row.grid_columnconfigure(0, weight=1)
+        tk.Label(mid_row, textvariable=self.v_current, font=("Segoe UI", 10), bg=C["card"], fg=C["text"], anchor="w").grid(row=0, column=0, sticky="w")
+        tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=1, sticky="e", padx=(10, 0))
+
+        self.dash_progress = LiveProgressBar(status_card, C, height=10)
+        self.dash_progress.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.dash_progress.set_progress(self.current_progress)
+
+        # Big Primary Action Controls
+        ctrl = tk.Frame(outer, bg=C["bg"])
+        ctrl.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ctrl.grid_columnconfigure((0, 1, 2, 3), weight=1)
+
+        self.btn_start_stop = self._big_btn(
+            ctrl,
+            "⏹  Stop Backup" if self.running else "▶  Start Backup",
+            self._stop_backup if self.running else self._start_backup,
+            bg=C["err"] if self.running else C["accent"],
+            fg="white" if self.running else C["btn_fg_dark"],
+            hover="#ef4444" if self.running else C["accent_hover"],
+            padx=16,
+            pady=12,
+            font=("Segoe UI", 11, "bold"),
+        )
+        self.btn_start_stop.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.btn_pause = self._big_btn(
+            ctrl,
+            "▶  Resume" if self.paused else "⏸  Pause",
+            self._pause_resume,
+            bg=C["warn"] if self.paused else C["tag"],
+            fg=C["btn_fg_dark"] if self.paused else C["text"],
+            hover=C["hover"],
+            padx=14,
+            pady=12,
+            font=("Segoe UI", 10, "bold"),
+            state="normal" if self.running else "disabled",
+        )
+        self.btn_pause.grid(row=0, column=1, sticky="ew", padx=6)
+
+        self._big_btn(
+            ctrl,
+            "⚡  Quick Upload File",
+            self._quick_upload_file,
+            bg=C["accent2"],
+            fg="white",
+            hover=C["accent2_hover"],
+            padx=14,
+            pady=12,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=2, sticky="ew", padx=6)
+
+        self._big_btn(
+            ctrl,
+            "📤  Upload Existing",
+            self._upload_all,
+            bg=C["card2"],
+            fg=C["text"],
+            hover=C["hover"],
+            padx=14,
+            pady=12,
+            font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=3, sticky="ew", padx=(6, 0))
+
+        # Stat cards
+        sc = tk.Frame(outer, bg=C["bg"])
+        sc.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        sc.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1)
+        for col, (lbl, var, clr) in enumerate([
+            ("UPLOADED", self.v_uploaded, C["done"]),
+            ("SKIPPED", self.v_skipped, C["warn"]),
+            ("ERRORS", self.v_err_skip, C["err"]),
+            ("DUPES", self.v_dup_skip, C["sub"]),
+            ("PENDING", self.v_queue, C["accent2"]),
+            ("TODAY DATA", self.v_today_data, C["purple"]),
+        ]):
+            f = tk.Frame(sc, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            f.grid(row=0, column=col, padx=(0 if col == 0 else 4, 0), sticky="ew")
+            tk.Label(f, textvariable=var, font=("Consolas", 17, "bold"), bg=C["card"], fg=clr).pack(pady=(10, 2))
+            tk.Label(f, text=lbl, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"]).pack(pady=(0, 10))
+
+        # Middle row: Watching summary + Destination quick toggles + Speed Graph
+        mid = tk.Frame(outer, bg=C["bg"])
+        mid.grid(row=4, column=0, sticky="ew", pady=(0, 10))
+        mid.grid_columnconfigure(0, weight=1)
+        mid.grid_columnconfigure(1, weight=2)
+
+        left_col = tk.Frame(mid, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        tk.Label(left_col, text="WATCHING", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(10, 2))
+        tk.Label(left_col, textvariable=self.v_folders_n, font=("Segoe UI", 15, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14)
+        tk.Label(left_col, textvariable=self.v_files_n, font=("Segoe UI", 10), bg=C["card"], fg=C["text"]).pack(anchor="w", padx=14, pady=(0, 8))
+
+        dest_bar = tk.Frame(left_col, bg=C["card"])
+        dest_bar.pack(fill="x", padx=12, pady=(0, 10))
+        tg_on = self.v_telegram_enabled.get()
+        gd_on = self.v_drive_enabled.get()
+        self._big_btn(
+            dest_bar,
+            "📡 Telegram: " + ("ON" if tg_on else "OFF"),
+            lambda: self._toggle_destination("telegram"),
+            bg=C["accent"] if tg_on else C["tag"],
+            fg=C["btn_fg_dark"] if tg_on else C["sub"],
+            hover=C["accent_hover"] if tg_on else C["hover"],
+            padx=8,
+            pady=6,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        self._big_btn(
+            dest_bar,
+            "☁️ Drive: " + ("ON" if gd_on else "OFF"),
+            lambda: self._toggle_destination("drive"),
+            bg=C["accent2"] if gd_on else C["tag"],
+            fg="white" if gd_on else C["sub"],
+            hover=C["accent2_hover"] if gd_on else C["hover"],
+            padx=8,
+            pady=6,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+        gc = tk.Frame(mid, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        gc.grid(row=0, column=1, sticky="nsew")
+        gh = tk.Frame(gc, bg=C["card"])
+        gh.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(gh, text="UPLOAD SPEED", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
+        tk.Label(gh, textvariable=self.v_speed, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).pack(side="right")
+        self.graph = SpeedGraph(gc, C, height=88)
+        self.graph.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+        for v in self.speed_hist:
+            self.graph.push(v)
+
+        # Live Activity Log
+        lf = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        lf.grid(row=5, column=0, sticky="nsew")
+        lf.grid_rowconfigure(1, weight=1)
+        lf.grid_columnconfigure(0, weight=1)
+        lh = tk.Frame(lf, bg=C["card"])
+        lh.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        tk.Label(lh, text="LIVE ACTIVITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
+        self._big_btn(lh, "Clear", self._clear_log, bg=C["tag"], fg=C["sub"], padx=10, pady=3, font=("Segoe UI", 8)).pack(side="right")
+        self.log_box = scrolledtext.ScrolledText(
+            lf, bg=C["bg"], fg=C["text"], font=("Consolas", 9), relief="flat", bd=0, state="disabled", wrap="word"
+        )
+        self.log_box.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        for tg, cl in [("done", C["done"]), ("accent2", C["accent2"]), ("warn", C["warn"]), ("err", C["err"]), ("sub", C["sub"]), ("accent", C["accent"])]:
+            self.log_box.tag_configure(tg, foreground=cl)
+        self._repopulate_log()
+
+    # ── Tab: Backup Sources (Scrollable + Per-folder Pause/Explorer/Scan) ─────
+
+    def _tab_folders(self, outer):
+        C = self.C
+        outer.grid_rowconfigure(1, weight=1)
+        hdr = self._page_header(outer, "Backup Sources", "Manage watched folders — pause, open in Explorer, or scan individually", row=0)
+        btn_bar = tk.Frame(hdr, bg=C["bg"])
+        btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
+        self._big_btn(
+            btn_bar, "➕  Add Folder", self._add_folder_dash,
+            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=9, font=("Segoe UI", 10, "bold"),
+        ).pack(side="left", padx=(0, 6))
+        if self.running:
+            self._big_btn(
+                btn_bar, "🔄  Restart Watchers", self._restart_backup,
+                bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=9, font=("Segoe UI", 9, "bold"),
+            ).pack(side="left")
+
+        sf = ScrollableFrame(outer, bg=C["bg"])
+        sf.grid(row=1, column=0, sticky="nsew")
+        self._folders_container = sf.inner
+        self._render_folder_dash(self._folders_container)
+
+    def _render_folder_dash(self, frame):
+        C = self.C
+        for w in frame.winfo_children():
+            w.destroy()
         if not self.watch_folders:
-            tk.Label(frame,text="  No folders yet.",font=("Consolas",10),bg=C["card"],fg=C["sub"],pady=20).pack(); return
-        for i,folder in enumerate(self.watch_folders):
-            r=tk.Frame(frame,bg=C["card2"] if i%2==0 else C["card"]); r.pack(fill="x")
-            r.grid_columnconfigure(2,weight=1)
-            tk.Label(r,text="📁",font=("Segoe UI Emoji",14),bg=r["bg"]).grid(row=0,column=0,padx=14,pady=10)
-            inf=tk.Frame(r,bg=r["bg"]); inf.grid(row=0,column=1,sticky="w")
-            tk.Label(inf,text=folder,font=("Consolas",9,"bold"),bg=r["bg"],fg=C["text"]).pack(anchor="w")
-            fc=count_files(folder,self.v_sub.get())
-            tk.Label(inf,text=f"{fc:,} files inside",font=("Consolas",8),bg=r["bg"],fg=C["sub"]).pack(anchor="w")
-            idx=i
-            tk.Button(r,text="✕  Remove",command=lambda x=idx:self._rm_folder_dash(x,frame),bg=C["tag"],fg=C["err"],font=("Consolas",8),relief="flat",cursor="hand2",padx=8,pady=4).grid(row=0,column=3,padx=12)
+            empty = tk.Frame(frame, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            empty.grid(row=0, column=0, sticky="ew", pady=8)
+            tk.Label(empty, text="📁  No folders added yet. Click 'Add Folder' to begin backing up.", font=("Segoe UI", 11), bg=C["card"], fg=C["sub"], pady=30).pack()
+            return
+        for i, folder in enumerate(self.watch_folders):
+            is_paused = folder in self.paused_folders
+            exists = os.path.isdir(folder)
+            card = tk.Frame(
+                frame,
+                bg=C["card"],
+                highlightbackground=C["warn"] if is_paused else (C["border"] if exists else C["err"]),
+                highlightthickness=1,
+            )
+            card.grid(row=i, column=0, sticky="ew", pady=5)
+            card.grid_columnconfigure(1, weight=1)
 
-    def _add_folder_dash(self,frame):
-        f=filedialog.askdirectory(title="Select folder to watch")
-        if f and f not in self.watch_folders: self.watch_folders.append(f); self._save(); self._render_folder_dash(frame); self._update_fc()
+            tk.Label(card, text="⏸️" if is_paused else ("📁" if exists else "⚠️"), font=("Segoe UI Emoji", 18), bg=C["card"]).grid(row=0, column=0, padx=(14, 10), pady=14)
 
-    def _rm_folder_dash(self,idx,frame):
-        if 0<=idx<len(self.watch_folders): self.watch_folders.pop(idx); self._save(); self._render_folder_dash(frame); self._update_fc()
+            info = tk.Frame(card, bg=C["card"])
+            info.grid(row=0, column=1, sticky="ew", pady=10)
+            tk.Label(info, text=folder, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["text"], anchor="w").pack(anchor="w")
+            fc_val = self.folder_counts.get(folder)
+            fc_txt = f"{fc_val:,} files" if isinstance(fc_val, int) else "Counting…"
+            st_txt = "Paused" if is_paused else ("Active" if exists else "Folder missing")
+            st_clr = C["warn"] if is_paused else (C["done"] if exists else C["err"])
+            meta = tk.Frame(info, bg=C["card"])
+            meta.pack(anchor="w", pady=(3, 0))
+            tk.Label(meta, text=f"● {st_txt}", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=st_clr).pack(side="left", padx=(0, 10))
+            tk.Label(meta, text=fc_txt, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
-    def _tab_filetypes(self,outer):
-        C=self.C
-        tk.Label(outer,text="🗂️  File Type Settings",font=("Consolas",14,"bold"),bg=C["bg"],fg=C["text"]).grid(row=1,column=0,sticky="w",pady=(0,10))
-        af=tk.Frame(outer,bg=C["card"],highlightbackground=C["accent"],highlightthickness=1); af.grid(row=2,column=0,sticky="ew",pady=(0,8))
-        tk.Checkbutton(af,text="  ✅  Back up ALL file types",variable=self.v_all_files,command=self._tog_dash,
-                       bg=C["card"],fg=C["accent"],selectcolor=C["tag"],activebackground=C["card"],font=("Consolas",10,"bold"),cursor="hand2").pack(anchor="w",padx=12,pady=10)
-        cf=tk.Frame(outer,bg=C["bg"]); cf.grid(row=3,column=0,sticky="ew"); cf.grid_columnconfigure((0,1,2,3),weight=1)
-        self.cat_chks_d={}
-        for idx,(cat,exts) in enumerate(FILE_CATS.items()):
-            ri,ci=divmod(idx,4)
-            ff=tk.Frame(cf,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); ff.grid(row=ri,column=ci,padx=3,pady=3,sticky="ew")
-            chk=tk.Checkbutton(ff,text=cat,variable=self.v_cats[cat],bg=C["card"],fg=C["text"],selectcolor=C["tag"],activebackground=C["card"],font=("Consolas",9),cursor="hand2",command=self._unchk_d)
-            chk.pack(anchor="w",padx=10,pady=6)
-            tk.Label(ff,text="  "+", ".join(exts[:4])+("…" if len(exts)>4 else ""),font=("Consolas",7),bg=C["card"],fg=C["sub"]).pack(anchor="w",padx=10,pady=(0,6))
-            self.cat_chks_d[cat]=chk
+            actions = tk.Frame(card, bg=C["card"])
+            actions.grid(row=0, column=2, sticky="e", padx=12, pady=10)
+            self._big_btn(
+                actions,
+                "▶ Resume" if is_paused else "⏸ Pause",
+                lambda f=folder: self._toggle_folder_pause(f),
+                bg=C["warn"] if is_paused else C["tag"],
+                fg=C["btn_fg_dark"] if is_paused else C["text"],
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=3)
+            self._big_btn(
+                actions,
+                "📂 Explorer",
+                lambda f=folder: self._open_folder_explorer(f),
+                bg=C["tag"],
+                fg=C["text"],
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 9),
+            ).pack(side="left", padx=3)
+            self._big_btn(
+                actions,
+                "🔍 Scan",
+                lambda f=folder: self._scan_single_folder(f),
+                bg=C["accent2"],
+                fg="white",
+                hover=C["accent2_hover"],
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=3)
+            self._big_btn(
+                actions,
+                "✕",
+                lambda x=i: self._rm_folder_dash(x),
+                bg=C["tag"],
+                fg=C["err"],
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=(3, 0))
+
+    def _add_folder_dash(self):
+        f = filedialog.askdirectory(title="Select folder to watch")
+        if f and f not in self.watch_folders:
+            self.watch_folders.append(f)
+            self._save()
+            self._update_fc_async()
+            if self._active_tab == "folders" and hasattr(self, "_folders_container") and self._folders_container.winfo_exists():
+                self._render_folder_dash(self._folders_container)
+            if self.running:
+                self._restart_backup()
+
+    def _rm_folder_dash(self, idx):
+        if 0 <= idx < len(self.watch_folders):
+            removed = self.watch_folders.pop(idx)
+            self.paused_folders.discard(removed)
+            self.folder_counts.pop(removed, None)
+            self._save()
+            self._update_fc_async()
+            if self._active_tab == "folders" and hasattr(self, "_folders_container") and self._folders_container.winfo_exists():
+                self._render_folder_dash(self._folders_container)
+
+    def _toggle_folder_pause(self, folder):
+        if folder in self.paused_folders:
+            self.paused_folders.discard(folder)
+            self._log(f"▶  Resumed watching folder: {folder}", "done")
+        else:
+            self.paused_folders.add(folder)
+            self._log(f"⏸  Paused watching folder: {folder}", "warn")
+        self._save()
+        if self._active_tab == "folders" and hasattr(self, "_folders_container") and self._folders_container.winfo_exists():
+            self._render_folder_dash(self._folders_container)
+
+    def _open_folder_explorer(self, folder):
+        if not open_in_explorer(folder):
+            messagebox.showwarning("Folder not found", f"Could not open:\n{folder}")
+
+    def _scan_single_folder(self, folder):
+        if not self.running:
+            self._log("⚠  Start backup first before scanning a folder.", "warn")
+            messagebox.showinfo("Backup stopped", "Start backup first to scan and upload files.")
+            return
+        if not os.path.isdir(folder):
+            self._log(f"⚠  Folder does not exist: {folder}", "warn")
+            return
+        self._scan_folders_async([folder], label=os.path.basename(folder) or folder)
+
+    # ── Tab: Destinations ─────────────────────────────────────────────────────
+
+    def _tab_destinations(self, outer):
+        C = self.C
+        self._page_header(outer, "Destinations", "Enable Telegram, Google Drive, or both simultaneously", row=0)
+        holder = tk.Frame(outer, bg=C["bg"])
+        holder.grid(row=1, column=0, sticky="ew")
+        holder.grid_columnconfigure((0, 1), weight=1)
+        cards = [
+            ("📡  Telegram Backup", "telegram", self.v_telegram_enabled, C["accent"], "Bot API with persistent HTTPX pooling, live streaming progress, HTML-escaped captions, and 50 MB per-file limit."),
+            ("☁️  Google Drive Backup", "drive", self.v_drive_enabled, C["accent2"], "Local desktop OAuth with adaptive 4 MB unlimited resumable chunks and unlimited file sizes."),
+        ]
+        for col, (title, which, var, color, desc) in enumerate(cards):
+            card = tk.Frame(holder, bg=C["card"], highlightbackground=color if var.get() else C["border"], highlightthickness=1)
+            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0))
+            card.grid_columnconfigure(0, weight=1)
+            tk.Label(card, text=title, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w", padx=16, pady=(16, 4))
+            configured = (which == "telegram" and bool(self.v_token.get().strip() and self.v_chat.get().strip())) or (which == "drive" and bool(self.v_drive_credentials.get().strip()))
+            status = "Connected & Enabled" if (var.get() and configured) else ("Disabled" if not var.get() else "Credentials required")
+            tk.Label(card, text="●  " + status, font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["done"] if status.startswith("Connected") else C["warn"]).grid(row=1, column=0, sticky="w", padx=16)
+            tk.Label(card, text=desc, font=("Segoe UI", 9), wraplength=340, justify="left", bg=C["card"], fg=C["sub"]).grid(row=2, column=0, sticky="w", padx=16, pady=(8, 12))
+            tk.Label(card, text=f"Pending queue: {self._destination_queue(which)}    Total uploaded: {self.n_uploaded}", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=3, column=0, sticky="w", padx=16, pady=(0, 14))
+            btn_row = tk.Frame(card, bg=C["card"])
+            btn_row.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 16))
+            self._big_btn(
+                btn_row,
+                "Disable" if var.get() else "Enable",
+                lambda x=which: self._toggle_destination(x),
+                bg=color if var.get() else C["tag"],
+                fg=C["btn_fg_dark"] if (var.get() and which == "telegram") else ("white" if var.get() else C["text"]),
+                padx=16,
+                pady=8,
+                font=("Segoe UI", 10, "bold"),
+            ).pack(side="left", padx=(0, 8))
+            self._big_btn(
+                btn_row,
+                "⚙️ Configure",
+                lambda: self._switch_tab("settings"),
+                bg=C["tag"],
+                fg=C["text"],
+                padx=12,
+                pady=8,
+                font=("Segoe UI", 9),
+            ).pack(side="left")
+
+    def _destination_queue(self, which):
+        target = "Telegram" if which == "telegram" else "Google Drive"
+        return sum(
+            1 for item in self.queue_items.values()
+            if item.get("destination") == target and item.get("status") in {"Waiting", "Uploading", "Retrying", "Paused"}
+        )
+
+    # ── Tab: File Filters (Scrollable + Smart Ignore + Custom + Size + Modified)
+
+    def _tab_filetypes(self, outer):
+        C = self.C
+        outer.grid_rowconfigure(1, weight=1)
+        hdr = self._page_header(outer, "File Filters & Smart Ignore", "Control which files are watched, ignored, or filtered by size", row=0)
+        self._big_btn(
+            hdr, "💾  Save Filters", self._apply_filters,
+            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=18, pady=9, font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=1, rowspan=2, sticky="e")
+
+        sf = ScrollableFrame(outer, bg=C["bg"])
+        sf.grid(row=1, column=0, sticky="nsew")
+        b = sf.inner
+
+        # All types toggle
+        af = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        af.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tk.Checkbutton(
+            af, text="  ✅  Back up ALL file types", variable=self.v_all_files, command=self._tog_dash,
+            bg=C["card"], fg=C["accent"], selectcolor=C["tag"], activebackground=C["card"],
+            font=("Segoe UI", 11, "bold"), cursor="hand2",
+        ).pack(anchor="w", padx=14, pady=12)
+
+        # Category grid
+        cf = tk.Frame(b, bg=C["bg"])
+        cf.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        cf.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        self.cat_chks_d = {}
+        for idx, (cat, exts) in enumerate(FILE_CATS.items()):
+            ri, ci = divmod(idx, 4)
+            ff = tk.Frame(cf, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            ff.grid(row=ri, column=ci, padx=4, pady=4, sticky="ew")
+            chk = tk.Checkbutton(
+                ff, text=cat, variable=self.v_cats[cat], bg=C["card"], fg=C["text"],
+                selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9, "bold"),
+                cursor="hand2", command=self._unchk_d,
+            )
+            chk.pack(anchor="w", padx=10, pady=(8, 2))
+            tk.Label(ff, text=", ".join(exts[:4]) + ("…" if len(exts) > 4 else ""), font=("Consolas", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=12, pady=(0, 8))
+            self.cat_chks_d[cat] = chk
         self._tog_dash()
-        tk.Button(outer,text="💾  Save",command=self._save,bg=C["accent"],fg=C["sidebar"],font=("Consolas",10,"bold"),relief="flat",cursor="hand2",pady=8).grid(row=4,column=0,sticky="w",pady=(12,0))
+
+        # Smart Ignore & Custom Patterns card
+        ign = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        ign.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ign.grid_columnconfigure(0, weight=1)
+        tk.Label(ign, text="SMART IGNORE & CUSTOM PATTERNS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        tk.Checkbutton(
+            ign,
+            text="  🛡️  Smart Ignore — auto-skip ~$*, *.tmp, *.part, *.crdownload, Thumbs.db, desktop.ini, .DS_Store",
+            variable=self.v_smart_ignore,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+        ).grid(row=1, column=0, sticky="w", padx=14, pady=(2, 6))
+        self._wentry(ign, "CUSTOM IGNORE PATTERNS (comma-separated globs, e.g. *.log, *.bak, node_modules/*)", self.v_ignore_patterns, row=2, pad_x=14)
+        tk.Frame(ign, bg=C["card"], height=12).grid(row=4, column=0)
+
+        # Size filters & Modified watch card
+        adv = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        adv.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        adv.grid_columnconfigure((0, 1), weight=1)
+        tk.Label(adv, text="FILE SIZE & CHANGE DETECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 6))
+
+        sz_row = tk.Frame(adv, bg=C["card"])
+        sz_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 8))
+        tk.Label(sz_row, text="Min file size (KB, 0 = off):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        tk.Entry(sz_row, textvariable=self.v_min_size_kb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 20), ipady=4)
+        tk.Label(sz_row, text="Max file size (MB, 0 = off):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        tk.Entry(sz_row, textvariable=self.v_max_size_mb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 0), ipady=4)
+
+        tk.Checkbutton(
+            adv,
+            text="  ✏️  Re-upload modified files (watch on_modified events in addition to new & atomic-saved files)",
+            variable=self.v_watch_modified,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12))
+
+    def _apply_filters(self):
+        self._save()
+        self._log("🗂️  File filters & Smart Ignore saved.", "done")
+        if self.running:
+            self._restart_backup()
 
     def _tog_dash(self):
-        st="disabled" if self.v_all_files.get() else "normal"
-        if hasattr(self,"cat_chks_d"):
-            for chk in self.cat_chks_d.values(): chk.configure(state=st)
+        st = "disabled" if self.v_all_files.get() else "normal"
+        if hasattr(self, "cat_chks_d"):
+            for chk in self.cat_chks_d.values():
+                chk.configure(state=st)
 
-    def _unchk_d(self): self.v_all_files.set(False); self._tog_dash()
+    def _unchk_d(self):
+        self.v_all_files.set(False)
+        self._tog_dash()
 
-    def _tab_settings(self,outer):
-        C=self.C
-        tk.Label(outer,text="⚙️  System Settings",font=("Consolas",14,"bold"),bg=C["bg"],fg=C["text"]).grid(row=1,column=0,sticky="w",pady=(0,12))
-        dest=tk.Frame(outer,bg=C["card"],highlightbackground=C["accent"],highlightthickness=1); dest.grid(row=2,column=0,sticky="ew",pady=(0,8)); dest.grid_columnconfigure(1,weight=1)
-        tk.Label(dest,text="BACKUP DESTINATIONS",font=("Consolas",8,"bold"),bg=C["card"],fg=C["sub"]).grid(row=0,column=0,columnspan=2,sticky="w",padx=12,pady=(10,4))
-        tk.Checkbutton(dest,text="  Telegram Backup",variable=self.v_telegram_enabled,command=self._apply_s,bg=C["card"],fg=C["text"],selectcolor=C["tag"],activebackground=C["card"],font=("Consolas",10,"bold"),cursor="hand2").grid(row=1,column=0,sticky="w",padx=12,pady=5)
-        tk.Checkbutton(dest,text="  Google Drive Backup",variable=self.v_drive_enabled,command=self._toggle_destination_controls,bg=C["card"],fg=C["text"],selectcolor=C["tag"],activebackground=C["card"],font=("Consolas",10,"bold"),cursor="hand2").grid(row=2,column=0,sticky="w",padx=12,pady=5)
-        tk.Label(dest,text="New files are sent to every enabled destination.",font=("Consolas",8),bg=C["card"],fg=C["sub"]).grid(row=3,column=0,columnspan=2,sticky="w",padx=12,pady=(2,10))
+    # ── Tab: Activity & Queue (Live Progress Bar + Retry All Failed) ──────────
 
-        drive=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); drive.grid(row=3,column=0,sticky="ew",pady=(0,8)); drive.grid_columnconfigure(0,weight=1)
-        tk.Label(drive,text="GOOGLE DRIVE CONNECTION",font=("Consolas",8,"bold"),bg=C["card"],fg=C["sub"]).grid(row=0,column=0,sticky="w",padx=12,pady=(10,2))
-        tk.Label(drive,text="OAuth credentials stay on this computer. The browser opens only when you connect or re-authorize Google Drive.",font=("Consolas",8),bg=C["card"],fg=C["sub"],wraplength=560,justify="left").grid(row=1,column=0,sticky="w",padx=12,pady=(0,6))
-        self._wentry(drive,"GOOGLE CREDENTIALS JSON",self.v_drive_credentials,row=2)
-        br=tk.Frame(drive,bg=C["card"]); br.grid(row=4,column=0,sticky="w",padx=12,pady=(6,2))
-        tk.Button(br,text="📂 Browse",command=self._browse_drive_credentials,bg=C["tag"],fg=C["text"],font=("Consolas",8),relief="flat",cursor="hand2",padx=10,pady=5).pack(side="left",padx=(0,6))
-        tk.Button(br,text="🔗 Connect & Test",command=lambda:self._test_drive_connection(self.fb_drive),bg=C["accent2"],fg="white",font=("Consolas",8,"bold"),relief="flat",cursor="hand2",padx=10,pady=5).pack(side="left",padx=(0,6))
-        tk.Button(br,text="➕ Create Drive Folder",command=self._create_drive_folder,bg=C["accent"],fg=C["sidebar"],font=("Consolas",8,"bold"),relief="flat",cursor="hand2",padx=10,pady=5).pack(side="left")
-        self.fb_drive=self._wfb(drive,5); self.fb_drive.grid_configure(padx=12)
-        self._wentry(drive,"DRIVE FOLDER ID  (optional; leave empty for My Drive root)",self.v_drive_folder_id,row=6)
-        self._toggle_destination_controls()
+    def _tab_activity(self, outer):
+        C = self.C
+        outer.grid_rowconfigure(2, weight=2)
+        outer.grid_rowconfigure(5, weight=1)
+        self._page_header(outer, "Activity & Queue", "Inspect active uploads, retry failures, and search logs", row=0)
 
-        network=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); network.grid(row=4,column=0,sticky="ew",pady=(0,8)); network.grid_columnconfigure(1,weight=1)
-        tk.Label(network,text="NETWORK & BACKUP CONTROL",font=("Segoe UI",8,"bold"),bg=C["card"],fg=C["sub"]).grid(row=0,column=0,columnspan=3,sticky="w",padx=12,pady=(10,6))
-        tk.Label(network,text="Upload speed limit",font=("Segoe UI",9),bg=C["card"],fg=C["text"]).grid(row=1,column=0,sticky="w",padx=12,pady=5)
-        choices=["Unlimited","128 KB/s","256 KB/s","512 KB/s","1 MB/s","2 MB/s","5 MB/s","10 MB/s"]
-        menu=tk.OptionMenu(network,self.v_limit_label,*choices,command=self._apply_limit_choice); menu.configure(bg=C["tag"],fg=C["text"],activebackground=C["hover"],relief="flat",highlightthickness=0); menu.grid(row=1,column=1,sticky="w",padx=6,pady=3)
-        tk.Entry(network,textvariable=self.v_custom_bandwidth,font=("Segoe UI",9),bg=C["inp"],fg=C["text"],relief="flat",width=14).grid(row=1,column=2,sticky="w",padx=6,pady=3)
-        tk.Label(network,text="Custom, e.g. 500 KB/s",font=("Segoe UI",8),bg=C["card"],fg=C["sub"]).grid(row=2,column=2,sticky="w",padx=6)
-        tk.Checkbutton(network,text="Pause when offline",variable=self.v_pause_offline,bg=C["card"],fg=C["text"],selectcolor=C["tag"],activebackground=C["card"],font=("Segoe UI",9),cursor="hand2").grid(row=3,column=0,sticky="w",padx=12,pady=(6,10))
-        tk.Label(network,text="Internet check interval (seconds)",font=("Segoe UI",9),bg=C["card"],fg=C["text"]).grid(row=3,column=1,sticky="e",padx=6)
-        tk.Entry(network,textvariable=self.v_network_interval,font=("Segoe UI",9),bg=C["inp"],fg=C["text"],relief="flat",width=8).grid(row=3,column=2,sticky="w",padx=6)
-        backup=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); backup.grid(row=5,column=0,sticky="ew",pady=(0,8)); backup.grid_columnconfigure(1,weight=1)
-        tk.Label(backup,text="RELIABILITY",font=("Segoe UI",8,"bold"),bg=C["card"],fg=C["sub"]).grid(row=0,column=0,columnspan=4,sticky="w",padx=12,pady=(10,6))
-        for col,(label,var) in enumerate([("Stability delay (s)",self.v_stability_delay),("Retry count",self.v_retry_count),("Retry delay (s)",self.v_retry_delay),("Queue warning",self.v_queue_warning)]):
-            tk.Label(backup,text=label,font=("Segoe UI",8),bg=C["card"],fg=C["sub"]).grid(row=1,column=col,sticky="w",padx=8)
-            tk.Entry(backup,textvariable=var,font=("Segoe UI",9),bg=C["inp"],fg=C["text"],relief="flat",width=10).grid(row=2,column=col,sticky="w",padx=8,pady=(2,10))
-        tk.Checkbutton(backup,text="Enable file stability check",variable=self.v_stability_enabled,bg=C["card"],fg=C["text"],selectcolor=C["tag"],activebackground=C["card"],font=("Segoe UI",9),cursor="hand2").grid(row=3,column=0,columnspan=2,sticky="w",padx=12,pady=(0,10))
+        # Current Upload + Live Progress bar
+        current = tk.Frame(outer, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        current.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        current.grid_columnconfigure(0, weight=1)
+        c_top = tk.Frame(current, bg=C["card"])
+        c_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        c_top.grid_columnconfigure(0, weight=1)
+        tk.Label(c_top, textvariable=self.v_current, font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+        tk.Label(c_top, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=1, sticky="e", padx=(8, 12))
+        tk.Label(c_top, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent2"], padx=8, pady=2).grid(row=0, column=2, sticky="e")
+        self.act_progress = LiveProgressBar(current, C, height=8)
+        self.act_progress.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 10))
+        self.act_progress.set_progress(self.current_progress)
 
-        opts=[(self.v_autostart,"🚀  Start with Windows","Adds to Windows startup registry."),
-              (self.v_bg_mode,"🔄  Run in background","Backup continues when window is closed."),
-              (self.v_min_tray,"🔔  Minimize to tray","X hides to system tray instead of quitting."),
-              (self.v_sub,"📂  Include subfolders","Watch nested folders inside watched folders."),
-              (self.v_start_minimized,"▣  Start minimized","Open quietly at login when autostart is enabled."),
-              (self.v_notifications,"◌  Windows notifications","Notify only for lifecycle and repeated failure events.")]
-        for i,(var,lbl,desc) in enumerate(opts):
-            f=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); f.grid(row=6+i,column=0,sticky="ew",pady=4); f.grid_columnconfigure(1,weight=1)
-            tk.Checkbutton(f,variable=var,command=self._apply_s,bg=C["card"],selectcolor=C["tag"],activebackground=C["card"],cursor="hand2").grid(row=0,column=0,padx=(12,6),pady=10)
-            inf=tk.Frame(f,bg=C["card"]); inf.grid(row=0,column=1,sticky="ew",pady=10)
-            tk.Label(inf,text=lbl,font=("Consolas",10,"bold"),bg=C["card"],fg=C["text"]).pack(anchor="w")
-            tk.Label(inf,text=desc,font=("Consolas",8),bg=C["card"],fg=C["sub"]).pack(anchor="w")
-        tk.Button(outer,text="💾  Save Settings",command=self._apply_s,bg=C["accent"],fg=C["sidebar"],font=("Segoe UI",10,"bold"),relief="flat",cursor="hand2",pady=8).grid(row=13,column=0,sticky="w",pady=(14,0))
+        # Queue Treeview
+        frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        frame.grid(row=2, column=0, sticky="nsew")
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+        cols = ("file", "size", "source", "destination", "status", "progress", "retry")
+        self.queue_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="extended")
+        heads = {"file": "File", "size": "Size", "source": "Source", "destination": "Destination", "status": "Status", "progress": "Progress", "retry": "Retries"}
+        widths = {"file": 220, "size": 84, "source": 180, "destination": 100, "status": 92, "progress": 76, "retry": 64}
+        for col in cols:
+            self.queue_tree.heading(col, text=heads[col])
+            self.queue_tree.column(col, width=widths[col], anchor="w")
+        self.queue_tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.queue_tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.queue_tree.configure(yscrollcommand=sb.set)
 
-    def _apply_s(self): set_autostart(self.v_autostart.get()); self._save(); self._log("⚙️  Settings saved.","sub")
+        # Action bar including Retry All Failed
+        controls = tk.Frame(outer, bg=C["bg"])
+        controls.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        self._big_btn(controls, "🔄  Retry All Failed", self._retry_all_failed, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=7, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        for text, cmd in [
+            ("Retry Selected", self._retry_selected),
+            ("Remove Selected", self._remove_selected),
+            ("Clear Completed", lambda: self._clear_queue_by_status("Completed")),
+            ("Clear Failed", lambda: self._clear_queue_by_status("Error")),
+            ("Clear All", self._clear_all_activity),
+        ]:
+            self._big_btn(controls, text, cmd, bg=C["tag"], fg=C["text"], padx=11, pady=7, font=("Segoe UI", 9)).pack(side="left", padx=(0, 5))
 
-    def _tab_log(self,outer):
-        C=self.C; outer.grid_rowconfigure(2,weight=1)
-        lh=tk.Frame(outer,bg=C["bg"]); lh.grid(row=1,column=0,sticky="ew",pady=(0,8))
-        tk.Label(lh,text="📋  Activity Log",font=("Consolas",12,"bold"),bg=C["bg"],fg=C["text"]).pack(side="left")
-        tk.Button(lh,text="Clear",command=self._clear_log,bg=C["tag"],fg=C["sub"],font=("Consolas",8),relief="flat",cursor="hand2",padx=8,pady=4).pack(side="right")
-        lf=tk.Frame(outer,bg=C["card"],highlightbackground=C["border"],highlightthickness=1); lf.grid(row=2,column=0,sticky="nsew"); lf.grid_rowconfigure(0,weight=1); lf.grid_columnconfigure(0,weight=1)
-        self.log_box=scrolledtext.ScrolledText(lf,bg=C["bg"],fg=C["text"],font=("Consolas",9),relief="flat",bd=0,state="disabled",wrap="word")
-        self.log_box.grid(row=0,column=0,sticky="nsew",padx=8,pady=8)
-        for tg,cl in [("done",C["done"]),("accent2",C["accent2"]),("warn",C["warn"]),("err",C["err"]),("sub",C["sub"]),("accent",C["accent"])]:
-            self.log_box.tag_configure(tg,foreground=cl)
+        # Log filter bar
+        log_head = tk.Frame(outer, bg=C["bg"])
+        log_head.grid(row=4, column=0, sticky="ew", pady=(10, 4))
+        tk.Label(log_head, text="Activity Log", font=("Segoe UI", 11, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
+        tk.Entry(log_head, textvariable=self._log_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=10, ipady=3)
+        om = tk.OptionMenu(log_head, self._log_filter, "All", "Info", "Success", "Warning", "Error", command=lambda _v: self._repopulate_log())
+        om.configure(bg=C["tag"], fg=C["text"], activebackground=C["hover"], relief="flat", highlightthickness=0)
+        om.pack(side="left")
+        self._big_btn(log_head, "Copy", self._copy_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
+        self._big_btn(log_head, "Export .txt", self._export_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
+        self._big_btn(log_head, "Clear", self._clear_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
+
+        log_frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        log_frame.grid(row=5, column=0, sticky="nsew")
+        log_frame.grid_rowconfigure(0, weight=1)
+        log_frame.grid_columnconfigure(0, weight=1)
+        self.log_box = scrolledtext.ScrolledText(log_frame, bg=C["bg"], fg=C["text"], font=("Consolas", 8), relief="flat", bd=0, state="disabled", height=6, wrap="word")
+        self.log_box.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        for tg, cl in [("done", C["done"]), ("accent2", C["accent2"]), ("warn", C["warn"]), ("err", C["err"]), ("sub", C["sub"]), ("accent", C["accent"])]:
+            self.log_box.tag_configure(tg, foreground=cl)
+        if self._log_search_trace_id:
+            try:
+                self._log_search.trace_remove("write", self._log_search_trace_id)
+            except tk.TclError:
+                pass
+        self._log_search_trace_id = self._log_search.trace_add("write", lambda *_: self._repopulate_log())
+        self._repopulate_queue()
         self._repopulate_log()
 
-    # ── Backup engine ─────────────────────────────────────────────────────────
+    # ── Tab: Statistics (with CSV export) ─────────────────────────────────────
+
+    def _tab_stats(self, outer):
+        C = self.C
+        hdr = self._page_header(outer, "Statistics", "Daily, session, and lifetime transfer metrics", row=0)
+        self._big_btn(
+            hdr, "📊  Export CSV", self._export_stats_csv_ui,
+            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=9, font=("Segoe UI", 10, "bold"),
+        ).grid(row=0, column=1, rowspan=2, sticky="e")
+
+        snap = self.stats.snapshot()
+        today = snap["data"].get("today", {})
+        session = snap["session"]
+        all_time = snap["data"].get("all_time", {})
+        sections = [("Today", today, C["accent"]), ("Current Session", session, C["accent2"]), ("All Time", all_time, C["purple"])]
+        for idx, (title, bucket, accent_c) in enumerate(sections, start=1):
+            card = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=idx, column=0, sticky="ew", pady=6)
+            card.grid_columnconfigure((0, 1, 2, 3), weight=1)
+            tk.Label(card, text=title, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=accent_c).grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(12, 8))
+            metrics = [
+                ("Uploaded", f"{bucket.get('uploaded', 0):,}", C["done"]),
+                ("Total Data", format_bytes(bucket.get("bytes", 0)), C["text"]),
+                ("Errors", f"{bucket.get('errors', 0):,}", C["err"]),
+                ("Skipped", f"{bucket.get('skipped', 0):,}", C["warn"]),
+            ]
+            for c_i, (m_lbl, m_val, m_clr) in enumerate(metrics):
+                box = tk.Frame(card, bg=C["card2"])
+                box.grid(row=1, column=c_i, sticky="ew", padx=(16 if c_i == 0 else 6, 16 if c_i == 3 else 6), pady=(0, 14))
+                tk.Label(box, text=m_val, font=("Consolas", 14, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(8, 2))
+                tk.Label(box, text=m_lbl, font=("Segoe UI", 8), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 8))
+
+        foot = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        foot.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        tk.Label(
+            foot,
+            text=f"Session started: {session.get('start_time', '—')}    •    Average speed: {self.v_avg_speed.get()}    •    Peak speed: {self.v_peak_speed.get()}",
+            font=("Segoe UI", 9),
+            bg=C["card"],
+            fg=C["sub"],
+            pady=12,
+        ).pack(anchor="w", padx=16)
+
+    def _export_stats_csv_ui(self):
+        path = filedialog.asksaveasfilename(
+            title="Export TelegramBackup Statistics CSV",
+            defaultextension=".csv",
+            initialfile=f"telegrambackup_stats_{date.today().isoformat()}.csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            export_stats_csv(self.stats.snapshot(), path, self.v_avg_speed.get(), self.v_peak_speed.get())
+            self._log(f"📊  Exported stats CSV to {os.path.basename(path)}", "done")
+            messagebox.showinfo("Export complete", f"Statistics exported to:\n{path}")
+        except OSError as exc:
+            self._log(f"❌  CSV export failed: {exc}", "err")
+            messagebox.showerror("Export failed", str(exc))
+
+    # ── Tab: Settings (Scrollable + Inline Telegram + Quiet Hours + Config IO) ─
+
+    def _tab_settings(self, outer):
+        C = self.C
+        outer.grid_rowconfigure(1, weight=1)
+        hdr = self._page_header(outer, "Settings", "Configure destinations, credentials, bandwidth, Quiet Hours, and backups", row=0)
+        h_btns = tk.Frame(hdr, bg=C["bg"])
+        h_btns.grid(row=0, column=1, rowspan=2, sticky="e")
+        self._big_btn(h_btns, "🧙 Setup Wizard", self._goto_wizard, bg=C["tag"], fg=C["text"], padx=12, pady=9, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self._big_btn(h_btns, "💾  Save Settings", self._apply_s, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=18, pady=9, font=("Segoe UI", 10, "bold")).pack(side="left")
+
+        sf = ScrollableFrame(outer, bg=C["bg"])
+        sf.grid(row=1, column=0, sticky="nsew")
+        b = sf.inner
+
+        # 1. Inline Telegram Credentials Card
+        tg = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        tg.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tg.grid_columnconfigure(0, weight=1)
+        tk.Label(tg, text="TELEGRAM CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        tk.Checkbutton(
+            tg, text="  Enable Telegram Backup", variable=self.v_telegram_enabled, command=self._apply_s,
+            bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"],
+            font=("Segoe UI", 10, "bold"), cursor="hand2",
+        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 4))
+
+        tk.Label(tg, text="BOT TOKEN", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=2, column=0, sticky="w", padx=14, pady=(4, 2))
+        tok_row = tk.Frame(tg, bg=C["card"])
+        tok_row.grid(row=3, column=0, sticky="ew", padx=14)
+        tok_row.grid_columnconfigure(0, weight=1)
+        self._settings_tok_entry = tk.Entry(
+            tok_row, textvariable=self.v_token, font=("Consolas", 10), bg=C["inp"], fg=C["text"],
+            relief="flat", insertbackground=C["text"], show="" if self.v_show_token.get() else "•",
+            highlightbackground=C["border"], highlightthickness=1,
+        )
+        self._settings_tok_entry.grid(row=0, column=0, sticky="ew", ipady=7)
+        self._big_btn(tok_row, "👁 Show" if not self.v_show_token.get() else "🙈 Hide", self._toggle_token_visibility, bg=C["tag"], fg=C["text"], padx=10, pady=6, font=("Segoe UI", 8)).grid(row=0, column=1, padx=(6, 0))
+
+        self._wentry(tg, "CHAT / GROUP ID (e.g. -1001234567890 or @channel)", self.v_chat, row=4, pad_x=14)
+        tg_btns = tk.Frame(tg, bg=C["card"])
+        tg_btns.grid(row=6, column=0, sticky="w", padx=14, pady=(10, 4))
+        self._big_btn(tg_btns, "🔍  Test Bot Token", lambda: self._test_telegram_token(self.fb_tg_settings), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(tg_btns, "🔄  Apply & Reconnect", self._apply_and_reconnect, bg=C["tag"], fg=C["text"], padx=12, pady=6, font=("Segoe UI", 9)).pack(side="left")
+        self.fb_tg_settings = self._wfb(tg, 7)
+        self.fb_tg_settings.grid_configure(padx=14, pady=(0, 8))
+
+        # 2. Google Drive Connection Card
+        drive = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        drive.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        drive.grid_columnconfigure(0, weight=1)
+        tk.Label(drive, text="GOOGLE DRIVE CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        tk.Checkbutton(
+            drive, text="  Enable Google Drive Backup", variable=self.v_drive_enabled, command=self._toggle_destination_controls,
+            bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"],
+            font=("Segoe UI", 10, "bold"), cursor="hand2",
+        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 4))
+        self._wentry(drive, "GOOGLE CREDENTIALS JSON", self.v_drive_credentials, row=2, pad_x=14)
+        br = tk.Frame(drive, bg=C["card"])
+        br.grid(row=4, column=0, sticky="w", padx=14, pady=(8, 4))
+        self._big_btn(br, "📂 Browse", self._browse_drive_credentials, bg=C["tag"], fg=C["text"], padx=12, pady=6, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self._big_btn(br, "🔗 Connect & Test", lambda: self._test_drive_connection(self.fb_drive), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(br, "➕ Create Drive Folder", self._create_drive_folder, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.fb_drive = self._wfb(drive, 5)
+        self.fb_drive.grid_configure(padx=14)
+        self._wentry(drive, "DRIVE FOLDER ID (optional; leave empty for My Drive root)", self.v_drive_folder_id, row=6, pad_x=14)
+        tk.Frame(drive, bg=C["card"], height=12).grid(row=8, column=0)
+        self._toggle_destination_controls()
+
+        # 3. Network & Bandwidth Control
+        network = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        network.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        network.grid_columnconfigure(1, weight=1)
+        tk.Label(network, text="NETWORK & BANDWIDTH", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(12, 6))
+        tk.Label(network, text="Upload speed limit", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=1, column=0, sticky="w", padx=14, pady=5)
+        choices = ["Unlimited", "128 KB/s", "256 KB/s", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s"]
+        menu = tk.OptionMenu(network, self.v_limit_label, *choices, command=self._apply_limit_choice)
+        menu.configure(bg=C["tag"], fg=C["text"], activebackground=C["hover"], relief="flat", highlightthickness=0)
+        menu.grid(row=1, column=1, sticky="w", padx=6, pady=4)
+        tk.Entry(network, textvariable=self.v_custom_bandwidth, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16, highlightbackground=C["border"], highlightthickness=1).grid(row=1, column=2, sticky="w", padx=10, pady=4, ipady=4)
+        tk.Label(network, text="Custom, e.g. 500 KB/s", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=2, sticky="w", padx=10)
+        tk.Checkbutton(network, text="  Pause when offline", variable=self.v_pause_offline, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, sticky="w", padx=14, pady=(6, 12))
+        tk.Label(network, text="Internet check interval (s)", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=3, column=1, sticky="e", padx=6)
+        tk.Entry(network, textvariable=self.v_network_interval, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=8, highlightbackground=C["border"], highlightthickness=1).grid(row=3, column=2, sticky="w", padx=10, ipady=4)
+
+        # 4. Quiet Hours Schedule Card
+        qh = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        qh.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        tk.Label(qh, text="QUIET HOURS SCHEDULE", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(12, 6))
+        tk.Checkbutton(
+            qh, text="  🌙  Enable Quiet Hours (automatically pause uploads during scheduled window)",
+            variable=self.v_quiet_enabled, command=self._apply_s,
+            bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"],
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        qh_row = tk.Frame(qh, bg=C["card"])
+        qh_row.grid(row=2, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        tk.Label(qh_row, text="Start (HH:MM):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        tk.Entry(qh_row, textvariable=self.v_quiet_start, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 16), ipady=4)
+        tk.Label(qh_row, text="End (HH:MM):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        tk.Entry(qh_row, textvariable=self.v_quiet_end, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 12), ipady=4)
+        tk.Label(qh_row, text="Supports overnight ranges like 22:00 → 07:00", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
+
+        # 5. Reliability Card
+        backup = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        backup.grid(row=4, column=0, sticky="ew", pady=(0, 10))
+        tk.Label(backup, text="RELIABILITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(12, 6))
+        for col, (label, var) in enumerate([
+            ("Stability delay (s)", self.v_stability_delay),
+            ("Retry count", self.v_retry_count),
+            ("Retry delay (s)", self.v_retry_delay),
+            ("Queue warning", self.v_queue_warning),
+        ]):
+            tk.Label(backup, text=label, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=1, column=col, sticky="w", padx=14)
+            tk.Entry(backup, textvariable=var, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=11, highlightbackground=C["border"], highlightthickness=1).grid(row=2, column=col, sticky="w", padx=14, pady=(2, 10), ipady=4)
+        tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+
+        # 6. System Options
+        opts = [
+            (self.v_autostart, "🚀  Start with Windows", "Adds TelegramBackup to Windows startup registry."),
+            (self.v_start_minimized, "▣  Start minimized", "Launches quietly in the system tray (or taskbar if tray is off)."),
+            (self.v_bg_mode, "🔄  Run in background", "Backup continues running when the window is closed."),
+            (self.v_min_tray, "🔔  Minimize to tray", "Closing the window hides it to the system tray."),
+            (self.v_sub, "📂  Include subfolders", "Recursively watch nested directories inside watched folders."),
+            (self.v_notifications, "💬  Windows notifications", "Show tray notifications for lifecycle and network events."),
+        ]
+        sys_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        sys_card.grid(row=5, column=0, sticky="ew", pady=(0, 10))
+        sys_card.grid_columnconfigure(1, weight=1)
+        tk.Label(sys_card, text="SYSTEM & STARTUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 4))
+        for i, (var, lbl, desc) in enumerate(opts, start=1):
+            tk.Checkbutton(sys_card, variable=var, command=self._apply_s, bg=C["card"], selectcolor=C["tag"], activebackground=C["card"], cursor="hand2").grid(row=i, column=0, padx=(14, 6), pady=6)
+            inf = tk.Frame(sys_card, bg=C["card"])
+            inf.grid(row=i, column=1, sticky="ew", pady=6, padx=(0, 14))
+            tk.Label(inf, text=lbl, font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["text"]).pack(anchor="w")
+            tk.Label(inf, text=desc, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w")
+        tk.Frame(sys_card, bg=C["card"], height=8).grid(row=len(opts) + 1, column=0)
+
+        # 7. Export / Import Config Card
+        cio = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        cio.grid(row=6, column=0, sticky="ew", pady=(0, 14))
+        tk.Label(cio, text="BACKUP & RESTORE CONFIGURATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 4))
+        tk.Label(cio, text="Export your settings to migrate to another PC, or import a saved JSON backup.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 10))
+        cio_btns = tk.Frame(cio, bg=C["card"])
+        cio_btns.pack(anchor="w", padx=14, pady=(0, 14))
+        self._big_btn(cio_btns, "📤  Export Config", self._export_config_ui, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
+
+    def _toggle_token_visibility(self):
+        self.v_show_token.set(not self.v_show_token.get())
+        if hasattr(self, "_settings_tok_entry") and self._settings_tok_entry.winfo_exists():
+            self._settings_tok_entry.configure(show="" if self.v_show_token.get() else "•")
+        self._render_page()
+
+    def _apply_and_reconnect(self):
+        self._apply_s()
+        if self.running:
+            self._restart_backup()
+        else:
+            self._start_backup()
+
+    def _apply_s(self):
+        set_autostart(self.v_autostart.get(), minimized=self.v_start_minimized.get())
+        self.limiter.set_limit(self._current_limit())
+        self._save()
+        self._check_quiet_hours_now()
+        self._log("⚙️  Settings saved.", "sub")
+
+    def _export_config_ui(self):
+        path = filedialog.asksaveasfilename(
+            title="Export TelegramBackup Configuration",
+            defaultextension=".json",
+            initialfile="telegrambackup_config.json",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            export_config_file(self._collect_config_dict(), path)
+            self._log(f"📤  Exported config to {os.path.basename(path)}", "done")
+            messagebox.showinfo("Export complete", f"Configuration exported to:\n{path}")
+        except OSError as exc:
+            self._log(f"❌  Config export failed: {exc}", "err")
+            messagebox.showerror("Export failed", str(exc))
+
+    def _import_config_ui(self):
+        path = filedialog.askopenfilename(
+            title="Import TelegramBackup Configuration",
+            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            data = import_config_file(path)
+            self._apply_config_dict(data)
+            self._save()
+            self._apply_theme()
+            self._rebuild()
+            self._update_fc_async()
+            if self.running:
+                self._restart_backup()
+            self._log(f"📥  Imported config from {os.path.basename(path)}", "done")
+            messagebox.showinfo("Import complete", "Configuration imported and applied.")
+        except Exception as exc:
+            self._log(f"❌  Config import failed: {exc}", "err")
+            messagebox.showerror("Import failed", str(exc))
+
+    def _apply_config_dict(self, cfg: dict):
+        if "token" in cfg: self.v_token.set(str(cfg["token"]))
+        if "chat_id" in cfg: self.v_chat.set(str(cfg["chat_id"]))
+        if "telegram_enabled" in cfg: self.v_telegram_enabled.set(bool(cfg["telegram_enabled"]))
+        if "drive_enabled" in cfg: self.v_drive_enabled.set(bool(cfg["drive_enabled"]))
+        if "drive_credentials" in cfg: self.v_drive_credentials.set(str(cfg["drive_credentials"]))
+        if "drive_folder_id" in cfg: self.v_drive_folder_id.set(str(cfg["drive_folder_id"]))
+        if "drive_folder_name" in cfg: self.v_drive_folder_name.set(str(cfg["drive_folder_name"]))
+        if "watch_folders" in cfg and isinstance(cfg["watch_folders"], list):
+            self.watch_folders = list(cfg["watch_folders"])
+        if "paused_folders" in cfg and isinstance(cfg["paused_folders"], list):
+            self.paused_folders = set(cfg["paused_folders"])
+        if "subfolders" in cfg: self.v_sub.set(bool(cfg["subfolders"]))
+        if "all_files" in cfg: self.v_all_files.set(bool(cfg["all_files"]))
+        if "categories" in cfg and isinstance(cfg["categories"], list):
+            cats = set(cfg["categories"])
+            for c, v in self.v_cats.items():
+                v.set(c in cats)
+        if "autostart" in cfg: self.v_autostart.set(bool(cfg["autostart"]))
+        if "bg_mode" in cfg: self.v_bg_mode.set(bool(cfg["bg_mode"]))
+        if "min_tray" in cfg: self.v_min_tray.set(bool(cfg["min_tray"]))
+        if "start_minimized" in cfg: self.v_start_minimized.set(bool(cfg["start_minimized"]))
+        if "notifications" in cfg: self.v_notifications.set(bool(cfg["notifications"]))
+        if "theme" in cfg and cfg["theme"] in THEMES: self.theme_name.set(cfg["theme"])
+        if "stability_enabled" in cfg: self.v_stability_enabled.set(bool(cfg["stability_enabled"]))
+        if "stability_delay" in cfg: self.v_stability_delay.set(str(cfg["stability_delay"]))
+        if "retry_count" in cfg: self.v_retry_count.set(str(cfg["retry_count"]))
+        if "retry_delay" in cfg: self.v_retry_delay.set(str(cfg["retry_delay"]))
+        if "bandwidth_limit" in cfg:
+            lim = parse_limit(cfg["bandwidth_limit"])
+            self.v_bandwidth.set(str(lim))
+            self.v_limit_label.set(format_limit(lim))
+        if "custom_bandwidth" in cfg: self.v_custom_bandwidth.set(str(cfg["custom_bandwidth"]))
+        if "pause_when_offline" in cfg: self.v_pause_offline.set(bool(cfg["pause_when_offline"]))
+        if "network_check_interval" in cfg: self.v_network_interval.set(str(cfg["network_check_interval"]))
+        if "queue_warning" in cfg: self.v_queue_warning.set(str(cfg["queue_warning"]))
+        if "smart_ignore" in cfg: self.v_smart_ignore.set(bool(cfg["smart_ignore"]))
+        if "ignore_patterns" in cfg:
+            self.v_ignore_patterns.set(", ".join(parse_ignore_patterns(cfg["ignore_patterns"])))
+        if "min_file_size_kb" in cfg: self.v_min_size_kb.set(str(cfg["min_file_size_kb"]))
+        if "max_file_size_mb" in cfg: self.v_max_size_mb.set(str(cfg["max_file_size_mb"]))
+        if "watch_modified" in cfg: self.v_watch_modified.set(bool(cfg["watch_modified"]))
+        if "quiet_hours_enabled" in cfg: self.v_quiet_enabled.set(bool(cfg["quiet_hours_enabled"]))
+        if "quiet_hours_start" in cfg: self.v_quiet_start.set(str(cfg["quiet_hours_start"]))
+        if "quiet_hours_end" in cfg: self.v_quiet_end.set(str(cfg["quiet_hours_end"]))
+
+    # ── Backup engine & filtering helpers ─────────────────────────────────────
+
     def _get_exts(self):
-        if self.v_all_files.get(): return []
-        exts=[]
-        for cat,var in self.v_cats.items():
-            if var.get(): exts.extend(FILE_CATS[cat])
+        if self.v_all_files.get():
+            return []
+        exts = []
+        for cat, var in self.v_cats.items():
+            if var.get():
+                exts.extend(FILE_CATS[cat])
         return list(set(exts))
 
+    def _build_file_filter(self) -> FileFilter:
+        min_kb = safe_int(self.v_min_size_kb.get(), 0, 0)
+        max_mb = safe_int(self.v_max_size_mb.get(), 0, 0)
+        return FileFilter(
+            exts=self._get_exts(),
+            smart_ignore=self.v_smart_ignore.get(),
+            ignore_patterns=parse_ignore_patterns(self.v_ignore_patterns.get()),
+            min_size_bytes=min_kb * 1024,
+            max_size_bytes=max_mb * 1024 * 1024,
+        )
+
     def _current_limit(self):
-        custom=self.v_custom_bandwidth.get().strip()
-        if custom: return parse_limit(custom)
+        custom = self.v_custom_bandwidth.get().strip()
+        if custom:
+            return parse_limit(custom)
         return parse_limit(self.v_bandwidth.get())
 
-    def _stability_delay(self): return safe_float(self.v_stability_delay.get(),2.0,0.2,60.0)
+    def _stability_delay(self):
+        return safe_float(self.v_stability_delay.get(), 2.0, 0.2, 60.0)
 
     def _apply_limit_choice(self, value):
         self.v_bandwidth.set(str(parse_limit(value)))
         self.limiter.set_limit(self._current_limit())
-        self._log(f"Network limit: {format_limit(self._current_limit())}","sub")
+        self._log(f"Network limit: {format_limit(self._current_limit())}", "sub")
+
+    def _sync_limiter_pause(self):
+        effective = bool(self.paused or self._quiet_paused)
+        self.limiter.set_paused(effective)
 
     def _pause_resume(self):
-        if not self.running: return
-        self.paused=not self.paused; self.limiter.set_paused(self.paused)
-        self.v_status.set("⏸  Backup Paused" if self.paused else "🟢  Watching…")
-        self._log("⏸  Uploads paused." if self.paused else "▶  Uploads resumed.","warn" if self.paused else "done")
-        if hasattr(self,"btn_pause"):
-            self.btn_pause.config(text="▶  Resume uploads" if self.paused else "⏸  Pause uploads")
+        if not self.running:
+            return
+        self.paused = not self.paused
+        self._sync_limiter_pause()
+        self.v_status.set("⏸  Backup Paused" if self.paused else ("🌙  Quiet Hours" if self._quiet_paused else "🟢  Watching…"))
+        self._log("⏸  Uploads paused." if self.paused else "▶  Uploads resumed.", "warn" if self.paused else "done")
+        if hasattr(self, "btn_pause") and self.btn_pause.winfo_exists():
+            self.btn_pause.config(
+                text="▶  Resume" if self.paused else "⏸  Pause",
+                bg=self.C["warn"] if self.paused else self.C["tag"],
+                fg=self.C["btn_fg_dark"] if self.paused else self.C["text"],
+            )
+            self.btn_pause._base_bg = self.C["warn"] if self.paused else self.C["tag"]
+
+    def _check_quiet_hours_now(self):
+        if not self.running:
+            self._quiet_paused = False
+            return
+        in_quiet = self.v_quiet_enabled.get() and is_in_quiet_hours(self.v_quiet_start.get(), self.v_quiet_end.get())
+        if in_quiet and not self._quiet_paused:
+            self._quiet_paused = True
+            self._sync_limiter_pause()
+            end_s = self.v_quiet_end.get().strip() or "07:00"
+            self.v_status.set(f"🌙  Quiet Hours (until {end_s})")
+            self._log(f"🌙  Quiet Hours active — uploads paused until {end_s}.", "warn")
+        elif not in_quiet and self._quiet_paused:
+            self._quiet_paused = False
+            self._sync_limiter_pause()
+            if not self.paused:
+                self.v_status.set("🟢  Watching…")
+                self._log("☀️  Quiet Hours ended — uploads resumed.", "done")
+
+    def _quiet_hours_tick(self):
+        try:
+            self._check_quiet_hours_now()
+            self.after(15000, self._quiet_hours_tick)
+        except tk.TclError:
+            pass
 
     def _is_network_available(self):
-        if not self.v_pause_offline.get(): return True
-        now=time.monotonic()
-        try: interval=max(10,int(self.v_network_interval.get()))
-        except (TypeError,ValueError): interval=30
-        if now-self.network_last_check < interval and self.network_last is not None: return self.network_last
-        self.network_last_check=now; self.network_last=network_available()
+        if not self.v_pause_offline.get():
+            return True
+        now = time.monotonic()
+        try:
+            interval = max(10, int(self.v_network_interval.get()))
+        except (TypeError, ValueError):
+            interval = 30
+        if now - self.network_last_check < interval and self.network_last is not None:
+            return self.network_last
+        self.network_last_check = now
+        self.network_last = network_available()
         return self.network_last
 
     def _network_tick(self):
-        if not self.running: return
-        threading.Thread(target=self._network_probe,daemon=True).start()
-        try: interval=max(10,int(self.v_network_interval.get()))*1000
-        except (TypeError,ValueError): interval=30000
-        self.after(interval,self._network_tick)
+        if not self.running:
+            return
+        threading.Thread(target=self._network_probe, daemon=True).start()
+        try:
+            interval = max(10, int(self.v_network_interval.get())) * 1000
+        except (TypeError, ValueError):
+            interval = 30000
+        self.after(interval, self._network_tick)
 
     def _network_probe(self):
-        previous=self.network_last; current=self._is_network_available()
-        if previous is False and current is True: self._notify("Internet restored","The upload queue will resume automatically.")
-        if previous is True and current is False: self._log("Offline — waiting for internet connection","warn")
-        if current != previous: self._post_ui(self.v_health.set,"Healthy" if current else "Warning")
+        previous = self.network_last
+        current = self._is_network_available()
+        if previous is False and current is True:
+            self._notify("Internet restored", "The upload queue will resume automatically.")
+        if previous is True and current is False:
+            self._log("Offline — waiting for internet connection", "warn")
+        if current != previous:
+            self._post_ui(self.v_health.set, "Healthy" if current else "Offline")
 
     def _post_ui(self, callback, *args):
-        self.ui_events.put((callback,args))
+        self.ui_events.put((callback, args))
 
     def _poll_ui_events(self):
         try:
-            for _ in range(100):
-                callback,args=self.ui_events.get_nowait(); callback(*args)
+            for _ in range(150):
+                callback, args = self.ui_events.get_nowait()
+                callback(*args)
         except queue.Empty:
             pass
         except tk.TclError:
             return
-        try: self.after(100,self._poll_ui_events)
-        except tk.TclError: pass
+        try:
+            self.after(80, self._poll_ui_events)
+        except tk.TclError:
+            pass
 
     def _set_status(self, text):
-        self._post_ui(self._set_status_ui,text)
+        self._post_ui(self._set_status_ui, text)
 
-    def _set_status_ui(self,text):
-        self.v_status.set(("🟢  "+str(text))[:64])
+    def _set_status_ui(self, text):
+        if self._quiet_paused:
+            return
+        self.v_status.set(("🟢  " + str(text))[:68])
 
-    def _notify(self,title,message):
-        if not self.v_notifications.get(): return
+    def _notify(self, title, message):
+        if not self.v_notifications.get():
+            return
         try:
-            if self.tray_icon: self.tray_icon.notify(message,title)
-        except Exception: pass
+            if self.tray_icon:
+                self.tray_icon.notify(message, title)
+        except Exception:
+            pass
 
-    def _queue_key(self,path,destination): return f"{destination}::{path}"
+    def _queue_key(self, path, destination):
+        return f"{destination}::{path}"
 
-    def _on_queue_item(self,path,destination,status,progress=0.0,retries=0):
-        self._post_ui(self._queue_item_ui,path,destination,status,progress,retries)
+    def _update_progress_bars(self, progress: float | None):
+        self.current_progress = 0.0 if progress is None else max(0.0, min(1.0, float(progress)))
+        self.v_progress_pct.set("—" if progress is None else f"{self.current_progress * 100:.0f}%")
+        for attr in ("dash_progress", "act_progress"):
+            bar = getattr(self, attr, None)
+            try:
+                if bar and bar.winfo_exists():
+                    bar.set_progress(self.current_progress)
+            except tk.TclError:
+                pass
 
-    def _queue_item_ui(self,path,destination,status,progress=0.0,retries=0):
-        key=self._queue_key(path,destination); old=self.queue_items.get(key,{})
-        item={"path":path,"destination":destination,"status":status,"progress":progress,"retries":retries,"size":os.path.getsize(path) if os.path.exists(path) else 0,"source":str(Path(path).parent)}
-        self.queue_items[key]=item
-        if key not in self.queue_order: self.queue_order.append(key)
-        if len(self.queue_order)>1000:
-            self.queue_order=self.queue_order[-1000:]
+    def _on_queue_item(self, path, destination, status, progress=0.0, retries=0):
+        self._post_ui(self._queue_item_ui, path, destination, status, progress, retries)
+
+    def _queue_item_ui(self, path, destination, status, progress=0.0, retries=0):
+        key = self._queue_key(path, destination)
+        old = self.queue_items.get(key, {})
+        size = old.get("size", 0)
+        if not size and os.path.exists(path):
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = 0
+        item = {
+            "path": path,
+            "destination": destination,
+            "status": status,
+            "progress": progress,
+            "retries": retries,
+            "size": size,
+            "source": str(Path(path).parent),
+        }
+        self.queue_items[key] = item
+        is_new = key not in self.queue_order
+        if is_new:
+            self.queue_order.append(key)
+        trimmed = False
+        if len(self.queue_order) > 1000:
+            self.queue_order = self.queue_order[-1000:]
+            keep = set(self.queue_order)
             for stale in list(self.queue_items):
-                if stale not in self.queue_order: self.queue_items.pop(stale,None)
-        if status=="Uploading": self.v_current.set(os.path.basename(path)); self.v_destination.set(destination)
-        if status=="Completed" and old.get("status")!="Completed": self.stats.record_upload(item["size"])
-        if status=="Error": self.v_health.set("Error")
-        pending=sum(1 for x in self.queue_items.values() if x.get("status") in {"Waiting","Uploading","Retrying","Paused"})
-        self.v_queue.set(str(pending)); snap=self.stats.snapshot(); self.v_today_data.set(format_bytes(snap["data"].get("today",{}).get("bytes",0)))
-        self.v_summary.set(f"Destination: {self.v_destination.get()}    Queue: {pending}    Speed: {self.v_speed.get()}    Health: {self.v_health.get()}")
-        self._repopulate_queue()
+                if stale not in keep:
+                    self.queue_items.pop(stale, None)
+            trimmed = True
+
+        if status == "Uploading":
+            self.v_current.set(os.path.basename(path))
+            self.v_destination.set(destination)
+            self._update_progress_bars(progress)
+        elif status == "Completed":
+            if old.get("status") != "Completed":
+                self.stats.record_upload(item["size"])
+            if self.v_current.get() == os.path.basename(path):
+                self._update_progress_bars(1.0)
+        elif status == "Error":
+            self.v_health.set("Attention")
+
+        pending = sum(1 for x in self.queue_items.values() if x.get("status") in {"Waiting", "Uploading", "Retrying", "Paused"})
+        self.v_queue.set(str(pending))
+        if pending == 0 and status in {"Completed", "Error", "Duplicate", "Skipped", "Removed"}:
+            self.v_current.set("Idle — watching for new files" if self.running else "Idle")
+            self._update_progress_bars(0.0)
+        snap = self.stats.snapshot()
+        self.v_today_data.set(format_bytes(snap["data"].get("today", {}).get("bytes", 0)))
+        self.v_summary.set(f"Queue: {pending}  •  Speed: {self.v_speed.get()}  •  Health: {self.v_health.get()}")
+
+        # Incremental Treeview update (avoids O(N) full rebuild on every 150ms progress tick)
+        tree = getattr(self, "queue_tree", None)
+        try:
+            if tree and tree.winfo_exists():
+                pct = "—" if progress is None else f"{progress * 100:.0f}%"
+                vals = (os.path.basename(path), format_bytes(size), item["source"], destination, status, pct, retries)
+                if trimmed:
+                    self._repopulate_queue()
+                elif tree.exists(key):
+                    tree.item(key, values=vals)
+                else:
+                    tree.insert("", "end", iid=key, values=vals)
+        except tk.TclError:
+            pass
 
     def _repopulate_queue(self):
-        tree=getattr(self,"queue_tree",None)
+        tree = getattr(self, "queue_tree", None)
         try:
-            if not tree or not tree.winfo_exists(): return
-        except tk.TclError: return
+            if not tree or not tree.winfo_exists():
+                return
+        except tk.TclError:
+            return
         tree.delete(*tree.get_children())
         for key in self.queue_order[-1000:]:
-            item=self.queue_items.get(key)
-            if not item: continue
-            pct="—" if item["progress"] is None else f"{item['progress']*100:.0f}%"
-            tree.insert("","end",iid=key,values=(os.path.basename(item["path"]),format_bytes(item["size"]),item["source"],item["destination"],item["status"],pct,item["retries"]))
+            item = self.queue_items.get(key)
+            if not item:
+                continue
+            pct = "—" if item["progress"] is None else f"{item['progress'] * 100:.0f}%"
+            tree.insert(
+                "", "end", iid=key,
+                values=(
+                    os.path.basename(item["path"]),
+                    format_bytes(item["size"]),
+                    item["source"],
+                    item["destination"],
+                    item["status"],
+                    pct,
+                    item["retries"],
+                ),
+            )
+
+    def _retry_all_failed(self):
+        retried = 0
+        for key, item in list(self.queue_items.items()):
+            if item.get("status") != "Error":
+                continue
+            self.cancelled_paths.discard(item["path"])
+            sink = self.uploader if item["destination"] == "Telegram" else self.drive_uploader
+            if sink:
+                sink.enqueue(item["path"])
+                retried += 1
+        if retried:
+            self.v_health.set("Healthy")
+            self._log(f"🔄  Re-queued {retried} failed upload(s).", "accent2")
+        else:
+            self._log("ℹ️  No failed items to retry.", "sub")
 
     def _retry_selected(self):
-        tree=getattr(self,"queue_tree",None)
-        if not tree: return
+        tree = getattr(self, "queue_tree", None)
+        if not tree:
+            return
         for key in tree.selection():
-            item=self.queue_items.get(key)
-            if not item or item.get("status")!="Error": continue
+            item = self.queue_items.get(key)
+            if not item or item.get("status") != "Error":
+                continue
             self.cancelled_paths.discard(item["path"])
-            sink=self.uploader if item["destination"]=="Telegram" else self.drive_uploader
-            if sink: sink.enqueue(item["path"])
+            sink = self.uploader if item["destination"] == "Telegram" else self.drive_uploader
+            if sink:
+                sink.enqueue(item["path"])
 
     def _remove_selected(self):
-        tree=getattr(self,"queue_tree",None)
-        if not tree: return
+        tree = getattr(self, "queue_tree", None)
+        if not tree:
+            return
         for key in tree.selection():
-            item=self.queue_items.get(key)
-            if item and item.get("status") in {"Waiting","Retrying","Paused","Error"}:
-                self.cancelled_paths.add(item["path"]); self.queue_items.pop(key,None)
+            item = self.queue_items.get(key)
+            if item and item.get("status") in {"Waiting", "Retrying", "Paused", "Error"}:
+                self.cancelled_paths.add(item["path"])
+                self.queue_items.pop(key, None)
         self._repopulate_queue()
 
-    def _clear_queue_by_status(self,status):
-        for key,item in list(self.queue_items.items()):
-            if item.get("status")==status:
-                self.queue_items.pop(key,None)
+    def _clear_queue_by_status(self, status):
+        for key, item in list(self.queue_items.items()):
+            if item.get("status") == status:
+                self.queue_items.pop(key, None)
         self._repopulate_queue()
 
     def _clear_all_activity(self):
         for item in self.queue_items.values():
-            if item.get("status") in {"Waiting","Retrying","Paused"}: self.cancelled_paths.add(item["path"])
-        self.queue_items.clear(); self.queue_order.clear(); self._repopulate_queue()
+            if item.get("status") in {"Waiting", "Retrying", "Paused"}:
+                self.cancelled_paths.add(item["path"])
+        self.queue_items.clear()
+        self.queue_order.clear()
+        self._repopulate_queue()
+
+    # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
 
     def _start_backup(self):
-        if self.running: return
-        self.cancel_event.clear(); self.limiter.reset(); self.limiter.set_limit(self._current_limit()); self.limiter.set_paused(False); self.paused=False
+        if self.running:
+            return
+        self.cancel_event.clear()
+        self._scan_stop.clear()
+        self.limiter.reset()
+        self.limiter.set_limit(self._current_limit())
+        self.limiter.set_paused(False)
+        self.paused = False
+        self._quiet_paused = False
+
         if not self.watch_folders:
-            self._log("⚠  Add at least one folder first.","warn"); return
+            self._log("⚠  Add at least one folder first.", "warn")
+            return
         if not self.v_telegram_enabled.get() and not self.v_drive_enabled.get():
-            self._log("⚠  Enable Telegram Backup, Google Drive Backup, or both.","warn"); return
+            self._log("⚠  Enable Telegram Backup, Google Drive Backup, or both.", "warn")
+            return
         if self.v_telegram_enabled.get() and not (self.v_token.get().strip() and self.v_chat.get().strip()):
-            self._log("⚠  Telegram is enabled but token or chat ID is missing.","warn"); return
+            self._log("⚠  Telegram is enabled but token or chat ID is missing.", "warn")
+            return
         if self.v_drive_enabled.get() and not self.v_drive_credentials.get().strip():
-            self._log("⚠  Google Drive is enabled but credentials.json is missing.","warn"); return
+            self._log("⚠  Google Drive is enabled but credentials.json is missing.", "warn")
+            return
         if self.v_drive_enabled.get() and not drive_available():
-            self._log("⚠  "+drive_install_hint(),"warn"); return
-        sinks=[]
+            self._log("⚠  " + drive_install_hint(), "warn")
+            return
+
+        sinks = []
         if self.v_telegram_enabled.get():
-            token=self.v_token.get().strip(); chat=self.v_chat.get().strip()
-            if not (token and chat):
-                self._log("⚠  Telegram is enabled but token or chat ID is missing.","warn"); return
-            cbs={"log":self._log,"stat":self._set_status,
-                 "count":self._on_upload,"skip":self._on_skip,"speed":self._on_speed,
-                 "item":self._on_queue_item,"is_online":self._is_network_available,"is_cancelled":lambda p:p in self.cancelled_paths}
-            self.uploader=Uploader(token,chat,cbs,self.limiter,self.cancel_event)
-            self.uploader.MAX_RETRIES=safe_int(self.v_retry_count.get(),5,1); self.uploader.DELAY=safe_float(self.v_retry_delay.get(),2.0,0.0)
-            self.uploader.start(); sinks.append(self.uploader)
+            token = self.v_token.get().strip()
+            chat = self.v_chat.get().strip()
+            cbs = {
+                "log": self._log,
+                "stat": self._set_status,
+                "count": self._on_upload,
+                "skip": self._on_skip,
+                "speed": self._on_speed,
+                "item": self._on_queue_item,
+                "is_online": self._is_network_available,
+                "is_cancelled": lambda p: p in self.cancelled_paths,
+            }
+            self.uploader = Uploader(token, chat, cbs, self.limiter, self.cancel_event)
+            self.uploader.MAX_RETRIES = safe_int(self.v_retry_count.get(), 5, 1)
+            self.uploader.DELAY = safe_float(self.v_retry_delay.get(), 1.5, 0.0)
+            self.uploader.start()
+            sinks.append(self.uploader)
         else:
-            self.uploader=None
+            self.uploader = None
+
         if self.v_drive_enabled.get():
-            if not self.v_drive_credentials.get().strip():
-                self._log("⚠  Google Drive is enabled but credentials.json is missing.","warn"); return
-            if not drive_available():
-                self._log("⚠  "+drive_install_hint(),"warn"); return
             try:
-                self.drive_client=self.drive_client or GoogleDriveClient(self.v_drive_credentials.get().strip())
-                drive_cbs={"log":self._log,"stat":self._set_status,
-                           "success":self._on_upload,"skip":self._on_skip,"item":self._on_queue_item,
-                           "speed":self._on_speed,"is_cancelled":lambda p:p in self.cancelled_paths,"is_online":self._is_network_available}
-                self.drive_uploader=DriveUploader(self.drive_client,self.v_drive_folder_id.get(),drive_cbs,self.limiter,self.cancel_event)
-                self.drive_uploader.max_retries=safe_int(self.v_retry_count.get(),4,1); self.drive_uploader.start(); sinks.append(self.drive_uploader)
+                self.drive_client = self.drive_client or GoogleDriveClient(self.v_drive_credentials.get().strip())
+                drive_cbs = {
+                    "log": self._log,
+                    "stat": self._set_status,
+                    "success": self._on_upload,
+                    "skip": self._on_skip,
+                    "item": self._on_queue_item,
+                    "speed": self._on_speed,
+                    "is_cancelled": lambda p: p in self.cancelled_paths,
+                    "is_online": self._is_network_available,
+                }
+                self.drive_uploader = DriveUploader(
+                    self.drive_client,
+                    self.v_drive_folder_id.get(),
+                    drive_cbs,
+                    self.limiter,
+                    self.cancel_event,
+                )
+                self.drive_uploader.max_retries = safe_int(self.v_retry_count.get(), 4, 1)
+                self.drive_uploader.start()
+                sinks.append(self.drive_uploader)
             except Exception as exc:
-                self._log(f"❌  Google Drive setup failed: {exc}","err"); return
+                self._log(f"❌  Google Drive setup failed: {exc}", "err")
+                return
         else:
-            self.drive_uploader=None
+            self.drive_uploader = None
+
         if not sinks:
-            self._log("⚠  Enable Telegram Backup, Google Drive Backup, or both.","warn"); return
-        self.sinks=sinks
-        exts=self._get_exts()
+            return
+        self.sinks = sinks
+        file_filter = self._build_file_filter()
+        watch_mod = self.v_watch_modified.get()
         for folder in self.watch_folders:
-            if not os.path.isdir(folder): self._log(f"⚠  Missing: {folder}","warn"); continue
-            h=FolderWatcher(sinks,exts,self._log,self.v_stability_enabled.get(),self._stability_delay())
-            obs=Observer(); obs.schedule(h,folder,recursive=self.v_sub.get()); obs.start()
+            if not os.path.isdir(folder):
+                self._log(f"⚠  Missing: {folder}", "warn")
+                continue
+            h = FolderWatcher(
+                sinks,
+                file_filter.exts,
+                self._log,
+                self.v_stability_enabled.get(),
+                self._stability_delay(),
+                file_filter=file_filter,
+                watch_modified=watch_mod,
+                is_paused_cb=lambda f=folder: f in self.paused_folders,
+            )
+            obs = Observer()
+            obs.schedule(h, folder, recursive=self.v_sub.get())
+            obs.start()
             self.observers.append(obs)
-        self.running=True; self.v_status.set("🟢  Watching…")
+
+        self.running = True
+        self.v_status.set("🟢  Watching…")
+        self.v_current.set("Idle — watching for new files")
+        self._check_quiet_hours_now()
         self._notify("Backup started", "TelegramBackup is now watching your folders.")
         self._network_tick()
-        enabled_names=[]
-        if self.v_telegram_enabled.get(): enabled_names.append("Telegram")
-        if self.v_drive_enabled.get(): enabled_names.append("Google Drive")
-        self._log(f"▶  {len(self.watch_folders)} folder(s) watched  •  {', '.join(enabled_names)}  •  {'all types' if not exts else str(len(exts))+' ext'}","done")
-        if hasattr(self,"btn_start"):
-            self.btn_start.config(state="disabled"); self.btn_stop.config(state="normal",bg=self.C["err"],fg="white")
-            self.btn_pause.config(state="normal",text="⏸  Pause uploads")
+
+        enabled_names = []
+        if self.v_telegram_enabled.get():
+            enabled_names.append("Telegram")
+        if self.v_drive_enabled.get():
+            enabled_names.append("Google Drive")
+        self._log(
+            f"▶  {len(self.watch_folders)} folder(s) watched  •  {', '.join(enabled_names)}  •  "
+            f"{'all types' if not file_filter.exts else str(len(file_filter.exts)) + ' ext'}"
+            f"{'  •  Smart Ignore ON' if file_filter.smart_ignore else ''}",
+            "done",
+        )
+        self._refresh_action_buttons()
 
     def _stop_backup(self):
-        self.cancel_event.set(); self.limiter.set_paused(False)
-        for obs in self.observers: obs.stop(); obs.join(timeout=3)
-        self.observers=[]
-        if self.uploader: self.uploader.stop(); self.uploader.join(timeout=3); self.uploader=None
-        if self.drive_uploader: self.drive_uploader.stop(); self.drive_uploader.join(timeout=3); self.drive_uploader=None
-        self.sinks=[]
-        self.running=False; self.paused=False; self.v_status.set("⏹  Stopped"); self.v_current.set("No active upload"); self.v_destination.set("—"); self._log("⏹  Stopped.","warn"); self._notify("Backup stopped", "TelegramBackup has stopped watching.")
-        if hasattr(self,"btn_start"): self.btn_start.config(state="normal"); self.btn_stop.config(state="disabled",bg=self.C["tag"],fg=self.C["sub"])
-        if hasattr(self,"btn_pause"): self.btn_pause.config(text="⏸  Pause uploads",state="disabled")
+        self.cancel_event.set()
+        self._scan_stop.set()
+        self.limiter.set_paused(False)
+        for obs in self.observers:
+            try:
+                obs.stop()
+                obs.join(timeout=3)
+            except Exception:
+                pass
+        self.observers = []
+        if self.uploader:
+            self.uploader.stop()
+            self.uploader.join(timeout=3)
+            self.uploader = None
+        if self.drive_uploader:
+            self.drive_uploader.stop()
+            self.drive_uploader.join(timeout=3)
+            self.drive_uploader = None
+        self.sinks = []
+        self.running = False
+        self.paused = False
+        self._quiet_paused = False
+        self.v_status.set("⏹  Stopped")
+        self.v_current.set("Idle — backup stopped")
+        self.v_destination.set("—")
+        self._update_progress_bars(0.0)
+        self._log("⏹  Stopped.", "warn")
+        self._notify("Backup stopped", "TelegramBackup has stopped watching.")
+        self._refresh_action_buttons()
 
-    def _restart_backup(self): self._stop_backup(); self.after(300,self._start_backup)
+    def _refresh_action_buttons(self):
+        C = self.C
+        if hasattr(self, "btn_start_stop") and self.btn_start_stop.winfo_exists():
+            if self.running:
+                self.btn_start_stop.config(
+                    text="⏹  Stop Backup", command=self._stop_backup, bg=C["err"], fg="white"
+                )
+                self.btn_start_stop._base_bg = C["err"]
+                self.btn_start_stop._hover_bg = "#ef4444"
+            else:
+                self.btn_start_stop.config(
+                    text="▶  Start Backup", command=self._start_backup, bg=C["accent"], fg=C["btn_fg_dark"]
+                )
+                self.btn_start_stop._base_bg = C["accent"]
+                self.btn_start_stop._hover_bg = C["accent_hover"]
+        if hasattr(self, "btn_pause") and self.btn_pause.winfo_exists():
+            self.btn_pause.config(
+                state="normal" if self.running else "disabled",
+                text="▶  Resume" if self.paused else "⏸  Pause",
+                bg=C["warn"] if self.paused else C["tag"],
+                fg=C["btn_fg_dark"] if self.paused else C["text"],
+            )
+            self.btn_pause._base_bg = C["warn"] if self.paused else C["tag"]
+
+    def _restart_backup(self):
+        self._stop_backup()
+        self.after(300, self._start_backup)
+
+    def _quick_upload_file(self):
+        paths = filedialog.askopenfilenames(title="Select file(s) for Quick Upload")
+        if not paths:
+            return
+        if not self.running:
+            self._start_backup()
+            if not self.running:
+                messagebox.showwarning("Not configured", "Please configure at least one destination before uploading.")
+                return
+        queued = 0
+        for p in paths:
+            if os.path.isfile(p):
+                self.cancelled_paths.discard(p)
+                for sink in self.sinks:
+                    sink.enqueue(p)
+                queued += 1
+        self._log(f"⚡  Quick Upload queued {queued} file(s) to {len(self.sinks)} destination(s).", "accent")
 
     def _upload_all(self):
-        if not self.running: self._log("⚠  Start first.","warn"); return
-        exts=self._get_exts(); count=0; pat="**/*" if self.v_sub.get() else "*"
-        for folder in self.watch_folders:
-            for p in Path(folder).glob(pat):
-                if p.is_file():
-                    if exts and p.suffix.lower() not in exts: continue
-                    for sink in self.sinks: sink.enqueue(str(p))
-                    count+=1
-        self._log(f"📤  Queued {count} file(s) to {len(self.sinks)} destination(s).","accent2")
+        if not self.running:
+            self._log("⚠  Start backup first.", "warn")
+            return
+        active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
+        if not active_folders:
+            self._log("⚠  All watched folders are currently paused.", "warn")
+            return
+        self._scan_folders_async(active_folders, label=f"{len(active_folders)} folder(s)")
+
+    def _scan_folders_async(self, folders: list[str], label: str = "folders"):
+        """Async os.scandir() upload scanner — never freezes UI even on 100k+ files."""
+        file_filter = self._build_file_filter()
+        recursive = self.v_sub.get()
+        sinks = list(self.sinks)
+        stop_ev = self._scan_stop
+        self._log(f"🔍  Scanning {label} in background…", "accent2")
+
+        def worker():
+            queued = 0
+            skipped = 0
+            for folder in folders:
+                if stop_ev.is_set():
+                    break
+                for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_ev):
+                    ok, _reason = file_filter.should_include_file(fpath)
+                    if not ok:
+                        skipped += 1
+                        continue
+                    for sink in sinks:
+                        sink.enqueue(fpath)
+                    queued += 1
+                    if queued % 500 == 0:
+                        self._log(f"📤  Scanning {label}… queued {queued:,} files so far", "sub")
+            self._log(
+                f"📤  Scan complete ({label}): queued {queued:,} file(s) to {len(sinks)} destination(s)"
+                + (f" ({skipped:,} filtered out)" if skipped else "") + ".",
+                "accent2",
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ── Callbacks ─────────────────────────────────────────────────────────────
-    def _on_upload(self,n=1): self._post_ui(self._upload_ui,n)
 
-    def _upload_ui(self,n=1):
-        self.n_uploaded+=n; self.v_uploaded.set(str(self.n_uploaded))
+    def _on_upload(self, n=1):
+        self._post_ui(self._upload_ui, n)
 
-    def _on_skip(self,reason): self._post_ui(self._skip_ui,reason)
+    def _upload_ui(self, n=1):
+        self.n_uploaded += n
+        self.v_uploaded.set(str(self.n_uploaded))
 
-    def _skip_ui(self,reason):
-        self.n_skipped+=1; self.stats.record_skip(); self.v_skipped.set(str(self.n_skipped))
-        if reason=="size": self.n_size+=1; self.v_size_skip.set(str(self.n_size))
-        elif reason=="error": self.n_err+=1; self.stats.record_error(); self.v_err_skip.set(str(self.n_err))
-        elif reason=="dup": self.n_dup+=1; self.v_dup_skip.set(str(self.n_dup))
+    def _on_skip(self, reason):
+        self._post_ui(self._skip_ui, reason)
 
-    def _on_speed(self,bps): self._post_ui(self._speed_ui,float(bps or 0))
+    def _skip_ui(self, reason):
+        self.n_skipped += 1
+        self.stats.record_skip()
+        self.v_skipped.set(str(self.n_skipped))
+        if reason == "size":
+            self.n_size += 1
+            self.v_size_skip.set(str(self.n_size))
+        elif reason == "error":
+            self.n_err += 1
+            self.stats.record_error()
+            self.v_err_skip.set(str(self.n_err))
+        elif reason == "dup":
+            self.n_dup += 1
+            self.v_dup_skip.set(str(self.n_dup))
 
-    def _speed_ui(self,bps):
+    def _on_speed(self, bps):
+        self._post_ui(self._speed_ui, float(bps or 0.0))
+
+    def _speed_ui(self, bps):
         self.speed_hist.append(bps)
-        avg=sum(self.speed_hist)/max(1,len(self.speed_hist)); peak=max(self.speed_hist or [0])
-        lbl=f"{bps/1024:.1f} KB/s" if bps<1048576 else f"{bps/1048576:.2f} MB/s"
-        albl=format_bytes(avg)+"/s"; plbl=format_bytes(peak)+"/s"
-        self.v_speed.set(lbl); self.v_avg_speed.set(albl); self.v_peak_speed.set(plbl)
-        self.v_summary.set(f"Destination: {self.v_destination.get()}    Queue: {self.v_queue.get()}    Speed: {lbl}    Health: {self.v_health.get()}")
-        if hasattr(self,"graph") and self.graph.winfo_exists(): self.graph.push(bps)
+        non_zero = [v for v in self.speed_hist if v > 0]
+        avg = sum(non_zero) / max(1, len(non_zero))
+        peak = max(self.speed_hist or [0.0])
+        lbl = f"{bps / 1024:.1f} KB/s" if bps < 1048576 else f"{bps / 1048576:.2f} MB/s"
+        self.v_speed.set(lbl)
+        self.v_avg_speed.set(format_bytes(avg) + "/s")
+        self.v_peak_speed.set(format_bytes(peak) + "/s")
+        self.v_summary.set(f"Queue: {self.v_queue.get()}  •  Speed: {lbl}  •  Health: {self.v_health.get()}")
+        if hasattr(self, "graph") and self.graph.winfo_exists():
+            self.graph.push(bps)
 
-    # ── File count ────────────────────────────────────────────────────────────
+    # ── Async os.scandir() File Counting (no UI freezes on 100k+ files) ───────
+
+    def _update_fc_async(self):
+        if self._counting_files:
+            return
+        self._counting_files = True
+        folders = list(self.watch_folders)
+        recursive = self.v_sub.get()
+
+        def worker():
+            counts = {}
+            total = 0
+            try:
+                for folder in folders:
+                    c = count_files(folder, recursive=recursive, stop_event=self._scan_stop)
+                    counts[folder] = c
+                    total += c
+            finally:
+                def _apply():
+                    self._counting_files = False
+                    self.folder_counts = counts
+                    n = len(self.watch_folders)
+                    self.v_folders_n.set(f"{n} folder{'s' if n != 1 else ''}")
+                    self.v_files_n.set(f"{total:,} file{'s' if total != 1 else ''}")
+                    if self._active_tab == "folders" and hasattr(self, "_folders_container"):
+                        try:
+                            if self._folders_container.winfo_exists():
+                                self._render_folder_dash(self._folders_container)
+                        except tk.TclError:
+                            pass
+                self._post_ui(_apply)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _update_fc(self):
-        total=sum(count_files(f,self.v_sub.get()) for f in self.watch_folders)
-        n=len(self.watch_folders)
-        self.v_folders_n.set(f"{n} folder{'s' if n!=1 else ''}")
-        self.v_files_n.set(f"{total:,} file{'s' if total!=1 else ''}")
+        self._update_fc_async()
 
-    def _refresh_fc(self): self._update_fc(); self.after(10000,self._refresh_fc)
+    def _refresh_fc(self):
+        self._update_fc_async()
+        self.after(20000, self._refresh_fc)
 
-    # ── Tray ──────────────────────────────────────────────────────────────────
+    # ── System Tray (uses bundled app_icon.ico with Pillow fallback) ──────────
+
+    def _load_tray_image(self):
+        ico = resource_path(os.path.join("assets", "app_icon.ico"))
+        if os.path.isfile(ico) and Image is not None:
+            try:
+                with Image.open(ico) as im:
+                    return im.convert("RGBA").resize((64, 64))
+            except Exception:
+                pass
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse([4, 4, 60, 60], fill="#00e5b0")
+        return img
+
     def _start_tray(self):
-        if not TRAY_OK or self.tray_icon: return
+        if not TRAY_OK or self.tray_icon:
+            return
         try:
-            img=Image.new("RGBA",(64,64),(0,0,0,0)); d=ImageDraw.Draw(img); d.ellipse([4,4,60,60],fill="#00e5b0")
-            menu=pystray.Menu(
-                pystray.MenuItem("📡 TelegramBackup",None,enabled=False),pystray.Menu.SEPARATOR,
-                pystray.MenuItem("Open",self._tray_open,default=True),
-                pystray.MenuItem("Stop",lambda i,it:self.after(0,self._stop_backup)),
-                pystray.Menu.SEPARATOR,pystray.MenuItem("Quit",self._tray_quit))
-            self.tray_icon=pystray.Icon(APP_NAME,img,APP_NAME,menu)
-            threading.Thread(target=self.tray_icon.run,daemon=True).start()
-        except Exception as e: print(f"Tray: {e}")
+            img = self._load_tray_image()
+            menu = pystray.Menu(
+                pystray.MenuItem(f"📡 TelegramBackup {VERSION}", None, enabled=False),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Open", self._tray_open, default=True),
+                pystray.MenuItem("Pause / Resume", lambda _i, _it: self.after(0, self._pause_resume)),
+                pystray.MenuItem("Stop", lambda _i, _it: self.after(0, self._stop_backup)),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Quit", self._tray_quit),
+            )
+            self.tray_icon = pystray.Icon(APP_NAME, img, f"{APP_NAME} {VERSION}", menu)
+            threading.Thread(target=self.tray_icon.run, daemon=True).start()
+        except Exception as e:
+            print(f"Tray: {e}")
 
-    def _tray_open(self,i=None,it=None): self.after(0,lambda:(self.deiconify(),self.lift(),self.focus_force()))
-    def _tray_quit(self,i=None,it=None): self._quitting=True; self.after(0,self._full_quit)
+    def _tray_open(self, _i=None, _it=None):
+        self.after(0, lambda: (self.deiconify(), self.lift(), self.focus_force()))
 
-    # ── Close ─────────────────────────────────────────────────────────────────
+    def _tray_quit(self, _i=None, _it=None):
+        self._quitting = True
+        self.after(0, self._full_quit)
+
+    # ── Close & Shutdown ──────────────────────────────────────────────────────
+
     def _on_close(self):
         if self._quitting:
-            self._full_quit(); return
-
-        # Minimize to tray (near clock)
+            self._full_quit()
+            return
         if self.v_min_tray.get():
             if TRAY_OK:
                 self.withdraw()
-                if not self.tray_icon: self._start_tray()
+                if not self.tray_icon:
+                    self._start_tray()
                 self._log("🔔  Minimized to tray. Right-click tray icon to open.", "sub")
             else:
-                # pystray not available - minimize to taskbar
                 self.iconify()
                 self._log("🔔  Minimized to taskbar. (pip install pystray for tray icon)", "sub")
             return
-
-        # Keep running in background (hide window, keep backup alive)
         if self.v_bg_mode.get() and self.running:
             self.withdraw()
-            if TRAY_OK and not self.tray_icon: self._start_tray()
+            if TRAY_OK and not self.tray_icon:
+                self._start_tray()
             self._log("🔄  Running in background.", "sub")
             return
-
-        # Normal close
         self._full_quit()
 
     def _full_quit(self):
+        self._quitting = True
+        self._scan_stop.set()
         self._save()
-        if self.running: self._stop_backup()
+        self.stats.flush()
+        if self.running:
+            self._stop_backup()
         if self.tray_icon:
-            try: self.tray_icon.stop()
-            except: pass
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
         self.destroy()
 
     # ── Log helpers ───────────────────────────────────────────────────────────
-    def _log(self,msg,tag="text"):
-        ts=datetime.now().strftime("%H:%M:%S")
-        with self.log_lock:
-            self._log_lines.append((ts,msg,tag))
-            if len(self._log_lines)>500: self._log_lines=self._log_lines[-500:]
-        self._post_ui(self._append_log_ui,ts,msg,tag)
 
-    def _append_log_ui(self,ts,msg,tag):
-        if not hasattr(self,"log_box") or not self.log_box.winfo_exists(): return
-        # Re-render filtered activity only when a filter is active; otherwise
-        # append one line to keep UI redraws cheap.
-        if self._log_search.get().strip() or self._log_filter.get()!="All":
-            self._repopulate_log(); return
+    def _log(self, msg, tag="text"):
+        ts = datetime.now().strftime("%H:%M:%S")
+        with self.log_lock:
+            self._log_lines.append((ts, msg, tag))
+            if len(self._log_lines) > 600:
+                self._log_lines = self._log_lines[-600:]
+        self._post_ui(self._append_log_ui, ts, msg, tag)
+
+    def _append_log_ui(self, ts, msg, tag):
+        if not hasattr(self, "log_box") or not self.log_box.winfo_exists():
+            return
+        if self._log_search.get().strip() or self._log_filter.get() != "All":
+            self._repopulate_log()
+            return
         self.log_box.config(state="normal")
-        self.log_box.insert("end",f"[{ts}] ","sub"); self.log_box.insert("end",f"{msg}\n",tag)
-        self.log_box.see("end"); self.log_box.config(state="disabled")
+        self.log_box.insert("end", f"[{ts}] ", "sub")
+        self.log_box.insert("end", f"{msg}\n", tag)
+        self.log_box.see("end")
+        self.log_box.config(state="disabled")
 
     def _repopulate_log(self):
-        if not hasattr(self,"log_box") or not self.log_box.winfo_exists(): return
-        self.log_box.config(state="normal"); self.log_box.delete("1.0","end")
-        query=self._log_search.get().strip().lower(); severity=self._log_filter.get()
-        allowed={"Info":"sub","Success":"done","Warning":"warn","Error":"err"}
-        with self.log_lock: lines=list(self._log_lines[-200:])
-        for ts,msg,tag in lines:
-            if query and query not in msg.lower(): continue
-            if severity!="All" and tag!=allowed.get(severity): continue
-            self.log_box.insert("end",f"[{ts}] ","sub"); self.log_box.insert("end",f"{msg}\n",tag)
-        self.log_box.see("end"); self.log_box.config(state="disabled")
+        if not hasattr(self, "log_box") or not self.log_box.winfo_exists():
+            return
+        self.log_box.config(state="normal")
+        self.log_box.delete("1.0", "end")
+        query = self._log_search.get().strip().lower()
+        severity = self._log_filter.get()
+        allowed = {"Info": "sub", "Success": "done", "Warning": "warn", "Error": "err"}
+        with self.log_lock:
+            lines = list(self._log_lines[-300:])
+        for ts, msg, tag in lines:
+            if query and query not in msg.lower():
+                continue
+            if severity != "All" and tag != allowed.get(severity):
+                continue
+            self.log_box.insert("end", f"[{ts}] ", "sub")
+            self.log_box.insert("end", f"{msg}\n", tag)
+        self.log_box.see("end")
+        self.log_box.config(state="disabled")
 
     def _copy_log(self):
-        if not hasattr(self,"log_box") or not self.log_box.winfo_exists(): return
-        text=self.log_box.get("1.0","end-1c"); self.clipboard_clear(); self.clipboard_append(text); self.update_idletasks()
+        if not hasattr(self, "log_box") or not self.log_box.winfo_exists():
+            return
+        text = self.log_box.get("1.0", "end-1c")
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update_idletasks()
 
     def _export_log(self):
-        path=filedialog.asksaveasfilename(title="Export TelegramBackup activity log",defaultextension=".txt",filetypes=[("Text files","*.txt"),("All files","*.*")])
-        if not path: return
+        path = filedialog.asksaveasfilename(
+            title="Export TelegramBackup activity log",
+            defaultextension=".txt",
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        if not path:
+            return
         try:
-            with open(path,"w",encoding="utf-8") as handle: handle.write(self.log_box.get("1.0","end-1c"))
-            self._log(f"Exported activity log to {os.path.basename(path)}","sub")
-        except OSError as exc: self._log(f"Could not export log: {exc}","err")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(self.log_box.get("1.0", "end-1c"))
+            self._log(f"Exported activity log to {os.path.basename(path)}", "sub")
+        except OSError as exc:
+            self._log(f"Could not export log: {exc}", "err")
 
     def _clear_log(self):
-        with self.log_lock: self._log_lines=[]
-        if hasattr(self,"log_box") and self.log_box.winfo_exists():
-            self.log_box.config(state="normal"); self.log_box.delete("1.0","end"); self.log_box.config(state="disabled")
+        with self.log_lock:
+            self._log_lines = []
+        if hasattr(self, "log_box") and self.log_box.winfo_exists():
+            self.log_box.config(state="normal")
+            self.log_box.delete("1.0", "end")
+            self.log_box.config(state="disabled")
 
-    # ── Misc ──────────────────────────────────────────────────────────────────
-    def _next(self,i): self.step_done[i]=True; self._save(); self._goto(i+1)
+    # ── Config serialization & launch ─────────────────────────────────────────
+
+    def _next(self, i):
+        self.step_done[i] = True
+        self._save()
+        self._goto(i + 1)
 
     def _launch(self):
         self._save()
-        if self.v_autostart.get(): set_autostart(True)
-        for i in range(8): self.step_done[i]=True
-        self.cur_step=8; self._active_tab="main"
-        self._build_sidebar(); self._render_page()
-        self.after(300,self._start_backup)
-        if self.v_bg_mode.get() and TRAY_OK: self.after(700,self._start_tray)
+        if self.v_autostart.get():
+            set_autostart(True, minimized=self.v_start_minimized.get())
+        for i in range(8):
+            self.step_done[i] = True
+        self.cur_step = 8
+        self._active_tab = "main"
+        self._build_sidebar()
+        self._render_page()
+        self.after(300, self._start_backup)
+        if self.v_bg_mode.get() and TRAY_OK:
+            self.after(700, self._start_tray)
+
+    def _collect_config_dict(self) -> dict:
+        return {
+            "token": self.v_token.get().strip(),
+            "chat_id": self.v_chat.get().strip(),
+            "telegram_enabled": self.v_telegram_enabled.get(),
+            "drive_enabled": self.v_drive_enabled.get(),
+            "drive_credentials": self.v_drive_credentials.get().strip(),
+            "drive_folder_id": self.v_drive_folder_id.get().strip(),
+            "drive_folder_name": self.v_drive_folder_name.get().strip() or "TelegramBackup",
+            "watch_folders": list(self.watch_folders),
+            "paused_folders": sorted(self.paused_folders),
+            "subfolders": self.v_sub.get(),
+            "all_files": self.v_all_files.get(),
+            "categories": [c for c, v in self.v_cats.items() if v.get()],
+            "autostart": self.v_autostart.get(),
+            "bg_mode": self.v_bg_mode.get(),
+            "min_tray": self.v_min_tray.get(),
+            "theme": self.theme_name.get(),
+            "machine_id": get_machine_id(),
+            "start_minimized": self.v_start_minimized.get(),
+            "notifications": self.v_notifications.get(),
+            "stability_enabled": self.v_stability_enabled.get(),
+            "stability_delay": self._stability_delay(),
+            "retry_count": safe_int(self.v_retry_count.get(), 5, 1),
+            "retry_delay": safe_float(self.v_retry_delay.get(), 1.5, 0.0),
+            "bandwidth_limit": self._current_limit(),
+            "custom_bandwidth": self.v_custom_bandwidth.get().strip(),
+            "pause_when_offline": self.v_pause_offline.get(),
+            "network_check_interval": safe_int(self.v_network_interval.get(), 30, 10),
+            "queue_warning": safe_int(self.v_queue_warning.get(), 2500, 1),
+            "smart_ignore": self.v_smart_ignore.get(),
+            "ignore_patterns": parse_ignore_patterns(self.v_ignore_patterns.get()),
+            "min_file_size_kb": safe_int(self.v_min_size_kb.get(), 0, 0),
+            "max_file_size_mb": safe_int(self.v_max_size_mb.get(), 0, 0),
+            "watch_modified": self.v_watch_modified.get(),
+            "quiet_hours_enabled": self.v_quiet_enabled.get(),
+            "quiet_hours_start": self.v_quiet_start.get().strip() or "22:00",
+            "quiet_hours_end": self.v_quiet_end.get().strip() or "07:00",
+        }
 
     def _save(self):
-        save_cfg({
-            "token":self.v_token.get().strip(),"chat_id":self.v_chat.get().strip(),
-            "telegram_enabled":self.v_telegram_enabled.get(),"drive_enabled":self.v_drive_enabled.get(),
-            "drive_credentials":self.v_drive_credentials.get().strip(),"drive_folder_id":self.v_drive_folder_id.get().strip(),
-            "drive_folder_name":self.v_drive_folder_name.get().strip() or "TelegramBackup",
-            "watch_folders":self.watch_folders,"subfolders":self.v_sub.get(),
-            "all_files":self.v_all_files.get(),"categories":[c for c,v in self.v_cats.items() if v.get()],
-            "autostart":self.v_autostart.get(),"bg_mode":self.v_bg_mode.get(),
-            "min_tray":self.v_min_tray.get(),"theme":self.theme_name.get(),"machine_id":get_machine_id(),
-            "start_minimized":self.v_start_minimized.get(),"notifications":self.v_notifications.get(),
-            "stability_enabled":self.v_stability_enabled.get(),"stability_delay":self._stability_delay(),
-            "retry_count":safe_int(self.v_retry_count.get(),5,1),"retry_delay":safe_int(self.v_retry_delay.get(),2,1),
-            "bandwidth_limit":self._current_limit(),"custom_bandwidth":self.v_custom_bandwidth.get().strip(),
-            "pause_when_offline":self.v_pause_offline.get(),"network_check_interval":safe_int(self.v_network_interval.get(),30,10),
-            "queue_warning":safe_int(self.v_queue_warning.get(),2500,1),
-        })
+        save_cfg(self._collect_config_dict())
 
 
 def main():
     """Entry point — used by setup.py console_scripts."""
-    app = App()
+    minimized_flag = "--minimized" in sys.argv[1:]
+    app = App(start_minimized_arg=minimized_flag)
     app.mainloop()
 
 

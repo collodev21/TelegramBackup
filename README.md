@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v4.0-00e5b0?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.0-00e5b0?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -37,7 +37,11 @@
 | 🛡️ **Reliability controls** | File stability checks, offline queue waiting, configurable retry settings, and health state |
 | ⏳ **Flood control** | Auto-waits when Telegram rate-limits, retries automatically |
 | 🖥️ **Machine ID** | Each installation is tagged — know which PC uploaded each file |
-| 🔧 **8-step wizard** | Guided first-time setup, including destination selection and Drive connection testing |
+| 🛡️ **Smart Ignore & size filters** | Auto-skips `~$*`, `.tmp`, `.part`, `.crdownload`, `Thumbs.db`, custom glob patterns, min/max size, atomic `on_moved` saves, optional `on_modified` |
+| ⚡ **Quick Upload & per-folder controls** | Instant one-click file upload plus per-folder Pause, Open in Explorer, and async Scan |
+| 🌙 **Quiet Hours schedule** | Automatically pauses uploads during scheduled overnight or daytime windows |
+| 📊 **Live streaming progress & CSV export** | Real-time Telegram & Drive progress bar, persistent HTTPX pooling, 4 MB unlimited Drive chunks, CSV stats export, and config export/import |
+| 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---
 
@@ -237,14 +241,19 @@ These are created automatically on first run — **never commit them to Git**.
 ```bash
 pip install pyinstaller
 pyinstaller --onefile --windowed --name TelegramBackup \
+  --icon=assets/app_icon.ico \
+  --add-data "assets/app_icon.ico;assets" \
+  --hidden-import=bandwidth \
+  --hidden-import=drive_backup \
   --hidden-import=telegram \
+  --hidden-import=httpx \
   --hidden-import=watchdog.observers \
   --hidden-import=pystray._win32 \
   --collect-all telegram \
+  --collect-all httpx \
   --collect-all watchdog \
   --collect-all pystray \
   --collect-all PIL \
-  --hidden-import=drive_backup \
   --collect-all googleapiclient \
   --collect-all google_auth_oauthlib \
   telegram_backup_v3.py
