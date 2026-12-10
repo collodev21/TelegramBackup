@@ -4,6 +4,23 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.1] — 2026-12-10
+
+### Added
+- **Live Queue Search & Status Filter Pills**: Filter Activity & Queue entries in real time by filename/folder/destination and quick status pills (`All`, `Active`, `Completed`, `Errors`, `Skipped`).
+- **Live Upload ETA**: Real-time remaining time estimate (`estimate_eta`) shown alongside upload progress on both Dashboard and Activity views.
+- **App-wide Keyboard Shortcuts**: `Ctrl+U` (Quick Upload), `Ctrl+P` (Pause/Resume), `Ctrl+Shift+T` (Toggle Dark/Light Theme), and `Ctrl+1`–`Ctrl+7` (Switch sidebar pages), with an inline reference card in Settings.
+- **Safe History Reset Utility**: Clear Telegram & Google Drive duplicate-tracking history from Settings (with confirmation; never modifies source files).
+
+### UI Polish
+- **Rounded Pill Progress Bar**: Upgraded `LiveProgressBar` to smooth pill-shaped end-caps matching Dark & Light themes.
+- **Dynamic Live Status Colors & Sidebar Badges**: Status headers update color dynamically across Watching / Paused / Quiet Hours / Stopped / Offline states, with live folder & pending queue count badges in the sidebar.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.0] — 2026-12-09
 
 ### Added

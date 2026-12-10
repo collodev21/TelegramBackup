@@ -25,9 +25,12 @@ from telegram_backup_v3 import (
     HistoryStore,
     StatsManager,
     build_telegram_caption,
+    clear_upload_history,
     count_files,
+    estimate_eta,
     export_config_file,
     export_stats_csv,
+    filter_queue_items,
     format_limit,
     import_config_file,
     is_in_quiet_hours,
@@ -249,10 +252,40 @@ def test_html_caption_quiet_hours_csv_and_config_io():
         assert import_config_file(cfg_path) == sample_cfg
 
 
+def test_v51_eta_queue_filter_and_history_reset():
+    assert estimate_eta(0, 1000) == ""
+    assert estimate_eta(1000, 0) == ""
+    assert estimate_eta(200, 1000) == "<1s left"
+    assert estimate_eta(15000, 1000) == "~15s left"
+    assert estimate_eta(125000, 1000) == "~2m 05s left"
+    assert estimate_eta(3660000, 1000) == "~1h 01m left"
+
+    items = {
+        "Telegram::C:/a/report.pdf": {"path": "C:/a/report.pdf", "source": "C:/a", "destination": "Telegram", "status": "Uploading"},
+        "Telegram::C:/a/photo.jpg": {"path": "C:/a/photo.jpg", "source": "C:/a", "destination": "Telegram", "status": "Completed"},
+        "Google Drive::C:/b/vid.mp4": {"path": "C:/b/vid.mp4", "source": "C:/b", "destination": "Google Drive", "status": "Error"},
+        "Telegram::C:/b/dup.txt": {"path": "C:/b/dup.txt", "source": "C:/b", "destination": "Telegram", "status": "Duplicate"},
+    }
+    order = list(items.keys())
+    assert len(filter_queue_items(items, order, "", "All")) == 4
+    assert [k for k, _ in filter_queue_items(items, order, "", "Active")] == ["Telegram::C:/a/report.pdf"]
+    assert [k for k, _ in filter_queue_items(items, order, "", "Errors")] == ["Google Drive::C:/b/vid.mp4"]
+    assert [k for k, _ in filter_queue_items(items, order, "", "Skipped")] == ["Telegram::C:/b/dup.txt"]
+    assert [k for k, _ in filter_queue_items(items, order, "drive", "All")] == ["Google Drive::C:/b/vid.mp4"]
+    assert [k for k, _ in filter_queue_items(items, order, "photo", "Completed")] == ["Telegram::C:/a/photo.jpg"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = os.path.join(tmp, ".tgbackup_v3_history.json")
+        Path(hist).write_text(json.dumps(["k1", "k2", "k3"]), encoding="utf-8")
+        assert clear_upload_history(hist) == 3
+        assert json.loads(Path(hist).read_text(encoding="utf-8")) == []
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
     test_smart_ignore_size_and_watcher_events()
     test_scandir_and_atomic_debounced_history()
     test_html_caption_quiet_hours_csv_and_config_io()
+    test_v51_eta_queue_filter_and_history_reset()
     print("core tests passed")

@@ -98,7 +98,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.0"
+VERSION      = "v5.1"
 AUTHOR       = "Made by 3ala"
 
 DEFAULT_SMART_IGNORE_PATTERNS = [
@@ -584,6 +584,64 @@ def import_config_file(path: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Configuration file must contain a JSON object.")
     return data
+
+
+def estimate_eta(remaining_bytes: float, speed_bps: float) -> str:
+    """Format a human-friendly ETA string from remaining bytes and speed."""
+    rem = float(remaining_bytes or 0)
+    spd = float(speed_bps or 0)
+    if rem <= 0 or spd <= 0:
+        return ""
+    secs = rem / spd
+    if secs < 1:
+        return "<1s left"
+    total_s = int(round(secs))
+    if total_s < 60:
+        return f"~{total_s}s left"
+    mins, s = divmod(total_s, 60)
+    if mins < 60:
+        return f"~{mins}m {s:02d}s left"
+    hrs, m = divmod(mins, 60)
+    return f"~{hrs}h {m:02d}m left"
+
+
+QUEUE_STATUS_GROUPS = {
+    "Active": {"Waiting", "Uploading", "Retrying", "Paused"},
+    "Completed": {"Completed"},
+    "Errors": {"Error"},
+    "Skipped": {"Skipped", "Duplicate", "Removed"},
+}
+
+
+def filter_queue_items(
+    queue_items: dict,
+    queue_order: list[str],
+    query: str = "",
+    status_filter: str = "All",
+) -> list[tuple[str, dict]]:
+    """Filter queue entries by search text and status bucket preserving order."""
+    q = str(query or "").strip().lower()
+    allowed = QUEUE_STATUS_GROUPS.get(status_filter)
+    result = []
+    for key in queue_order[-1000:]:
+        item = queue_items.get(key)
+        if not item:
+            continue
+        if allowed is not None and item.get("status") not in allowed:
+            continue
+        if q:
+            hay = f"{os.path.basename(item.get('path', ''))} {item.get('source', '')} {item.get('destination', '')}".lower()
+            if q not in hay:
+                continue
+        result.append((key, item))
+    return result
+
+
+def clear_upload_history(path: str) -> int:
+    """Atomically clear a JSON upload history file and return cleared count."""
+    prev = load_hist(path)
+    atomic_write_json(path, [])
+    return len(prev)
 
 
 def format_bytes(value):
@@ -1141,14 +1199,23 @@ class LiveProgressBar(tk.Canvas):
     def _draw(self):
         try:
             w, h = self.winfo_width(), self.winfo_height()
-            if w < 2 or h < 2:
+            if w < 4 or h < 2:
                 return
             self.delete("all")
-            self.create_rectangle(0, 0, w, h, fill=self.C["prog_bg"], outline="")
+            r = h / 2
+            # Rounded track background
+            self.create_oval(0, 0, h, h, fill=self.C["prog_bg"], outline="")
+            self.create_oval(w - h, 0, w, h, fill=self.C["prog_bg"], outline="")
+            self.create_rectangle(r, 0, max(r, w - r), h, fill=self.C["prog_bg"], outline="")
             fill_w = int(w * self._value)
             if fill_w > 0:
                 color = self.C["done"] if self._value >= 0.999 else self.C["accent"]
-                self.create_rectangle(0, 0, fill_w, h, fill=color, outline="")
+                if fill_w < h:
+                    self.create_oval(0, 0, max(h, fill_w), h, fill=color, outline="")
+                else:
+                    self.create_oval(0, 0, h, h, fill=color, outline="")
+                    self.create_oval(fill_w - h, 0, fill_w, h, fill=color, outline="")
+                    self.create_rectangle(r, 0, max(r, fill_w - r), h, fill=color, outline="")
         except tk.TclError:
             pass
 
@@ -1252,7 +1319,10 @@ class App(tk.Tk):
         self.v_current = tk.StringVar(value="Idle — ready for new files")
         self.v_destination = tk.StringVar(value="—")
         self.v_progress_pct = tk.StringVar(value="0%")
+        self.v_eta = tk.StringVar(value="")
         self.v_queue = tk.StringVar(value="0")
+        self.v_folders_badge = tk.StringVar(value="")
+        self.v_queue_badge = tk.StringVar(value="")
         self.v_avg_speed = tk.StringVar(value="0 KB/s")
         self.v_peak_speed = tk.StringVar(value="0 KB/s")
         self.v_today_data = tk.StringVar(value="0 B")
@@ -1304,6 +1374,11 @@ class App(tk.Tk):
         self._log_filter = tk.StringVar(value="All")
         self._log_search = tk.StringVar()
         self._log_search_trace_id = None
+        self._queue_search = tk.StringVar()
+        self._queue_status_filter = tk.StringVar(value="All")
+        self._queue_search_trace_id = None
+        self._current_item_size = 0
+        self._last_bps = 0.0
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
 
@@ -1318,6 +1393,7 @@ class App(tk.Tk):
         self._configure_ttk_styles()
         self.configure(bg=self.C["bg"])
         self._build_layout()
+        self._bind_shortcuts()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if self.cur_step == 8:
@@ -1406,6 +1482,36 @@ class App(tk.Tk):
         self._apply_theme()
         self._save()
         self._rebuild()
+
+    def _bind_shortcuts(self):
+        """App-wide keyboard shortcuts active on Dashboard views."""
+        tab_keys = ["main", "folders", "destinations", "filetypes", "activity", "stats", "settings"]
+        for idx, tab in enumerate(tab_keys, start=1):
+            self.bind(f"<Control-Key-{idx}>", lambda _e, t=tab: self._switch_tab(t) if self.cur_step == 8 else None)
+        self.bind("<Control-u>", lambda _e: self._quick_upload_file() if self.cur_step == 8 else None)
+        self.bind("<Control-U>", lambda _e: self._quick_upload_file() if self.cur_step == 8 else None)
+        self.bind("<Control-p>", lambda _e: self._pause_resume() if self.cur_step == 8 else None)
+        self.bind("<Control-P>", lambda _e: self._pause_resume() if self.cur_step == 8 else None)
+        self.bind("<Control-Shift-T>", lambda _e: self._toggle_theme())
+        self.bind("<Control-Shift-t>", lambda _e: self._toggle_theme())
+
+    def _refresh_status_colors(self):
+        C = self.C
+        if not self.running:
+            clr = C["sub"]
+        elif self.paused or self._quiet_paused:
+            clr = C["warn"]
+        elif self.v_health.get() == "Offline":
+            clr = C["err"]
+        else:
+            clr = C["done"]
+        for attr in ("_status_lbl", "_dash_status_lbl"):
+            lbl = getattr(self, attr, None)
+            try:
+                if lbl and lbl.winfo_exists():
+                    lbl.configure(fg=clr)
+            except tk.TclError:
+                pass
 
     def _rebuild(self):
         for w in self.winfo_children():
@@ -1535,10 +1641,26 @@ class App(tk.Tk):
                     fg=fg,
                     anchor="w",
                 )
-                text_lbl.pack(side="left", fill="x", expand=True, padx=10, pady=10)
+                text_lbl.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=10)
+                badge_var = self.v_folders_badge if tab == "folders" else (self.v_queue_badge if tab == "activity" else None)
+                badge_lbl = None
+                if badge_var is not None:
+                    badge_lbl = tk.Label(
+                        row,
+                        textvariable=badge_var,
+                        font=("Consolas", 8, "bold"),
+                        bg=C["accent"] if tab == "activity" else C["tag"],
+                        fg=C["btn_fg_dark"] if tab == "activity" else C["sub"],
+                        padx=6,
+                        pady=1,
+                    )
+                    if badge_var.get():
+                        badge_lbl.pack(side="right", padx=(0, 10))
                 cmd = lambda _e=None, x=tab: self._switch_tab(x)
                 row.bind("<Button-1>", cmd)
                 text_lbl.bind("<Button-1>", cmd)
+                if badge_lbl is not None:
+                    badge_lbl.bind("<Button-1>", cmd)
                 if not act:
                     def _on_in(_e, r=row, l=text_lbl):
                         r.configure(bg=C["hover"])
@@ -2227,18 +2349,21 @@ class App(tk.Tk):
         top_row = tk.Frame(status_card, bg=C["card"])
         top_row.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
         top_row.grid_columnconfigure(0, weight=1)
-        tk.Label(top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["done"] if self.running else C["warn"]).grid(row=0, column=0, sticky="w")
+        self._dash_status_lbl = tk.Label(top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
+        self._dash_status_lbl.grid(row=0, column=0, sticky="w")
         tk.Label(top_row, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).grid(row=0, column=1, sticky="e")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
         mid_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
         mid_row.grid_columnconfigure(0, weight=1)
         tk.Label(mid_row, textvariable=self.v_current, font=("Segoe UI", 10), bg=C["card"], fg=C["text"], anchor="w").grid(row=0, column=0, sticky="w")
-        tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=1, sticky="e", padx=(10, 0))
+        tk.Label(mid_row, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"]).grid(row=0, column=1, sticky="e", padx=(10, 6))
+        tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=2, sticky="e")
 
         self.dash_progress = LiveProgressBar(status_card, C, height=10)
         self.dash_progress.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
         self.dash_progress.set_progress(self.current_progress)
+        self._refresh_status_colors()
 
         # Big Primary Action Controls
         ctrl = tk.Frame(outer, bg=C["bg"])
@@ -2687,11 +2812,11 @@ class App(tk.Tk):
 
     def _tab_activity(self, outer):
         C = self.C
-        outer.grid_rowconfigure(2, weight=2)
-        outer.grid_rowconfigure(5, weight=1)
-        self._page_header(outer, "Activity & Queue", "Inspect active uploads, retry failures, and search logs", row=0)
+        outer.grid_rowconfigure(3, weight=2)
+        outer.grid_rowconfigure(6, weight=1)
+        self._page_header(outer, "Activity & Queue", "Inspect active uploads, filter queue items, retry failures, and search logs", row=0)
 
-        # Current Upload + Live Progress bar
+        # Current Upload + Live Progress bar + ETA
         current = tk.Frame(outer, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
         current.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         current.grid_columnconfigure(0, weight=1)
@@ -2699,15 +2824,39 @@ class App(tk.Tk):
         c_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
         c_top.grid_columnconfigure(0, weight=1)
         tk.Label(c_top, textvariable=self.v_current, font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
-        tk.Label(c_top, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=1, sticky="e", padx=(8, 12))
-        tk.Label(c_top, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent2"], padx=8, pady=2).grid(row=0, column=2, sticky="e")
+        tk.Label(c_top, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"]).grid(row=0, column=1, sticky="e", padx=(8, 6))
+        tk.Label(c_top, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=2, sticky="e", padx=(2, 10))
+        tk.Label(c_top, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent2"], padx=8, pady=2).grid(row=0, column=3, sticky="e")
         self.act_progress = LiveProgressBar(current, C, height=8)
         self.act_progress.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 10))
         self.act_progress.set_progress(self.current_progress)
 
+        # Queue Search + Status Filter Pills
+        qbar = tk.Frame(outer, bg=C["bg"])
+        qbar.grid(row=2, column=0, sticky="ew", pady=(0, 6))
+        tk.Label(qbar, text="Filter Queue:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
+        tk.Entry(qbar, textvariable=self._queue_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(0, 10), ipady=3)
+        self._queue_filter_btns = {}
+        cur_f = self._queue_status_filter.get()
+        for pill in ("All", "Active", "Completed", "Errors", "Skipped"):
+            active_pill = pill == cur_f
+            b = self._big_btn(
+                qbar,
+                pill,
+                lambda p=pill: self._set_queue_status_filter(p),
+                bg=C["accent"] if active_pill else C["tag"],
+                fg=C["btn_fg_dark"] if active_pill else C["text"],
+                hover=C["accent_hover"] if active_pill else C["hover"],
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 8, "bold" if active_pill else "normal"),
+            )
+            b.pack(side="left", padx=2)
+            self._queue_filter_btns[pill] = b
+
         # Queue Treeview
         frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        frame.grid(row=2, column=0, sticky="nsew")
+        frame.grid(row=3, column=0, sticky="nsew")
         frame.grid_rowconfigure(0, weight=1)
         frame.grid_columnconfigure(0, weight=1)
         cols = ("file", "size", "source", "destination", "status", "progress", "retry")
@@ -2724,7 +2873,7 @@ class App(tk.Tk):
 
         # Action bar including Retry All Failed
         controls = tk.Frame(outer, bg=C["bg"])
-        controls.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        controls.grid(row=4, column=0, sticky="ew", pady=(8, 0))
         self._big_btn(controls, "🔄  Retry All Failed", self._retry_all_failed, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=7, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
         for text, cmd in [
             ("Retry Selected", self._retry_selected),
@@ -2737,7 +2886,7 @@ class App(tk.Tk):
 
         # Log filter bar
         log_head = tk.Frame(outer, bg=C["bg"])
-        log_head.grid(row=4, column=0, sticky="ew", pady=(10, 4))
+        log_head.grid(row=5, column=0, sticky="ew", pady=(10, 4))
         tk.Label(log_head, text="Activity Log", font=("Segoe UI", 11, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
         tk.Entry(log_head, textvariable=self._log_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=10, ipady=3)
         om = tk.OptionMenu(log_head, self._log_filter, "All", "Info", "Success", "Warning", "Error", command=lambda _v: self._repopulate_log())
@@ -2748,7 +2897,7 @@ class App(tk.Tk):
         self._big_btn(log_head, "Clear", self._clear_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
 
         log_frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        log_frame.grid(row=5, column=0, sticky="nsew")
+        log_frame.grid(row=6, column=0, sticky="nsew")
         log_frame.grid_rowconfigure(0, weight=1)
         log_frame.grid_columnconfigure(0, weight=1)
         self.log_box = scrolledtext.ScrolledText(log_frame, bg=C["bg"], fg=C["text"], font=("Consolas", 8), relief="flat", bd=0, state="disabled", height=6, wrap="word")
@@ -2761,8 +2910,31 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
         self._log_search_trace_id = self._log_search.trace_add("write", lambda *_: self._repopulate_log())
+        if self._queue_search_trace_id:
+            try:
+                self._queue_search.trace_remove("write", self._queue_search_trace_id)
+            except tk.TclError:
+                pass
+        self._queue_search_trace_id = self._queue_search.trace_add("write", lambda *_: self._repopulate_queue())
         self._repopulate_queue()
         self._repopulate_log()
+
+    def _set_queue_status_filter(self, status_pill: str):
+        self._queue_status_filter.set(status_pill)
+        C = self.C
+        for pill, btn in getattr(self, "_queue_filter_btns", {}).items():
+            try:
+                if not btn.winfo_exists():
+                    continue
+                act = pill == status_pill
+                bg = C["accent"] if act else C["tag"]
+                fg = C["btn_fg_dark"] if act else C["text"]
+                btn.configure(bg=bg, fg=fg, font=("Segoe UI", 8, "bold" if act else "normal"))
+                btn._base_bg = bg
+                btn._hover_bg = C["accent_hover"] if act else C["hover"]
+            except tk.TclError:
+                pass
+        self._repopulate_queue()
 
     # ── Tab: Statistics (with CSV export) ─────────────────────────────────────
 
@@ -2961,15 +3133,53 @@ class App(tk.Tk):
             tk.Label(inf, text=desc, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w")
         tk.Frame(sys_card, bg=C["card"], height=8).grid(row=len(opts) + 1, column=0)
 
-        # 7. Export / Import Config Card
+        # 7. Export / Import Config & History Maintenance Card
         cio = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        cio.grid(row=6, column=0, sticky="ew", pady=(0, 14))
+        cio.grid(row=6, column=0, sticky="ew", pady=(0, 10))
         tk.Label(cio, text="BACKUP & RESTORE CONFIGURATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 4))
-        tk.Label(cio, text="Export your settings to migrate to another PC, or import a saved JSON backup.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 10))
+        tk.Label(cio, text="Export your settings to migrate to another PC, import a JSON backup, or safely reset duplicate history.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 10))
         cio_btns = tk.Frame(cio, bg=C["card"])
         cio_btns.pack(anchor="w", padx=14, pady=(0, 14))
         self._big_btn(cio_btns, "📤  Export Config", self._export_config_ui, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(cio_btns, "🧹  Reset Upload History", self._reset_upload_history_ui, bg=C["tag"], fg=C["warn"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
+
+        # 8. Keyboard Shortcuts Reference Card
+        sc_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        sc_card.grid(row=7, column=0, sticky="ew", pady=(0, 14))
+        tk.Label(sc_card, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 6))
+        tk.Label(
+            sc_card,
+            text="Ctrl+U  Quick Upload File    •    Ctrl+P  Pause / Resume    •    Ctrl+Shift+T  Toggle Theme    •    Ctrl+1–7  Switch Pages",
+            font=("Consolas", 9),
+            bg=C["card"],
+            fg=C["text"],
+            wraplength=680,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 12))
+
+    def _reset_upload_history_ui(self):
+        if not messagebox.askyesno(
+            "Reset upload history",
+            "Clear duplicate-tracking history for Telegram and Google Drive?\n\n"
+            "Your source files are NEVER modified or deleted. Previously uploaded files will be eligible to upload again on the next scan.",
+        ):
+            return
+        cleared = clear_upload_history(HISTORY_FILE)
+        if self.uploader and hasattr(self.uploader, "history"):
+            with self.uploader.history._lock:
+                self.uploader.history._items.clear()
+                self.uploader.history._dirty = False
+        try:
+            from drive_backup import DRIVE_HISTORY_FILE
+            cleared += clear_upload_history(DRIVE_HISTORY_FILE)
+            if self.drive_uploader:
+                with self.drive_uploader._history_lock:
+                    self.drive_uploader.uploaded.clear()
+                    self.drive_uploader._history_dirty = False
+        except Exception:
+            pass
+        self._log(f"🧹  Cleared {cleared:,} duplicate-history record(s).", "warn")
 
     def _toggle_token_visibility(self):
         self.v_show_token.set(not self.v_show_token.get())
@@ -3122,6 +3332,7 @@ class App(tk.Tk):
         self.paused = not self.paused
         self._sync_limiter_pause()
         self.v_status.set("⏸  Backup Paused" if self.paused else ("🌙  Quiet Hours" if self._quiet_paused else "🟢  Watching…"))
+        self._refresh_status_colors()
         self._log("⏸  Uploads paused." if self.paused else "▶  Uploads resumed.", "warn" if self.paused else "done")
         if hasattr(self, "btn_pause") and self.btn_pause.winfo_exists():
             self.btn_pause.config(
@@ -3141,12 +3352,14 @@ class App(tk.Tk):
             self._sync_limiter_pause()
             end_s = self.v_quiet_end.get().strip() or "07:00"
             self.v_status.set(f"🌙  Quiet Hours (until {end_s})")
+            self._refresh_status_colors()
             self._log(f"🌙  Quiet Hours active — uploads paused until {end_s}.", "warn")
         elif not in_quiet and self._quiet_paused:
             self._quiet_paused = False
             self._sync_limiter_pause()
             if not self.paused:
                 self.v_status.set("🟢  Watching…")
+                self._refresh_status_colors()
                 self._log("☀️  Quiet Hours ended — uploads resumed.", "done")
 
     def _quiet_hours_tick(self):
@@ -3275,31 +3488,39 @@ class App(tk.Tk):
         if status == "Uploading":
             self.v_current.set(os.path.basename(path))
             self.v_destination.set(destination)
+            self._current_item_size = size
             self._update_progress_bars(progress)
+            rem = max(0.0, size * (1.0 - self.current_progress))
+            self.v_eta.set(estimate_eta(rem, self._last_bps))
         elif status == "Completed":
             if old.get("status") != "Completed":
                 self.stats.record_upload(item["size"])
             if self.v_current.get() == os.path.basename(path):
                 self._update_progress_bars(1.0)
+                self.v_eta.set("")
         elif status == "Error":
             self.v_health.set("Attention")
 
         pending = sum(1 for x in self.queue_items.values() if x.get("status") in {"Waiting", "Uploading", "Retrying", "Paused"})
         self.v_queue.set(str(pending))
+        self.v_queue_badge.set(str(pending) if pending > 0 else "")
         if pending == 0 and status in {"Completed", "Error", "Duplicate", "Skipped", "Removed"}:
             self.v_current.set("Idle — watching for new files" if self.running else "Idle")
+            self._current_item_size = 0
+            self.v_eta.set("")
             self._update_progress_bars(0.0)
         snap = self.stats.snapshot()
         self.v_today_data.set(format_bytes(snap["data"].get("today", {}).get("bytes", 0)))
         self.v_summary.set(f"Queue: {pending}  •  Speed: {self.v_speed.get()}  •  Health: {self.v_health.get()}")
 
-        # Incremental Treeview update (avoids O(N) full rebuild on every 150ms progress tick)
+        # Incremental Treeview update (respecting active search/status filters)
         tree = getattr(self, "queue_tree", None)
         try:
             if tree and tree.winfo_exists():
+                has_filter = bool(self._queue_search.get().strip()) or self._queue_status_filter.get() != "All"
                 pct = "—" if progress is None else f"{progress * 100:.0f}%"
                 vals = (os.path.basename(path), format_bytes(size), item["source"], destination, status, pct, retries)
-                if trimmed:
+                if trimmed or has_filter:
                     self._repopulate_queue()
                 elif tree.exists(key):
                     tree.item(key, values=vals)
@@ -3316,10 +3537,13 @@ class App(tk.Tk):
         except tk.TclError:
             return
         tree.delete(*tree.get_children())
-        for key in self.queue_order[-1000:]:
-            item = self.queue_items.get(key)
-            if not item:
-                continue
+        filtered = filter_queue_items(
+            self.queue_items,
+            self.queue_order,
+            query=self._queue_search.get(),
+            status_filter=self._queue_status_filter.get(),
+        )
+        for key, item in filtered:
             pct = "—" if item["progress"] is None else f"{item['progress'] * 100:.0f}%"
             tree.insert(
                 "", "end", iid=key,
@@ -3511,6 +3735,7 @@ class App(tk.Tk):
             "done",
         )
         self._refresh_action_buttons()
+        self._refresh_status_colors()
 
     def _stop_backup(self):
         self.cancel_event.set()
@@ -3542,6 +3767,7 @@ class App(tk.Tk):
         self._log("⏹  Stopped.", "warn")
         self._notify("Backup stopped", "TelegramBackup has stopped watching.")
         self._refresh_action_buttons()
+        self._refresh_status_colors()
 
     def _refresh_action_buttons(self):
         C = self.C
@@ -3662,6 +3888,7 @@ class App(tk.Tk):
         self._post_ui(self._speed_ui, float(bps or 0.0))
 
     def _speed_ui(self, bps):
+        self._last_bps = bps
         self.speed_hist.append(bps)
         non_zero = [v for v in self.speed_hist if v > 0]
         avg = sum(non_zero) / max(1, len(non_zero))
@@ -3670,6 +3897,9 @@ class App(tk.Tk):
         self.v_speed.set(lbl)
         self.v_avg_speed.set(format_bytes(avg) + "/s")
         self.v_peak_speed.set(format_bytes(peak) + "/s")
+        if self._current_item_size > 0 and 0.0 < self.current_progress < 1.0:
+            rem = max(0.0, self._current_item_size * (1.0 - self.current_progress))
+            self.v_eta.set(estimate_eta(rem, bps))
         self.v_summary.set(f"Queue: {self.v_queue.get()}  •  Speed: {lbl}  •  Health: {self.v_health.get()}")
         if hasattr(self, "graph") and self.graph.winfo_exists():
             self.graph.push(bps)
@@ -3697,6 +3927,7 @@ class App(tk.Tk):
                     self.folder_counts = counts
                     n = len(self.watch_folders)
                     self.v_folders_n.set(f"{n} folder{'s' if n != 1 else ''}")
+                    self.v_folders_badge.set(str(n) if n > 0 else "")
                     self.v_files_n.set(f"{total:,} file{'s' if total != 1 else ''}")
                     if self._active_tab == "folders" and hasattr(self, "_folders_container"):
                         try:

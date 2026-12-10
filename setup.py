@@ -10,7 +10,7 @@ with open("README.md", encoding="utf-8") as f:
 
 setup(
     name="telegrambackup",
-    version="5.0.0",
+    version="5.1.0",
     author="3ala",
     description="Auto-backup any folder on your PC to Telegram, Google Drive, or both",
     long_description=long_description,
