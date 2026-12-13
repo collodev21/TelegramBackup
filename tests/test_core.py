@@ -20,6 +20,7 @@ from drive_backup import (
 )
 from telegram import InputFile
 from telegram_backup_v3 import (
+    VERSION,
     FileFilter,
     FolderWatcher,
     HistoryStore,
@@ -30,13 +31,18 @@ from telegram_backup_v3 import (
     estimate_eta,
     export_config_file,
     export_stats_csv,
+    fhash,
     filter_queue_items,
     format_limit,
+    format_rescan_interval,
     import_config_file,
     is_in_quiet_hours,
     iter_files_scandir,
     matches_ignore_patterns,
     parse_limit,
+    parse_rescan_interval,
+    preview_backup_scan,
+    should_run_auto_rescan,
 )
 
 
@@ -281,6 +287,82 @@ def test_v51_eta_queue_filter_and_history_reset():
         assert json.loads(Path(hist).read_text(encoding="utf-8")) == []
 
 
+def test_v52_dry_run_preview_filter_explain_and_auto_rescan():
+    assert VERSION == "v5.2"
+
+    # FileFilter.explain
+    ff = FileFilter(
+        exts=[".pdf", ".txt"],
+        smart_ignore=True,
+        ignore_patterns=["*.bak", "build/*"],
+        min_size_bytes=5,
+        max_size_bytes=1024,
+    )
+    ok_empty, msg_empty = ff.explain("")
+    assert not ok_empty and "Enter" in msg_empty
+    ok_ign, msg_ign = ff.explain("~$report.pdf")
+    assert not ok_ign and "Smart Ignore" in msg_ign
+    ok_pat, _ = ff.explain("build/notes.txt")
+    assert not ok_pat
+    ok_ext, msg_ext = ff.explain("photo.png")
+    assert not ok_ext and ".png" in msg_ext
+    ok_good, msg_good = ff.explain("report.pdf")
+    assert ok_good and "Included" in msg_good
+
+    # Auto-rescan interval parsing & scheduling logic
+    assert format_rescan_interval(0) == "Off"
+    assert format_rescan_interval(15) == "15 min"
+    assert format_rescan_interval(60) == "1 hour"
+    assert format_rescan_interval(360) == "6 hours"
+    assert parse_rescan_interval("Off") == 0
+    assert parse_rescan_interval("30 min") == 30
+    assert parse_rescan_interval("1 hour") == 60
+    assert parse_rescan_interval("6 hours") == 360
+    assert parse_rescan_interval(45) == 45
+
+    assert not should_run_auto_rescan(False, False, False, 15, 0.0, 2000.0)
+    assert not should_run_auto_rescan(True, True, False, 15, 0.0, 2000.0)
+    assert not should_run_auto_rescan(True, False, True, 15, 0.0, 2000.0)
+    assert not should_run_auto_rescan(True, False, False, 0, 0.0, 2000.0)
+    assert not should_run_auto_rescan(True, False, False, 15, 100.0, 900.0)
+    assert should_run_auto_rescan(True, False, False, 15, 100.0, 1000.0)
+
+    # Dry-run preview scan
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "docs"
+        root.mkdir()
+        keep_pdf = root / "report.pdf"
+        keep_pdf.write_bytes(b"hello world")
+        dup_txt = root / "already.txt"
+        dup_txt.write_bytes(b"backed up")
+        ignored_tmp = root / "temp.tmp"
+        ignored_tmp.write_bytes(b"123456")
+        tiny_txt = root / "tiny.txt"
+        tiny_txt.write_bytes(b"hi")
+        wrong_ext = root / "pic.png"
+        wrong_ext.write_bytes(b"1234567890")
+
+        tg_hist = {f"{dup_txt}::{fhash(str(dup_txt))}"}
+        summary = preview_backup_scan(
+            [str(root)],
+            ff,
+            recursive=True,
+            tg_history=tg_hist,
+            tg_enabled=True,
+            drive_enabled=False,
+        )
+        assert summary["total_files"] == 5
+        assert summary["eligible_files"] == 1
+        assert summary["eligible_bytes"] == len(b"hello world")
+        assert summary["duplicate_files"] == 1
+        assert summary["filtered_out"] == 3
+        assert summary["filtered_reasons"]["ignored"] == 1
+        assert summary["filtered_reasons"]["ext"] == 1
+        assert summary["filtered_reasons"]["min_size"] == 1
+        assert len(summary["sample_eligible"]) == 1
+        assert summary["sample_eligible"][0]["name"] == "report.pdf"
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -288,4 +370,5 @@ if __name__ == "__main__":
     test_scandir_and_atomic_debounced_history()
     test_html_caption_quiet_hours_csv_and_config_io()
     test_v51_eta_queue_filter_and_history_reset()
+    test_v52_dry_run_preview_filter_explain_and_auto_rescan()
     print("core tests passed")

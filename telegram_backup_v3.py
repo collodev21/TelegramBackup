@@ -1,11 +1,11 @@
 """
-TelegramBackup v5.0
+TelegramBackup v5.2
 ===================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.0
+Version : 5.2
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
@@ -98,7 +98,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.1"
+VERSION      = "v5.2"
 AUTHOR       = "Made by 3ala"
 
 DEFAULT_SMART_IGNORE_PATTERNS = [
@@ -140,6 +140,7 @@ THEMES = {
         "graph_fi": "#0d3d2f",
         "prog_bg": "#1a2639",
         "btn_fg_dark": "#07111a",
+        "odd_row": "#0e1726",
     },
     "light": {
         "bg": "#f1f5f9",
@@ -166,6 +167,7 @@ THEMES = {
         "graph_fi": "#bae6fd",
         "prog_bg": "#e2e8f0",
         "btn_fg_dark": "#ffffff",
+        "odd_row": "#e8eef5",
     },
 }
 
@@ -487,6 +489,26 @@ class FileFilter:
                 return False, "max_size"
         return True, "ok"
 
+    def explain(self, path: str, size: int | None = None) -> tuple[bool, str]:
+        """Return (included, human-readable reason) for a candidate path."""
+        sample = str(path or "").strip()
+        if not sample:
+            return False, "Enter a filename or relative path to test."
+        if size is None:
+            ok, reason = self.should_include_path(sample)
+        else:
+            ok, reason = self.should_include_file(sample, size=size)
+        if ok:
+            return True, "Included — matches active filters"
+        reasons = {
+            "ignored": "Excluded — matched Smart Ignore or custom ignore pattern",
+            "ext": f"Excluded — extension '{Path(sample).suffix.lower() or '(none)'}' not in selected categories",
+            "min_size": f"Excluded — smaller than {format_bytes(self.min_size_bytes)} minimum",
+            "max_size": f"Excluded — larger than {format_bytes(self.max_size_bytes)} maximum",
+            "missing": "Excluded — file is missing or unreadable",
+        }
+        return False, reasons.get(reason, f"Excluded ({reason})")
+
 
 def build_telegram_caption(
     filename: str,
@@ -642,6 +664,159 @@ def clear_upload_history(path: str) -> int:
     prev = load_hist(path)
     atomic_write_json(path, [])
     return len(prev)
+
+
+AUTO_RESCAN_CHOICES = [
+    ("Off", 0),
+    ("15 min", 15),
+    ("30 min", 30),
+    ("1 hour", 60),
+    ("6 hours", 360),
+]
+
+
+def format_rescan_interval(minutes: int) -> str:
+    """Format an auto-rescan interval in minutes as a friendly label."""
+    mins = max(0, int(minutes or 0))
+    for label, val in AUTO_RESCAN_CHOICES:
+        if val == mins:
+            return label
+    if mins % 60 == 0:
+        hrs = mins // 60
+        return f"{hrs} hour" if hrs == 1 else f"{hrs} hours"
+    return f"{mins} min"
+
+
+def parse_rescan_interval(value) -> int:
+    """Parse an auto-rescan label or numeric minutes value into integer minutes."""
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    text = str(value or "").strip().lower()
+    if not text or text in {"off", "none", "disabled", "0"}:
+        return 0
+    for label, mins in AUTO_RESCAN_CHOICES:
+        if text == label.lower():
+            return mins
+    m = re.match(r"^(\d+)\s*(h|hr|hrs|hour|hours)$", text)
+    if m:
+        return max(0, int(m.group(1)) * 60)
+    m = re.match(r"^(\d+)\s*(m|min|mins|minute|minutes)?$", text)
+    if m:
+        return max(0, int(m.group(1)))
+    return 0
+
+
+def should_run_auto_rescan(
+    running: bool,
+    paused: bool,
+    quiet_paused: bool,
+    interval_minutes: int,
+    last_scan_ts: float,
+    now_ts: float | None = None,
+) -> bool:
+    """Return True when a periodic catch-up scan should run."""
+    if not running or paused or quiet_paused:
+        return False
+    mins = max(0, int(interval_minutes or 0))
+    if mins <= 0:
+        return False
+    now = time.monotonic() if now_ts is None else float(now_ts)
+    return (now - float(last_scan_ts or 0.0)) >= mins * 60.0
+
+
+def preview_backup_scan(
+    folders,
+    file_filter: FileFilter,
+    recursive: bool = True,
+    tg_history: set | None = None,
+    drive_history: set | None = None,
+    tg_enabled: bool = True,
+    drive_enabled: bool = False,
+    stop_event: threading.Event | None = None,
+    max_samples: int = 50,
+) -> dict:
+    """Perform a non-destructive dry-run scan of folders and classify files."""
+    summary = {
+        "total_files": 0,
+        "total_bytes": 0,
+        "eligible_files": 0,
+        "eligible_bytes": 0,
+        "duplicate_files": 0,
+        "oversized_telegram": 0,
+        "empty_files": 0,
+        "filtered_out": 0,
+        "unreadable_files": 0,
+        "filtered_reasons": {"ignored": 0, "ext": 0, "min_size": 0, "max_size": 0},
+        "sample_eligible": [],
+        "cancelled": False,
+    }
+    tg_hist = tg_history or set()
+    gd_hist = drive_history or set()
+
+    for folder in (folders or []):
+        if stop_event and stop_event.is_set():
+            summary["cancelled"] = True
+            break
+        if not folder or not os.path.isdir(folder):
+            continue
+        for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event):
+            if stop_event and stop_event.is_set():
+                summary["cancelled"] = True
+                break
+            summary["total_files"] += 1
+            ok_path, reason = file_filter.should_include_path(fpath)
+            if not ok_path:
+                summary["filtered_out"] += 1
+                summary["filtered_reasons"][reason] = summary["filtered_reasons"].get(reason, 0) + 1
+                continue
+            try:
+                st = os.stat(fpath)
+                size = int(st.st_size)
+                mtime = st.st_mtime
+            except OSError:
+                summary["unreadable_files"] += 1
+                continue
+            summary["total_bytes"] += size
+            ok_file, f_reason = file_filter.should_include_file(fpath, size=size)
+            if not ok_file:
+                summary["filtered_out"] += 1
+                summary["filtered_reasons"][f_reason] = summary["filtered_reasons"].get(f_reason, 0) + 1
+                continue
+            if size == 0:
+                summary["empty_files"] += 1
+                continue
+
+            oversized_tg = bool(tg_enabled and size > MAX_SIZE)
+            if oversized_tg:
+                summary["oversized_telegram"] += 1
+
+            tg_dup = False
+            if tg_enabled and not oversized_tg and tg_hist:
+                try:
+                    tg_dup = f"{fpath}::{fhash(fpath)}" in tg_hist
+                except OSError:
+                    summary["unreadable_files"] += 1
+                    continue
+
+            gd_dup = bool(drive_enabled and gd_hist and f"{fpath}::{mtime}::{size}" in gd_hist)
+            tg_needs = bool(tg_enabled and not oversized_tg and not tg_dup)
+            gd_needs = bool(drive_enabled and not gd_dup)
+
+            if not tg_needs and not gd_needs:
+                if (tg_enabled and tg_dup) or (drive_enabled and gd_dup):
+                    summary["duplicate_files"] += 1
+                continue
+
+            summary["eligible_files"] += 1
+            summary["eligible_bytes"] += size
+            if len(summary["sample_eligible"]) < max_samples:
+                summary["sample_eligible"].append({
+                    "path": fpath,
+                    "name": os.path.basename(fpath),
+                    "size": size,
+                    "oversized_tg": oversized_tg,
+                })
+    return summary
 
 
 def format_bytes(value):
@@ -1255,6 +1430,74 @@ class SpeedGraph(tk.Canvas):
         self.create_text(w - 8, 6, text=f"Peak {lbl}", anchor="ne", fill=C["graph_ln"], font=("Consolas", 8, "bold"))
 
 
+class ToolTip:
+    """Lightweight themed hover tooltip that never steals window focus."""
+
+    def __init__(self, widget, text: str, C: dict, delay_ms: int = 450):
+        self.widget = widget
+        self.text = text
+        self.C = C
+        self.delay_ms = delay_ms
+        self._after_id = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _schedule(self, _event=None):
+        self._cancel()
+        if not self.text:
+            return
+        try:
+            self._after_id = self.widget.after(self.delay_ms, self._show)
+        except tk.TclError:
+            pass
+
+    def _cancel(self):
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+
+    def _show(self):
+        self._after_id = None
+        try:
+            if not self.widget.winfo_exists() or self._tip is not None:
+                return
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                tip,
+                text=self.text,
+                bg=self.C["card2"],
+                fg=self.C["text"],
+                font=("Segoe UI", 8),
+                padx=10,
+                pady=5,
+                highlightbackground=self.C["accent"],
+                highlightthickness=1,
+            )
+            lbl.pack()
+            self._tip = tip
+        except tk.TclError:
+            self._tip = None
+
+    def _hide(self, _event=None):
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
+
+
 # ── Main Application ──────────────────────────────────────────────────────────
 
 
@@ -1313,6 +1556,9 @@ class App(tk.Tk):
         self.v_quiet_enabled = tk.BooleanVar(value=cfg.get("quiet_hours_enabled", False))
         self.v_quiet_start = tk.StringVar(value=str(cfg.get("quiet_hours_start", "22:00")))
         self.v_quiet_end = tk.StringVar(value=str(cfg.get("quiet_hours_end", "07:00")))
+        self.v_auto_rescan_label = tk.StringVar(
+            value=format_rescan_interval(parse_rescan_interval(cfg.get("auto_rescan_minutes", 0)))
+        )
 
         # Live UI StringVars
         self.v_status = tk.StringVar(value="⏹  Stopped")
@@ -1377,6 +1623,9 @@ class App(tk.Tk):
         self._queue_search = tk.StringVar()
         self._queue_status_filter = tk.StringVar(value="All")
         self._queue_search_trace_id = None
+        self._filter_test_input = tk.StringVar()
+        self._filter_test_trace_id = None
+        self._last_auto_rescan = time.monotonic()
         self._current_item_size = 0
         self._last_bps = 0.0
         self.ui_events = queue.Queue()
@@ -1403,6 +1652,7 @@ class App(tk.Tk):
         self._refresh_fc()
         self.after(100, self._poll_ui_events)
         self.after(5000, self._quiet_hours_tick)
+        self.after(30000, self._auto_rescan_tick)
 
     # ── Window icon & ttk styling ─────────────────────────────────────────────
 
@@ -1505,13 +1755,60 @@ class App(tk.Tk):
             clr = C["err"]
         else:
             clr = C["done"]
-        for attr in ("_status_lbl", "_dash_status_lbl"):
+        for attr in ("_status_lbl", "_dash_status_lbl", "_dash_status_dot"):
             lbl = getattr(self, attr, None)
             try:
                 if lbl and lbl.winfo_exists():
                     lbl.configure(fg=clr)
             except tk.TclError:
                 pass
+
+    def _style_entry(self, entry):
+        """Attach subtle accent focus border highlights to tk.Entry widgets."""
+        C = self.C
+        try:
+            entry.configure(
+                highlightbackground=C["border"],
+                highlightcolor=C["accent"],
+                highlightthickness=1,
+                insertbackground=C["text"],
+            )
+            entry.bind("<FocusIn>", lambda _e, w=entry: w.configure(highlightbackground=self.C["accent"]), add="+")
+            entry.bind("<FocusOut>", lambda _e, w=entry: w.configure(highlightbackground=self.C["border"]), add="+")
+        except tk.TclError:
+            pass
+        return entry
+
+    def _style_option_menu(self, menu):
+        """Apply active Dark/Light colors to both an OptionMenu and its popup menu."""
+        C = self.C
+        try:
+            menu.configure(
+                bg=C["tag"],
+                fg=C["text"],
+                activebackground=C["hover"],
+                activeforeground=C["text"],
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=C["border"],
+                bd=0,
+            )
+            popup = menu["menu"]
+            popup.configure(
+                bg=C["card"],
+                fg=C["text"],
+                activebackground=C["active_nav"],
+                activeforeground=C["accent"],
+                relief="flat",
+                bd=0,
+            )
+        except tk.TclError:
+            pass
+        return menu
+
+    def _attach_tooltip(self, widget, text: str):
+        ToolTip(widget, text, self.C)
+        return widget
 
     def _rebuild(self):
         for w in self.winfo_children():
@@ -1806,6 +2103,7 @@ class App(tk.Tk):
             highlightthickness=1,
         )
         e.grid(row=row + 1, column=0, sticky="ew", padx=pad_x, ipady=8)
+        self._style_entry(e)
         return e
 
     def _wfb(self, parent, row):
@@ -2348,10 +2646,12 @@ class App(tk.Tk):
 
         top_row = tk.Frame(status_card, bg=C["card"])
         top_row.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
-        top_row.grid_columnconfigure(0, weight=1)
+        top_row.grid_columnconfigure(1, weight=1)
+        self._dash_status_dot = tk.Label(top_row, text="●", font=("Segoe UI", 12, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
+        self._dash_status_dot.grid(row=0, column=0, sticky="w", padx=(0, 6))
         self._dash_status_lbl = tk.Label(top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
-        self._dash_status_lbl.grid(row=0, column=0, sticky="w")
-        tk.Label(top_row, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).grid(row=0, column=1, sticky="e")
+        self._dash_status_lbl.grid(row=0, column=1, sticky="w")
+        tk.Label(top_row, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).grid(row=0, column=2, sticky="e")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
         mid_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
@@ -2396,8 +2696,9 @@ class App(tk.Tk):
             state="normal" if self.running else "disabled",
         )
         self.btn_pause.grid(row=0, column=1, sticky="ew", padx=6)
+        self._attach_tooltip(self.btn_pause, "Pause or resume active transfers (Ctrl+P)")
 
-        self._big_btn(
+        btn_quick = self._big_btn(
             ctrl,
             "⚡  Quick Upload File",
             self._quick_upload_file,
@@ -2407,9 +2708,11 @@ class App(tk.Tk):
             padx=14,
             pady=12,
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=0, column=2, sticky="ew", padx=6)
+        )
+        btn_quick.grid(row=0, column=2, sticky="ew", padx=6)
+        self._attach_tooltip(btn_quick, "Pick one or more files to upload immediately (Ctrl+U)")
 
-        self._big_btn(
+        btn_existing = self._big_btn(
             ctrl,
             "📤  Upload Existing",
             self._upload_all,
@@ -2419,7 +2722,9 @@ class App(tk.Tk):
             padx=14,
             pady=12,
             font=("Segoe UI", 10, "bold"),
-        ).grid(row=0, column=3, sticky="ew", padx=(6, 0))
+        )
+        btn_existing.grid(row=0, column=3, sticky="ew", padx=(6, 0))
+        self._attach_tooltip(btn_existing, "Scan watched folders and queue unbacked files")
 
         # Stat cards
         sc = tk.Frame(outer, bg=C["bg"])
@@ -2446,7 +2751,21 @@ class App(tk.Tk):
 
         left_col = tk.Frame(mid, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        tk.Label(left_col, text="WATCHING", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(10, 2))
+        watch_hdr = tk.Frame(left_col, bg=C["card"])
+        watch_hdr.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(watch_hdr, text="WATCHING", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
+        btn_prev = self._big_btn(
+            watch_hdr,
+            "🔎 Preview Scan",
+            self._open_preview_scan,
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=8,
+            pady=2,
+            font=("Segoe UI", 8, "bold"),
+        )
+        btn_prev.pack(side="right")
+        self._attach_tooltip(btn_prev, "Dry-run scan: see eligible, duplicate, and filtered files without uploading")
         tk.Label(left_col, textvariable=self.v_folders_n, font=("Segoe UI", 15, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14)
         tk.Label(left_col, textvariable=self.v_files_n, font=("Segoe UI", 10), bg=C["card"], fg=C["text"]).pack(anchor="w", padx=14, pady=(0, 8))
 
@@ -2513,6 +2832,10 @@ class App(tk.Tk):
         hdr = self._page_header(outer, "Backup Sources", "Manage watched folders — pause, open in Explorer, or scan individually", row=0)
         btn_bar = tk.Frame(hdr, bg=C["bg"])
         btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
+        self._big_btn(
+            btn_bar, "🔎  Preview Scan", self._open_preview_scan,
+            bg=C["tag"], fg=C["text"], hover=C["hover"], padx=14, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
         self._big_btn(
             btn_bar, "➕  Add Folder", self._add_folder_dash,
             bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=9, font=("Segoe UI", 10, "bold"),
@@ -2711,10 +3034,16 @@ class App(tk.Tk):
         C = self.C
         outer.grid_rowconfigure(1, weight=1)
         hdr = self._page_header(outer, "File Filters & Smart Ignore", "Control which files are watched, ignored, or filtered by size", row=0)
+        flt_btns = tk.Frame(hdr, bg=C["bg"])
+        flt_btns.grid(row=0, column=1, rowspan=2, sticky="e")
         self._big_btn(
-            hdr, "💾  Save Filters", self._apply_filters,
+            flt_btns, "🔎  Preview Matches", self._open_preview_scan,
+            bg=C["tag"], fg=C["text"], hover=C["hover"], padx=14, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+        self._big_btn(
+            flt_btns, "💾  Save Filters", self._apply_filters,
             bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=18, pady=9, font=("Segoe UI", 10, "bold"),
-        ).grid(row=0, column=1, rowspan=2, sticky="e")
+        ).pack(side="left")
 
         sf = ScrollableFrame(outer, bg=C["bg"])
         sf.grid(row=1, column=0, sticky="nsew")
@@ -2792,6 +3121,46 @@ class App(tk.Tk):
             cursor="hand2",
         ).grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12))
 
+        # Live Filter Rule Tester card
+        tst = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tst.grid(row=4, column=0, sticky="ew", pady=(0, 12))
+        tst.grid_columnconfigure(0, weight=1)
+        tk.Label(tst, text="🧪 LIVE FILTER RULE TESTER", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 2))
+        tk.Label(tst, text="Type any filename or relative path below to test your active extension, Smart Ignore, and custom glob rules:", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 6))
+        test_entry = self._style_entry(tk.Entry(
+            tst,
+            textvariable=self._filter_test_input,
+            font=("Consolas", 10),
+            bg=C["inp"],
+            fg=C["text"],
+            relief="flat",
+            bd=0,
+        ))
+        test_entry.grid(row=2, column=0, sticky="ew", padx=14, ipady=7)
+        self._filter_test_result_lbl = tk.Label(tst, text="Enter a filename (e.g. ~$draft.docx, build/app.log, report.pdf)", font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["sub"], anchor="w")
+        self._filter_test_result_lbl.grid(row=3, column=0, sticky="w", padx=14, pady=(6, 12))
+        if self._filter_test_trace_id:
+            try:
+                self._filter_test_input.trace_remove("write", self._filter_test_trace_id)
+            except tk.TclError:
+                pass
+        self._filter_test_trace_id = self._filter_test_input.trace_add("write", lambda *_: self._update_filter_test())
+        self._update_filter_test()
+
+    def _update_filter_test(self):
+        lbl = getattr(self, "_filter_test_result_lbl", None)
+        try:
+            if not lbl or not lbl.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        sample = self._filter_test_input.get().strip()
+        if not sample:
+            lbl.configure(text="Enter a filename (e.g. ~$draft.docx, build/app.log, report.pdf)", fg=self.C["sub"])
+            return
+        ok, msg = self._build_file_filter().explain(sample)
+        lbl.configure(text=("✅  " if ok else "🚫  ") + msg, fg=self.C["done"] if ok else self.C["warn"])
+
     def _apply_filters(self):
         self._save()
         self._log("🗂️  File filters & Smart Ignore saved.", "done")
@@ -2835,7 +3204,8 @@ class App(tk.Tk):
         qbar = tk.Frame(outer, bg=C["bg"])
         qbar.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         tk.Label(qbar, text="Filter Queue:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
-        tk.Entry(qbar, textvariable=self._queue_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(0, 10), ipady=3)
+        q_entry = self._style_entry(tk.Entry(qbar, textvariable=self._queue_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24))
+        q_entry.pack(side="left", padx=(0, 10), ipady=3)
         self._queue_filter_btns = {}
         cur_f = self._queue_status_filter.get()
         for pill in ("All", "Active", "Completed", "Errors", "Skipped"):
@@ -2867,6 +3237,9 @@ class App(tk.Tk):
             self.queue_tree.heading(col, text=heads[col])
             self.queue_tree.column(col, width=widths[col], anchor="w")
         self.queue_tree.grid(row=0, column=0, sticky="nsew")
+        self._configure_queue_tags()
+        self.queue_tree.bind("<Double-1>", lambda _e: self._open_selected_queue_folder())
+        self.queue_tree.bind("<Button-3>", self._on_queue_right_click)
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.queue_tree.yview)
         sb.grid(row=0, column=1, sticky="ns")
         self.queue_tree.configure(yscrollcommand=sb.set)
@@ -2888,9 +3261,10 @@ class App(tk.Tk):
         log_head = tk.Frame(outer, bg=C["bg"])
         log_head.grid(row=5, column=0, sticky="ew", pady=(10, 4))
         tk.Label(log_head, text="Activity Log", font=("Segoe UI", 11, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
-        tk.Entry(log_head, textvariable=self._log_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=10, ipady=3)
+        l_entry = self._style_entry(tk.Entry(log_head, textvariable=self._log_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24))
+        l_entry.pack(side="left", padx=10, ipady=3)
         om = tk.OptionMenu(log_head, self._log_filter, "All", "Info", "Success", "Warning", "Error", command=lambda _v: self._repopulate_log())
-        om.configure(bg=C["tag"], fg=C["text"], activebackground=C["hover"], relief="flat", highlightthickness=0)
+        self._style_option_menu(om)
         om.pack(side="left")
         self._big_btn(log_head, "Copy", self._copy_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
         self._big_btn(log_head, "Export .txt", self._export_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
@@ -3072,13 +3446,13 @@ class App(tk.Tk):
         tk.Label(network, text="Upload speed limit", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=1, column=0, sticky="w", padx=14, pady=5)
         choices = ["Unlimited", "128 KB/s", "256 KB/s", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s"]
         menu = tk.OptionMenu(network, self.v_limit_label, *choices, command=self._apply_limit_choice)
-        menu.configure(bg=C["tag"], fg=C["text"], activebackground=C["hover"], relief="flat", highlightthickness=0)
+        self._style_option_menu(menu)
         menu.grid(row=1, column=1, sticky="w", padx=6, pady=4)
-        tk.Entry(network, textvariable=self.v_custom_bandwidth, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16, highlightbackground=C["border"], highlightthickness=1).grid(row=1, column=2, sticky="w", padx=10, pady=4, ipady=4)
+        self._style_entry(tk.Entry(network, textvariable=self.v_custom_bandwidth, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16)).grid(row=1, column=2, sticky="w", padx=10, pady=4, ipady=4)
         tk.Label(network, text="Custom, e.g. 500 KB/s", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=2, sticky="w", padx=10)
         tk.Checkbutton(network, text="  Pause when offline", variable=self.v_pause_offline, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, sticky="w", padx=14, pady=(6, 12))
         tk.Label(network, text="Internet check interval (s)", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=3, column=1, sticky="e", padx=6)
-        tk.Entry(network, textvariable=self.v_network_interval, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=8, highlightbackground=C["border"], highlightthickness=1).grid(row=3, column=2, sticky="w", padx=10, ipady=4)
+        self._style_entry(tk.Entry(network, textvariable=self.v_network_interval, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=8)).grid(row=3, column=2, sticky="w", padx=10, ipady=4)
 
         # 4. Quiet Hours Schedule Card
         qh = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -3109,8 +3483,16 @@ class App(tk.Tk):
             ("Queue warning", self.v_queue_warning),
         ]):
             tk.Label(backup, text=label, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=1, column=col, sticky="w", padx=14)
-            tk.Entry(backup, textvariable=var, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=11, highlightbackground=C["border"], highlightthickness=1).grid(row=2, column=col, sticky="w", padx=14, pady=(2, 10), ipady=4)
-        tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+            self._style_entry(tk.Entry(backup, textvariable=var, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=11)).grid(row=2, column=col, sticky="w", padx=14, pady=(2, 10), ipady=4)
+        tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        rescan_row = tk.Frame(backup, bg=C["card"])
+        rescan_row.grid(row=4, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        tk.Label(rescan_row, text="Periodic auto-rescan (catch missed files):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        rescan_choices = [lbl for lbl, _ in AUTO_RESCAN_CHOICES]
+        rescan_menu = tk.OptionMenu(rescan_row, self.v_auto_rescan_label, *rescan_choices, command=lambda _v: self._apply_s())
+        self._style_option_menu(rescan_menu)
+        rescan_menu.pack(side="left", padx=(10, 8))
+        tk.Label(rescan_row, text="Background os.scandir() check for USB / offline drops", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
         # 6. System Options
         opts = [
@@ -3285,6 +3667,8 @@ class App(tk.Tk):
         if "quiet_hours_enabled" in cfg: self.v_quiet_enabled.set(bool(cfg["quiet_hours_enabled"]))
         if "quiet_hours_start" in cfg: self.v_quiet_start.set(str(cfg["quiet_hours_start"]))
         if "quiet_hours_end" in cfg: self.v_quiet_end.set(str(cfg["quiet_hours_end"]))
+        if "auto_rescan_minutes" in cfg:
+            self.v_auto_rescan_label.set(format_rescan_interval(parse_rescan_interval(cfg["auto_rescan_minutes"])))
 
     # ── Backup engine & filtering helpers ─────────────────────────────────────
 
@@ -3523,11 +3907,92 @@ class App(tk.Tk):
                 if trimmed or has_filter:
                     self._repopulate_queue()
                 elif tree.exists(key):
-                    tree.item(key, values=vals)
+                    idx = tree.index(key)
+                    tree.item(key, values=vals, tags=self._queue_row_tags(status, idx))
                 else:
-                    tree.insert("", "end", iid=key, values=vals)
+                    idx = len(tree.get_children())
+                    tree.insert("", "end", iid=key, values=vals, tags=self._queue_row_tags(status, idx))
         except tk.TclError:
             pass
+
+    def _configure_queue_tags(self):
+        tree = getattr(self, "queue_tree", None)
+        if not tree:
+            return
+        C = self.C
+        try:
+            tree.tag_configure("even", background=C["bg"])
+            tree.tag_configure("odd", background=C["odd_row"])
+            tree.tag_configure("st_Uploading", foreground=C["accent"])
+            tree.tag_configure("st_Completed", foreground=C["done"])
+            tree.tag_configure("st_Error", foreground=C["err"])
+            tree.tag_configure("st_Retrying", foreground=C["warn"])
+            tree.tag_configure("st_Paused", foreground=C["warn"])
+            tree.tag_configure("st_Skipped", foreground=C["sub"])
+            tree.tag_configure("st_Duplicate", foreground=C["sub"])
+            tree.tag_configure("st_Removed", foreground=C["sub"])
+            tree.tag_configure("st_Waiting", foreground=C["text"])
+        except tk.TclError:
+            pass
+
+    def _queue_row_tags(self, status: str, row_idx: int) -> tuple[str, str]:
+        zebra = "odd" if (row_idx % 2) else "even"
+        st_tag = f"st_{status}" if status in {
+            "Uploading", "Completed", "Error", "Retrying", "Paused", "Skipped", "Duplicate", "Removed", "Waiting"
+        } else "st_Waiting"
+        return (zebra, st_tag)
+
+    def _on_queue_right_click(self, event):
+        tree = getattr(self, "queue_tree", None)
+        if not tree:
+            return
+        row_id = tree.identify_row(event.y)
+        if row_id:
+            if row_id not in tree.selection():
+                tree.selection_set(row_id)
+        if not tree.selection():
+            return
+        C = self.C
+        menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=C["card"],
+            fg=C["text"],
+            activebackground=C["active_nav"],
+            activeforeground=C["accent"],
+            relief="flat",
+            bd=0,
+        )
+        menu.add_command(label="📂  Open Containing Folder", command=self._open_selected_queue_folder)
+        menu.add_command(label="🔄  Retry Selected Failed", command=self._retry_selected)
+        menu.add_command(label="📋  Copy File Path", command=self._copy_selected_queue_path)
+        menu.add_separator()
+        menu.add_command(label="🗑  Remove from Queue", command=self._remove_selected)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _open_selected_queue_folder(self):
+        tree = getattr(self, "queue_tree", None)
+        if not tree or not tree.selection():
+            return
+        item = self.queue_items.get(tree.selection()[0])
+        if not item:
+            return
+        folder = item.get("source") or str(Path(item.get("path", "")).parent)
+        if not open_in_explorer(folder):
+            messagebox.showwarning("Folder not found", f"Could not open:\n{folder}")
+
+    def _copy_selected_queue_path(self):
+        tree = getattr(self, "queue_tree", None)
+        if not tree or not tree.selection():
+            return
+        item = self.queue_items.get(tree.selection()[0])
+        if item and item.get("path"):
+            self.clipboard_clear()
+            self.clipboard_append(item["path"])
+            self.update_idletasks()
 
     def _repopulate_queue(self):
         tree = getattr(self, "queue_tree", None)
@@ -3543,7 +4008,7 @@ class App(tk.Tk):
             query=self._queue_search.get(),
             status_filter=self._queue_status_filter.get(),
         )
-        for key, item in filtered:
+        for idx, (key, item) in enumerate(filtered):
             pct = "—" if item["progress"] is None else f"{item['progress'] * 100:.0f}%"
             tree.insert(
                 "", "end", iid=key,
@@ -3556,6 +4021,7 @@ class App(tk.Tk):
                     pct,
                     item["retries"],
                 ),
+                tags=self._queue_row_tags(item.get("status", "Waiting"), idx),
             )
 
     def _retry_all_failed(self):
@@ -3717,6 +4183,7 @@ class App(tk.Tk):
             self.observers.append(obs)
 
         self.running = True
+        self._last_auto_rescan = time.monotonic()
         self.v_status.set("🟢  Watching…")
         self.v_current.set("Idle — watching for new files")
         self._check_quiet_hours_now()
@@ -3825,13 +4292,15 @@ class App(tk.Tk):
             return
         self._scan_folders_async(active_folders, label=f"{len(active_folders)} folder(s)")
 
-    def _scan_folders_async(self, folders: list[str], label: str = "folders"):
+    def _scan_folders_async(self, folders: list[str], label: str = "folders", silent_empty: bool = False):
         """Async os.scandir() upload scanner — never freezes UI even on 100k+ files."""
+        self._last_auto_rescan = time.monotonic()
         file_filter = self._build_file_filter()
         recursive = self.v_sub.get()
         sinks = list(self.sinks)
         stop_ev = self._scan_stop
-        self._log(f"🔍  Scanning {label} in background…", "accent2")
+        if not silent_empty:
+            self._log(f"🔍  Scanning {label} in background…", "accent2")
 
         def worker():
             queued = 0
@@ -3849,13 +4318,177 @@ class App(tk.Tk):
                     queued += 1
                     if queued % 500 == 0:
                         self._log(f"📤  Scanning {label}… queued {queued:,} files so far", "sub")
-            self._log(
-                f"📤  Scan complete ({label}): queued {queued:,} file(s) to {len(sinks)} destination(s)"
-                + (f" ({skipped:,} filtered out)" if skipped else "") + ".",
-                "accent2",
-            )
+            if queued > 0 or not silent_empty:
+                self._log(
+                    f"📤  Scan complete ({label}): queued {queued:,} file(s) to {len(sinks)} destination(s)"
+                    + (f" ({skipped:,} filtered out)" if skipped else "") + ".",
+                    "accent2",
+                )
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _auto_rescan_tick(self):
+        try:
+            mins = parse_rescan_interval(self.v_auto_rescan_label.get())
+            if should_run_auto_rescan(
+                self.running,
+                self.paused,
+                self._quiet_paused,
+                mins,
+                self._last_auto_rescan,
+            ):
+                active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
+                if active_folders and self.sinks:
+                    self._scan_folders_async(
+                        active_folders,
+                        label=f"auto-rescan ({format_rescan_interval(mins)})",
+                        silent_empty=True,
+                    )
+                else:
+                    self._last_auto_rescan = time.monotonic()
+            self.after(30000, self._auto_rescan_tick)
+        except tk.TclError:
+            pass
+
+    def _open_preview_scan(self):
+        """Open a non-destructive Dry-Run Scan Preview dialog off the main thread."""
+        if not self.watch_folders:
+            messagebox.showinfo("No folders", "Add at least one folder in Backup Sources first.")
+            return
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Dry-Run Backup Preview")
+        dlg.geometry("700x500")
+        dlg.minsize(560, 400)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        stop_ev = threading.Event()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (stop_ev.set(), dlg.destroy()))
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 8))
+        tk.Label(hdr, text="🔎  Dry-Run Backup Preview", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        status_lbl = tk.Label(hdr, text="⏳  Scanning folders without uploading…", font=("Segoe UI", 9), bg=C["bg"], fg=C["accent"])
+        status_lbl.pack(anchor="w", pady=(2, 0))
+
+        cards_row = tk.Frame(dlg, bg=C["bg"])
+        cards_row.pack(fill="x", padx=20, pady=(4, 10))
+        cards_row.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        metric_vars = {
+            "eligible": tk.StringVar(value="…"),
+            "dups": tk.StringVar(value="…"),
+            "filtered": tk.StringVar(value="…"),
+            "oversized": tk.StringVar(value="…"),
+        }
+        for col, (key, title, clr) in enumerate([
+            ("eligible", "WOULD UPLOAD", C["done"]),
+            ("dups", "ALREADY BACKED UP", C["sub"]),
+            ("filtered", "FILTERED OUT", C["warn"]),
+            ("oversized", ">50 MB (TG SKIP)", C["err"]),
+        ]):
+            card = tk.Frame(cards_row, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 4, 0))
+            tk.Label(card, textvariable=metric_vars[key], font=("Consolas", 14, "bold"), bg=C["card"], fg=clr).pack(pady=(8, 2))
+            tk.Label(card, text=title, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"]).pack(pady=(0, 8))
+
+        detail_lbl = tk.Label(dlg, text="", font=("Segoe UI", 9), bg=C["bg"], fg=C["sub"], anchor="w", justify="left")
+        detail_lbl.pack(fill="x", padx=20, pady=(0, 6))
+
+        list_frame = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        list_frame.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        sample_box = scrolledtext.ScrolledText(
+            list_frame, bg=C["bg"], fg=C["text"], font=("Consolas", 9), relief="flat", bd=0, state="disabled", wrap="none"
+        )
+        sample_box.pack(fill="both", expand=True, padx=8, pady=8)
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+        queue_btn = self._big_btn(
+            btn_row,
+            "📤  Upload Eligible Now",
+            lambda: (dlg.destroy(), self._upload_all()),
+            bg=C["accent"],
+            fg=C["btn_fg_dark"],
+            hover=C["accent_hover"],
+            padx=14,
+            pady=8,
+            font=("Segoe UI", 9, "bold"),
+            state="disabled",
+        )
+        queue_btn.pack(side="left")
+        self._big_btn(
+            btn_row, "Close", lambda: (stop_ev.set(), dlg.destroy()),
+            bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9),
+        ).pack(side="right")
+
+        active_folders = [f for f in self.watch_folders if f not in self.paused_folders] or list(self.watch_folders)
+        file_filter = self._build_file_filter()
+        recursive = self.v_sub.get()
+        tg_enabled = self.v_telegram_enabled.get()
+        drive_enabled = self.v_drive_enabled.get()
+        if self.uploader and hasattr(self.uploader, "history"):
+            with self.uploader.history._lock:
+                tg_hist = set(self.uploader.history._items)
+        else:
+            tg_hist = load_hist(HISTORY_FILE) if tg_enabled else set()
+        if self.drive_uploader:
+            with self.drive_uploader._history_lock:
+                gd_hist = set(self.drive_uploader.uploaded)
+        else:
+            try:
+                from drive_backup import DRIVE_HISTORY_FILE, _load_history
+                gd_hist = _load_history(DRIVE_HISTORY_FILE) if drive_enabled else set()
+            except Exception:
+                gd_hist = set()
+
+        def _render_result(res: dict):
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            metric_vars["eligible"].set(f"{res['eligible_files']:,}")
+            metric_vars["dups"].set(f"{res['duplicate_files']:,}")
+            metric_vars["filtered"].set(f"{res['filtered_out']:,}")
+            metric_vars["oversized"].set(f"{res['oversized_telegram']:,}")
+            status_lbl.configure(
+                text=f"✅  Scanned {res['total_files']:,} files ({format_bytes(res['total_bytes'])})  •  "
+                     f"Pending upload size: {format_bytes(res['eligible_bytes'])}",
+                fg=C["done"],
+            )
+            reasons = res["filtered_reasons"]
+            detail_lbl.configure(
+                text=f"Filter breakdown — Ignored: {reasons.get('ignored', 0):,}  •  Extension: {reasons.get('ext', 0):,}  •  "
+                     f"Size bounds: {reasons.get('min_size', 0) + reasons.get('max_size', 0):,}  •  Empty: {res['empty_files']:,}"
+            )
+            sample_box.configure(state="normal")
+            sample_box.delete("1.0", "end")
+            if res["sample_eligible"]:
+                sample_box.insert("end", f"Sample files ready to upload (showing {len(res['sample_eligible'])} of {res['eligible_files']:,}):\n\n")
+                for entry in res["sample_eligible"]:
+                    note = "  [Drive only: >50 MB]" if entry["oversized_tg"] else ""
+                    sample_box.insert("end", f"  {format_bytes(entry['size']):>10}  {entry['path']}{note}\n")
+            else:
+                sample_box.insert("end", "No new files pending upload — everything eligible is already backed up.")
+            sample_box.configure(state="disabled")
+            if res["eligible_files"] > 0 and self.running:
+                queue_btn.configure(state="normal")
+
+        def _worker():
+            res = preview_backup_scan(
+                active_folders,
+                file_filter,
+                recursive=recursive,
+                tg_history=tg_hist,
+                drive_history=gd_hist,
+                tg_enabled=tg_enabled,
+                drive_enabled=drive_enabled,
+                stop_event=stop_ev,
+            )
+            if not stop_ev.is_set():
+                self._post_ui(_render_result, res)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # ── Callbacks ─────────────────────────────────────────────────────────────
 
@@ -4157,6 +4790,7 @@ class App(tk.Tk):
             "quiet_hours_enabled": self.v_quiet_enabled.get(),
             "quiet_hours_start": self.v_quiet_start.get().strip() or "22:00",
             "quiet_hours_end": self.v_quiet_end.get().strip() or "07:00",
+            "auto_rescan_minutes": parse_rescan_interval(self.v_auto_rescan_label.get()),
         }
 
     def _save(self):

@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v5.1-00e5b0?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.2-00e5b0?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -41,6 +41,7 @@
 | ⚡ **Quick Upload & per-folder controls** | Instant one-click file upload plus per-folder Pause, Open in Explorer, and async Scan |
 | 🌙 **Quiet Hours schedule** | Automatically pauses uploads during scheduled overnight or daytime windows |
 | 📊 **Live streaming progress, ETA & CSV export** | Real-time rounded pill progress bar with live ETA, queue search & status filters, persistent HTTPX pooling, 4 MB unlimited Drive chunks, CSV stats export, keyboard shortcuts, and config export/import |
+| 🔎 **Dry-Run Preview, Filter Tester & Auto-Rescan** | Non-destructive pre-backup scan summary, live Filter Rule Tester, configurable periodic auto-rescan (`Off`–`6 hours`), status-colored queue rows, and queue right-click actions |
 | 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---

@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.2] — 2026-12-13
+
+### Added
+- **Non-Destructive Dry-Run Scan Preview**: Run a background `os.scandir()` preview from the Dashboard, Backup Sources, or File Filters to see exact counts and total size of eligible uploads, duplicates, filtered files, and >50 MB Telegram-oversized files before queueing anything.
+- **Live Filter Rule Tester**: Type any filename or relative path in File Filters to test active extensions, Smart Ignore, and custom glob patterns in real time (`FileFilter.explain`).
+- **Configurable Periodic Auto-Rescan**: Optional background catch-up scan (`Off`, `15 min`, `30 min`, `1 hour`, `6 hours`) in Settings to pick up missed filesystem events from USB drives, network shares, or pre-start drops without duplicates.
+
+### UI Polish
+- **Status-Colored & Zebra-Striped Activity Queue**: Color-coded queue rows (`Uploading`, `Completed`, `Error`, `Retrying`, `Paused`, `Skipped`) with subtle zebra striping, double-click to open containing folder, and a themed right-click context menu.
+- **Themed Dropdowns, Focus Rings, Status Indicator & Hover Tooltips**: Dark/Light-consistent `OptionMenu` popups, accent input focus borders, a live Hero status dot indicator, and hover tooltips on primary Dashboard controls.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.1] — 2026-12-10
 
 ### Added
