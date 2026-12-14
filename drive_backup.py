@@ -240,8 +240,14 @@ class DriveUploader(threading.Thread):
         self.active = True
         self.max_retries = 4
 
+    def _emit_item(self, path, destination, status, progress=0.0, retries=0, detail=""):
+        try:
+            self.on_item(path, destination, status, progress, retries, detail)
+        except TypeError:
+            self.on_item(path, destination, status, progress, retries)
+
     def enqueue(self, path):
-        self.on_item(path, "Google Drive", "Waiting", 0.0, 0)
+        self._emit_item(path, "Google Drive", "Waiting", 0.0, 0, "Queued for Google Drive")
         self.queue.put(path)
 
     def _flush_history(self, force=False):
@@ -283,45 +289,48 @@ class DriveUploader(threading.Thread):
                     self._flush_history(force=False)
                     continue
                 if self.is_cancelled(path):
-                    self.on_item(path, "Google Drive", "Removed", 0.0, 0)
+                    self._emit_item(path, "Google Drive", "Removed", 0.0, 0, "Removed from queue")
                     continue
                 if not os.path.exists(path):
                     self.on_log(f"⚠  Drive source gone: {os.path.basename(path)}", "warn")
+                    self._emit_item(path, "Google Drive", "Error", 0.0, 0, "Source file no longer exists")
                     self.on_skip("error")
                     continue
                 try:
                     size = os.path.getsize(path)
                     if size == 0:
                         self.on_log(f"⚠  Drive skipped empty file: {os.path.basename(path)}", "warn")
+                        self._emit_item(path, "Google Drive", "Error", 0.0, 0, "Empty file (0 B)")
                         self.on_skip("error")
                         continue
                     key = f"{path}::{os.path.getmtime(path)}::{size}"
                     if key in self.uploaded:
                         self.on_log(f"⏭  Drive duplicate: {os.path.basename(path)}", "sub")
-                        self.on_item(path, "Google Drive", "Duplicate", 1.0, 0)
+                        self._emit_item(path, "Google Drive", "Duplicate", 1.0, 0, "Already backed up to Google Drive")
                         self.on_skip("dup")
                         continue
 
-                    self.on_item(path, "Google Drive", "Uploading", 0.0, 0)
+                    self._emit_item(path, "Google Drive", "Uploading", 0.0, 0, "Starting Google Drive upload")
                     while self.active and not self.is_online():
-                        self.on_item(path, "Google Drive", "Paused", 0.0, 0)
+                        self._emit_item(path, "Google Drive", "Paused", 0.0, 0, "Waiting for internet connection")
                         self.on_stat("Offline — waiting for internet connection")
                         time.sleep(5)
                     if not self.active:
                         break
                     self.on_stat(f"Drive: {os.path.basename(path)}…")
                     success = False
+                    last_error = ""
                     for attempt in range(1, self.max_retries + 1):
                         if not self.active:
                             break
                         try:
-                            self.on_item(path, "Google Drive", "Uploading", 0.0, attempt - 1)
+                            self._emit_item(path, "Google Drive", "Uploading", 0.0, attempt - 1, f"Attempt {attempt}/{self.max_retries}")
                             self.client.upload_file(
                                 path,
                                 self.folder_id,
                                 progress_cb=lambda pct, p=path, a=attempt: (
                                     self.on_stat(f"Drive {pct * 100:.0f}%: {os.path.basename(p)}"),
-                                    self.on_item(p, "Google Drive", "Uploading", pct, a - 1),
+                                    self._emit_item(p, "Google Drive", "Uploading", pct, a - 1, f"Uploading ({pct * 100:.0f}%)"),
                                 ),
                                 limiter=self.limiter,
                                 cancel_event=self.cancel_event,
@@ -333,10 +342,11 @@ class DriveUploader(threading.Thread):
                             self._flush_history(force=False)
                             self.on_log(f"☁  ✅  {os.path.basename(path)}", "done")
                             self.on_success(1)
-                            self.on_item(path, "Google Drive", "Completed", 1.0, attempt - 1)
+                            self._emit_item(path, "Google Drive", "Completed", 1.0, attempt - 1, "Uploaded to Google Drive")
                             success = True
                             break
                         except Exception as exc:
+                            last_error = str(exc)
                             if attempt >= self.max_retries:
                                 self.on_log(
                                     f"❌  Drive upload failed: {os.path.basename(path)} — {exc}",
@@ -347,10 +357,10 @@ class DriveUploader(threading.Thread):
                                     f"⚠  Drive retry {attempt}/{self.max_retries}: {exc}",
                                     "warn",
                                 )
-                                self.on_item(path, "Google Drive", "Retrying", 0.0, attempt)
+                                self._emit_item(path, "Google Drive", "Retrying", 0.0, attempt, f"Retry {attempt}/{self.max_retries}: {last_error}")
                                 time.sleep(2 ** attempt)
                     if not success and self.active:
-                        self.on_item(path, "Google Drive", "Error", 0.0, self.max_retries)
+                        self._emit_item(path, "Google Drive", "Error", 0.0, self.max_retries, last_error or "Drive upload failed")
                         self.on_skip("error")
                     self.on_stat("Watching…")
                 except Exception as exc:

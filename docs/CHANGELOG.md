@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.3] — 2026-12-14
+
+### Added
+- **File-Type Category & 7-Day Daily Upload Analytics**: `StatsManager` now records rolling 30-day daily upload history and per-category (`Documents`, `Images`, `Videos`, `Audio`, `Archives`, `Code`, etc.) counts and byte totals in `.tgbackup_v4_stats.json` (100% backward compatible with existing stats files).
+- **Auto-Scan on Backup Start**: Optional `Scan watched folders automatically when backup starts` setting (`scan_on_startup`) in Settings → Reliability to catch files added while the app was closed or offline.
+- **Queue Transfer Diagnostics & One-Click Pattern Ignore**: Queue items track transfer timestamps and exact skip/error reasons from Telegram and Google Drive, displayed in a live selected-item detail strip, plus a right-click **Ignore File / Extension Pattern** action.
+
+### UI Polish
+- **Visual Statistics Dashboard**: Scrollable Statistics page featuring a custom Dark/Light-themed `DailyTrendChart` 7-day bar chart and proportional horizontal file-category breakdown meters.
+- **Sortable Queue Columns & Interactive Dashboard Shortcuts**: Click any Activity & Queue column header (`File`, `Size`, `Source`, `Destination`, `Status`, `Progress`, `Retries`) to sort ascending/descending, inspect live queue totals (`Showing X/Y • pending (size) • failed`), clear search inputs with `✕`, and click Dashboard stat cards to jump directly to filtered Queue or Statistics views.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.2] — 2026-12-13
 
 ### Added

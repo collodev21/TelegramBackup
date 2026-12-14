@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -26,6 +26,7 @@ from telegram_backup_v3 import (
     HistoryStore,
     StatsManager,
     build_telegram_caption,
+    classify_file_category,
     clear_upload_history,
     count_files,
     estimate_eta,
@@ -43,6 +44,8 @@ from telegram_backup_v3 import (
     parse_rescan_interval,
     preview_backup_scan,
     should_run_auto_rescan,
+    sort_queue_items,
+    summarize_queue_items,
 )
 
 
@@ -288,7 +291,7 @@ def test_v51_eta_queue_filter_and_history_reset():
 
 
 def test_v52_dry_run_preview_filter_explain_and_auto_rescan():
-    assert VERSION == "v5.2"
+    assert VERSION == "v5.3"
 
     # FileFilter.explain
     ff = FileFilter(
@@ -363,6 +366,108 @@ def test_v52_dry_run_preview_filter_explain_and_auto_rescan():
         assert summary["sample_eligible"][0]["name"] == "report.pdf"
 
 
+def test_v53_category_analytics_queue_sort_and_diagnostics():
+    assert VERSION == "v5.3"
+
+    # File category classification
+    assert classify_file_category("Q4_Report.PDF") == "Documents"
+    assert classify_file_category(r"C:\pics\holiday.png") == "Images"
+    assert classify_file_category("clip.mp4") == "Videos"
+    assert classify_file_category("archive.zip") == "Archives"
+    assert classify_file_category("main.py") == "Code"
+    assert classify_file_category("Makefile") == "Other"
+    assert classify_file_category("weird.xyz123") == "Other"
+
+    # Backward-compatible StatsManager migration + category & 7-day analytics
+    with tempfile.TemporaryDirectory() as tmp:
+        stats_path = os.path.join(tmp, ".tgbackup_v4_stats.json")
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        legacy_payload = {
+            "date": yesterday,
+            "today": {"uploaded": 3, "bytes": 3000, "errors": 1, "skipped": 0},
+            "all_time": {"uploaded": 10, "bytes": 10000, "errors": 1, "skipped": 2},
+        }
+        Path(stats_path).write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+        sm = StatsManager(stats_path)
+        sm.record_upload(1024, filename="report.pdf")
+        sm.record_upload(2048, filename="photo.jpg")
+        sm.record_upload(512)  # filename omitted -> still backward-compatible
+        sm.record_error()
+        sm.record_skip()
+        sm.flush()
+
+        series = sm.daily_series(7)
+        assert len(series) == 7
+        assert series[-2]["date"] == yesterday and series[-2]["uploaded"] == 3
+        assert series[-1]["date"] == date.today().isoformat()
+        assert series[-1]["uploaded"] == 3
+        assert series[-1]["bytes"] == 3584
+        assert series[-1]["errors"] == 1
+        assert series[-1]["skipped"] == 1
+
+        breakdown = sm.category_breakdown()
+        assert len(breakdown) == 2
+        assert breakdown[0]["category"] == "Images"
+        assert breakdown[0]["bytes"] == 2048
+        assert breakdown[1]["category"] == "Documents"
+        assert breakdown[1]["bytes"] == 1024
+        assert abs(breakdown[0]["share"] + breakdown[1]["share"] - 1.0) < 1e-6
+
+    # Queue sorting & summary helpers
+    q_items = {
+        "Telegram::C:/a/z.pdf": {"path": "C:/a/z.pdf", "size": 200, "source": "C:/a", "destination": "Telegram", "status": "Completed", "progress": 1.0, "retries": 0},
+        "Google Drive::C:/b/a.zip": {"path": "C:/b/a.zip", "size": 5000, "source": "C:/b", "destination": "Google Drive", "status": "Uploading", "progress": 0.4, "retries": 1},
+        "Telegram::C:/b/m.txt": {"path": "C:/b/m.txt", "size": 50, "source": "C:/b", "destination": "Telegram", "status": "Error", "progress": 0.0, "retries": 5},
+    }
+    pairs = list(q_items.items())
+    by_file = sort_queue_items(pairs, "file", descending=False)
+    assert [os.path.basename(p[1]["path"]) for p in by_file] == ["a.zip", "m.txt", "z.pdf"]
+    by_size_desc = sort_queue_items(pairs, "size", descending=True)
+    assert [p[1]["size"] for p in by_size_desc] == [5000, 200, 50]
+    assert sort_queue_items(pairs, "", False) == pairs
+
+    summary = summarize_queue_items(q_items)
+    assert summary["total"] == 3
+    assert summary["pending"] == 1
+    assert summary["pending_bytes"] == 5000
+    assert summary["completed"] == 1
+    assert summary["errors"] == 1
+
+    # DriveUploader compatibility with both 5-arg and 6-arg item callbacks
+    with tempfile.TemporaryDirectory() as tmp:
+        hist_path = os.path.join(tmp, "drive_hist.json")
+        five_arg_calls = []
+        du5 = DriveUploader(
+            None, "",
+            {
+                "log": lambda *a, **k: None,
+                "stat": lambda *a, **k: None,
+                "success": lambda *a, **k: None,
+                "skip": lambda *a, **k: None,
+                "item": lambda path, dest, status, prog, retries: five_arg_calls.append((path, dest, status)),
+            },
+            history_path=hist_path,
+        )
+        du5.enqueue("C:/tmp/file.txt")
+        assert five_arg_calls == [("C:/tmp/file.txt", "Google Drive", "Waiting")]
+
+        six_arg_calls = []
+        du6 = DriveUploader(
+            None, "",
+            {
+                "log": lambda *a, **k: None,
+                "stat": lambda *a, **k: None,
+                "success": lambda *a, **k: None,
+                "skip": lambda *a, **k: None,
+                "item": lambda path, dest, status, prog, retries, detail="": six_arg_calls.append((status, detail)),
+            },
+            history_path=hist_path,
+        )
+        du6.enqueue("C:/tmp/file.txt")
+        assert six_arg_calls == [("Waiting", "Queued for Google Drive")]
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -371,4 +476,5 @@ if __name__ == "__main__":
     test_html_caption_quiet_hours_csv_and_config_io()
     test_v51_eta_queue_filter_and_history_reset()
     test_v52_dry_run_preview_filter_explain_and_auto_rescan()
+    test_v53_category_analytics_queue_sort_and_diagnostics()
     print("core tests passed")

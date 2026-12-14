@@ -1,28 +1,21 @@
 """
-TelegramBackup v5.2
+TelegramBackup v5.3
 ===================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.2
+Version : 5.3
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.0 Highlights:
-  - Modern big-button UI with single sidebar (no duplicate top tabs),
-    live upload progress bar, high-DPI Windows support, scrollable pages,
-    refined Dark & Light themes, and custom bundled assets/app_icon.ico.
-  - High-performance engine: async os.scandir() file counting & scans
-    (zero UI freezes on 100k+ files), persistent Telegram HTTPX connection
-    pooling, live streaming Telegram progress via ThrottledReader, adaptive
-    4 MB unlimited Google Drive chunks, atomic debounced history writes,
-    and HTML-escaped captions.
-  - New features: Smart Ignore & custom patterns, min/max size filters,
-    atomic on_moved save detection, optional on_modified watching, Quick
-    Upload File, per-folder Pause/Explorer/Scan controls, Quiet Hours
-    schedule, inline Telegram credentials in Settings, Retry All Failed,
-    CSV stats export, Export/Import config, and working Start Minimized.
+v5.3 Highlights:
+  - File-Type Category & 7-Day Upload Analytics in Statistics (backward-compatible
+    with existing .tgbackup_v4_stats.json files).
+  - Auto-Scan on Startup option + Queue Error/Skip Diagnostics, column sorting,
+    selected-item detail strip, and one-click right-click pattern ignore.
+  - Interactive clickable Dashboard stat cards, scrollable visual Statistics page
+    with DailyTrendChart & category meters, and consistent focus/search polish.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -47,7 +40,7 @@ import uuid
 import webbrowser
 import tkinter as tk
 from collections import deque
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -98,7 +91,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.2"
+VERSION      = "v5.3"
 AUTHOR       = "Made by 3ala"
 
 DEFAULT_SMART_IGNORE_PATTERNS = [
@@ -659,6 +652,68 @@ def filter_queue_items(
     return result
 
 
+def classify_file_category(path_or_name: str) -> str:
+    """Map a file path or filename to a clean FILE_CATS category name (or 'Other')."""
+    ext = Path(str(path_or_name or "")).suffix.lower()
+    if not ext:
+        return "Other"
+    for cat_label, exts in FILE_CATS.items():
+        if ext in exts:
+            parts = cat_label.split(" ", 1)
+            return parts[1].strip() if len(parts) > 1 else cat_label
+    return "Other"
+
+
+def sort_queue_items(
+    items: list[tuple[str, dict]],
+    sort_col: str = "",
+    descending: bool = False,
+) -> list[tuple[str, dict]]:
+    """Sort filtered (key, item) queue tuples by a column name."""
+    if not sort_col:
+        return list(items)
+    key_funcs = {
+        "file": lambda pair: os.path.basename(pair[1].get("path", "")).lower(),
+        "size": lambda pair: int(pair[1].get("size", 0) or 0),
+        "source": lambda pair: str(pair[1].get("source", "")).lower(),
+        "destination": lambda pair: str(pair[1].get("destination", "")).lower(),
+        "status": lambda pair: str(pair[1].get("status", "")).lower(),
+        "progress": lambda pair: float(pair[1].get("progress") or 0.0),
+        "retry": lambda pair: int(pair[1].get("retries", 0) or 0),
+    }
+    key_fn = key_funcs.get(sort_col)
+    if key_fn is None:
+        return list(items)
+    return sorted(items, key=key_fn, reverse=bool(descending))
+
+
+def summarize_queue_items(queue_items: dict) -> dict:
+    """Compute live counts and pending bytes across queue items."""
+    summary = {
+        "total": 0,
+        "pending": 0,
+        "pending_bytes": 0,
+        "completed": 0,
+        "errors": 0,
+        "skipped": 0,
+    }
+    active_states = QUEUE_STATUS_GROUPS["Active"]
+    skipped_states = QUEUE_STATUS_GROUPS["Skipped"]
+    for item in (queue_items or {}).values():
+        summary["total"] += 1
+        st = item.get("status", "")
+        if st in active_states:
+            summary["pending"] += 1
+            summary["pending_bytes"] += int(item.get("size", 0) or 0)
+        elif st == "Completed":
+            summary["completed"] += 1
+        elif st == "Error":
+            summary["errors"] += 1
+        elif st in skipped_states:
+            summary["skipped"] += 1
+    return summary
+
+
 def clear_upload_history(path: str) -> int:
     """Atomically clear a JSON upload history file and return cleared count."""
     prev = load_hist(path)
@@ -892,11 +947,19 @@ def network_available():
 class StatsManager:
     """Small, rate-limited atomic JSON store for daily, session, and all-time stats."""
 
+    HISTORY_DAYS_LIMIT = 30
+
     def __init__(self, path=STATS_FILE):
         self.path = path
         self.lock = threading.Lock()
         self.last_write = 0.0
-        self.data = {"date": date.today().isoformat(), "today": {}, "all_time": {}}
+        self.data = {
+            "date": date.today().isoformat(),
+            "today": {},
+            "all_time": {},
+            "daily_history": {},
+            "by_category": {},
+        }
         try:
             with open(path, encoding="utf-8") as handle:
                 loaded = json.load(handle)
@@ -904,7 +967,15 @@ class StatsManager:
                     self.data.update(loaded)
         except (OSError, ValueError, TypeError):
             pass
+        if not isinstance(self.data.get("daily_history"), dict):
+            self.data["daily_history"] = {}
+        if not isinstance(self.data.get("by_category"), dict):
+            self.data["by_category"] = {}
         if self.data.get("date") != date.today().isoformat():
+            prev_date = self.data.get("date")
+            prev_today = self.data.get("today")
+            if prev_date and isinstance(prev_today, dict) and prev_today:
+                self.data["daily_history"].setdefault(prev_date, prev_today)
             self.data["date"] = date.today().isoformat()
             self.data["today"] = {}
         self.session = {
@@ -915,14 +986,36 @@ class StatsManager:
             "skipped": 0,
         }
 
-    def record_upload(self, size=0):
+    def _sync_daily_history_locked(self):
+        today_iso = self.data.get("date") or date.today().isoformat()
+        dh = self.data.setdefault("daily_history", {})
+        today_bucket = self.data.get("today", {})
+        dh[today_iso] = {
+            "uploaded": int(today_bucket.get("uploaded", 0) or 0),
+            "bytes": int(today_bucket.get("bytes", 0) or 0),
+            "errors": int(today_bucket.get("errors", 0) or 0),
+            "skipped": int(today_bucket.get("skipped", 0) or 0),
+        }
+        if len(dh) > self.HISTORY_DAYS_LIMIT:
+            for old_key in sorted(dh.keys())[:-self.HISTORY_DAYS_LIMIT]:
+                dh.pop(old_key, None)
+
+    def record_upload(self, size=0, filename: str | None = None):
         with self.lock:
             self._rollover_day_locked()
+            sz = int(size or 0)
             for bucket in (self.data.setdefault("today", {}), self.data.setdefault("all_time", {})):
                 bucket["uploaded"] = bucket.get("uploaded", 0) + 1
-                bucket["bytes"] = bucket.get("bytes", 0) + int(size or 0)
+                bucket["bytes"] = bucket.get("bytes", 0) + sz
+            if filename:
+                cat = classify_file_category(filename)
+                cats = self.data.setdefault("by_category", {})
+                cb = cats.setdefault(cat, {"uploaded": 0, "bytes": 0})
+                cb["uploaded"] = int(cb.get("uploaded", 0) or 0) + 1
+                cb["bytes"] = int(cb.get("bytes", 0) or 0) + sz
+            self._sync_daily_history_locked()
             self.session["uploaded"] += 1
-            self.session["bytes"] += int(size or 0)
+            self.session["bytes"] += sz
             self._flush_locked()
 
     def record_error(self):
@@ -930,6 +1023,7 @@ class StatsManager:
             self._rollover_day_locked()
             for bucket in (self.data.setdefault("today", {}), self.data.setdefault("all_time", {})):
                 bucket["errors"] = bucket.get("errors", 0) + 1
+            self._sync_daily_history_locked()
             self.session["errors"] += 1
             self._flush_locked()
 
@@ -938,14 +1032,69 @@ class StatsManager:
             self._rollover_day_locked()
             for bucket in (self.data.setdefault("today", {}), self.data.setdefault("all_time", {})):
                 bucket["skipped"] = bucket.get("skipped", 0) + 1
+            self._sync_daily_history_locked()
             self.session["skipped"] += 1
             self._flush_locked()
 
     def _rollover_day_locked(self):
         today_iso = date.today().isoformat()
         if self.data.get("date") != today_iso:
+            prev_date = self.data.get("date")
+            prev_today = self.data.get("today")
+            if prev_date and isinstance(prev_today, dict) and prev_today:
+                self.data.setdefault("daily_history", {}).setdefault(prev_date, dict(prev_today))
             self.data["date"] = today_iso
             self.data["today"] = {}
+
+    def daily_series(self, days: int = 7, today: date | None = None) -> list[dict]:
+        """Return ordered daily stats for the last ``days`` days (oldest -> newest)."""
+        days = max(1, min(30, int(days or 7)))
+        end_day = today or date.today()
+        with self.lock:
+            dh = self.data.get("daily_history", {})
+            today_iso = self.data.get("date")
+            today_bucket = self.data.get("today", {})
+            series = []
+            for offset in range(days - 1, -1, -1):
+                d = end_day - timedelta(days=offset)
+                iso = d.isoformat()
+                bucket = dh.get(iso)
+                if bucket is None and iso == today_iso:
+                    bucket = today_bucket
+                bucket = bucket if isinstance(bucket, dict) else {}
+                series.append({
+                    "date": iso,
+                    "label": d.strftime("%a") if days <= 7 else d.strftime("%m-%d"),
+                    "uploaded": int(bucket.get("uploaded", 0) or 0),
+                    "bytes": int(bucket.get("bytes", 0) or 0),
+                    "errors": int(bucket.get("errors", 0) or 0),
+                    "skipped": int(bucket.get("skipped", 0) or 0),
+                })
+            return series
+
+    def category_breakdown(self) -> list[dict]:
+        """Return category upload stats sorted by bytes descending."""
+        with self.lock:
+            cats = self.data.get("by_category", {})
+            rows = []
+            total_bytes = sum(int(v.get("bytes", 0) or 0) for v in cats.values() if isinstance(v, dict))
+            total_count = sum(int(v.get("uploaded", 0) or 0) for v in cats.values() if isinstance(v, dict))
+            for cat, info in cats.items():
+                if not isinstance(info, dict):
+                    continue
+                cnt = int(info.get("uploaded", 0) or 0)
+                b_val = int(info.get("bytes", 0) or 0)
+                if cnt <= 0 and b_val <= 0:
+                    continue
+                share = (b_val / total_bytes) if total_bytes > 0 else (cnt / max(1, total_count))
+                rows.append({
+                    "category": str(cat),
+                    "uploaded": cnt,
+                    "bytes": b_val,
+                    "share": max(0.0, min(1.0, share)),
+                })
+            rows.sort(key=lambda r: (r["bytes"], r["uploaded"]), reverse=True)
+            return rows
 
     def flush(self):
         with self.lock:
@@ -990,8 +1139,14 @@ class Uploader(threading.Thread):
         self.DELAY = 1.5
         self.MAX_RETRIES = 5
 
+    def _emit_item(self, path, destination, status, progress=0.0, retries=0, detail=""):
+        try:
+            self.on_item(path, destination, status, progress, retries, detail)
+        except TypeError:
+            self.on_item(path, destination, status, progress, retries)
+
     def enqueue(self, path):
-        self.on_item(path, "Telegram", "Waiting", 0.0, 0)
+        self._emit_item(path, "Telegram", "Waiting", 0.0, 0, "Queued for Telegram")
         self.q.put(path)
 
     def stop(self):
@@ -1031,57 +1186,58 @@ class Uploader(threading.Thread):
                     self.history.flush(force=False)
                     continue
                 if self.is_cancelled(path):
-                    self.on_item(path, "Telegram", "Removed", 0.0, 0)
+                    self._emit_item(path, "Telegram", "Removed", 0.0, 0, "Removed from queue")
                     continue
                 if not os.path.exists(path):
                     self.on_log(f"⚠  Gone: {os.path.basename(path)}", "warn")
-                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self._emit_item(path, "Telegram", "Error", 0.0, 0, "Source file no longer exists")
                     self.on_skip("error")
                     continue
                 try:
                     sz = os.path.getsize(path)
-                except OSError:
+                except OSError as exc:
                     self.on_log(f"⚠  Unreadable: {os.path.basename(path)}", "warn")
-                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self._emit_item(path, "Telegram", "Error", 0.0, 0, f"Unreadable: {exc}")
                     self.on_skip("error")
                     continue
                 if sz > MAX_SIZE:
                     self.on_log(f"⛔  >50MB: {os.path.basename(path)}", "warn")
-                    self.on_item(path, "Telegram", "Skipped", 0.0, 0)
+                    self._emit_item(path, "Telegram", "Skipped", 0.0, 0, "Exceeds 50 MB Telegram Bot API limit")
                     self.on_skip("size")
                     continue
                 if sz == 0:
                     self.on_log(f"⚠  Empty: {os.path.basename(path)}", "warn")
-                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self._emit_item(path, "Telegram", "Error", 0.0, 0, "Empty file (0 B)")
                     self.on_skip("error")
                     continue
                 try:
                     key = f"{path}::{fhash(path)}"
                 except OSError as exc:
                     self.on_log(f"❌  Read error: {os.path.basename(path)} — {exc}", "err")
-                    self.on_item(path, "Telegram", "Error", 0.0, 0)
+                    self._emit_item(path, "Telegram", "Error", 0.0, 0, f"Hash read error: {exc}")
                     self.on_skip("error")
                     continue
                 if key in self.history:
                     self.on_log(f"⏭  Duplicate: {os.path.basename(path)}", "sub")
-                    self.on_item(path, "Telegram", "Duplicate", 1.0, 0)
+                    self._emit_item(path, "Telegram", "Duplicate", 1.0, 0, "Already backed up to Telegram")
                     self.on_skip("dup")
                     continue
 
-                self.on_item(path, "Telegram", "Waiting", 0.0, 0)
+                self._emit_item(path, "Telegram", "Waiting", 0.0, 0, "Preparing Telegram upload")
                 while self.active and not self.is_online():
-                    self.on_item(path, "Telegram", "Paused", 0.0, 0)
+                    self._emit_item(path, "Telegram", "Paused", 0.0, 0, "Waiting for internet connection")
                     self.on_stat("Offline — waiting for internet connection")
                     await asyncio.sleep(5)
                 if not self.active:
                     break
 
-                self.on_item(path, "Telegram", "Uploading", 0.0, 0)
+                self._emit_item(path, "Telegram", "Uploading", 0.0, 0, "Starting Telegram upload")
                 self.on_stat(f"Uploading {os.path.basename(path)}…")
                 cap = build_telegram_caption(os.path.basename(path), sz)
 
                 # ── Retry loop with flood-wait handling ──────────────────────
                 success = False
+                last_error = ""
                 for attempt in range(1, self.MAX_RETRIES + 1):
                     if not self.active:
                         break
@@ -1094,7 +1250,7 @@ class Uploader(threading.Thread):
                                 self.cancel_event,
                                 total_size=sz,
                                 progress_cb=lambda pct, p=path, a=attempt: (
-                                    self.on_item(p, "Telegram", "Uploading", pct, a - 1),
+                                    self._emit_item(p, "Telegram", "Uploading", pct, a - 1, f"Uploading ({pct * 100:.0f}%)"),
                                     self.on_stat(f"Telegram {pct * 100:.0f}%: {os.path.basename(p)}"),
                                 ),
                                 speed_cb=self.on_speed,
@@ -1104,7 +1260,7 @@ class Uploader(threading.Thread):
                                 filename=os.path.basename(path),
                                 read_file_handle=False,
                             )
-                            self.on_item(path, "Telegram", "Uploading", 0.0, attempt - 1)
+                            self._emit_item(path, "Telegram", "Uploading", 0.0, attempt - 1, f"Attempt {attempt}/{self.MAX_RETRIES}")
                             await bot.send_document(
                                 chat_id=self.chat_id,
                                 document=upload_file,
@@ -1120,7 +1276,7 @@ class Uploader(threading.Thread):
                         self.on_speed(sz / elapsed)
                         self.history.add(key)
                         self.on_log(f"✅  {os.path.basename(path)}  ({format_bytes(sz)})", "done")
-                        self.on_item(path, "Telegram", "Completed", 1.0, attempt - 1)
+                        self._emit_item(path, "Telegram", "Completed", 1.0, attempt - 1, "Uploaded to Telegram")
                         self.on_count(1)
                         success = True
                         if self.DELAY > 0:
@@ -1129,6 +1285,7 @@ class Uploader(threading.Thread):
 
                     except TelegramError as e:
                         msg = str(e)
+                        last_error = msg
                         retry_after = None
                         if hasattr(e, "retry_after") and e.retry_after:
                             retry_after = int(e.retry_after) + 2
@@ -1143,7 +1300,7 @@ class Uploader(threading.Thread):
                                 f"(attempt {attempt}/{self.MAX_RETRIES})  [{os.path.basename(path)}]",
                                 "warn",
                             )
-                            self.on_item(path, "Telegram", "Retrying", 0.0, attempt)
+                            self._emit_item(path, "Telegram", "Retrying", 0.0, attempt, f"Telegram flood wait {retry_after}s")
                             self.on_stat(f"⏳ Flood wait {retry_after}s…")
                             waited = 0
                             while waited < retry_after and self.active:
@@ -1159,20 +1316,22 @@ class Uploader(threading.Thread):
                             if attempt < self.MAX_RETRIES:
                                 backoff = 2 ** attempt
                                 self.on_log(f"   Retrying in {backoff}s…", "sub")
-                                self.on_item(path, "Telegram", "Retrying", 0.0, attempt)
+                                self._emit_item(path, "Telegram", "Retrying", 0.0, attempt, f"Retry {attempt}/{self.MAX_RETRIES}: {msg}")
                                 await asyncio.sleep(backoff)
                             continue
 
                     except Exception as e:
+                        last_error = str(e)
                         if not self.active or self.cancel_event.is_set():
                             break
                         self.on_log(f"❌  {e}", "err")
-                        self.on_item(
+                        self._emit_item(
                             path,
                             "Telegram",
                             "Retrying" if attempt < self.MAX_RETRIES else "Error",
                             0.0,
                             attempt,
+                            last_error,
                         )
                         if attempt < self.MAX_RETRIES:
                             await asyncio.sleep(2 ** attempt)
@@ -1183,7 +1342,7 @@ class Uploader(threading.Thread):
                         f"💀  Gave up after {self.MAX_RETRIES} attempts: {os.path.basename(path)}",
                         "err",
                     )
-                    self.on_item(path, "Telegram", "Error", 0.0, self.MAX_RETRIES)
+                    self._emit_item(path, "Telegram", "Error", 0.0, self.MAX_RETRIES, last_error or "Telegram upload failed")
                     self.on_skip("error")
 
                 self.on_stat("Watching…")
@@ -1430,6 +1589,72 @@ class SpeedGraph(tk.Canvas):
         self.create_text(w - 8, 6, text=f"Peak {lbl}", anchor="ne", fill=C["graph_ln"], font=("Consolas", 8, "bold"))
 
 
+class DailyTrendChart(tk.Canvas):
+    """Crisp 7-day bar chart for uploaded file counts across Dark & Light themes."""
+
+    def __init__(self, parent, C: dict, series: list[dict], **kw):
+        super().__init__(parent, bg=C["graph_bg"], bd=0, highlightthickness=0, **kw)
+        self.C = C
+        self.series = list(series or [])
+        self.bind("<Configure>", lambda _e: self._draw())
+
+    def set_series(self, series: list[dict]):
+        self.series = list(series or [])
+        self._draw()
+
+    def _draw(self):
+        C = self.C
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            if w < 20 or h < 20:
+                return
+            self.delete("all")
+            pad_x, pad_top, pad_bot = 16, 20, 26
+            plot_w = max(10, w - pad_x * 2)
+            plot_h = max(10, h - pad_top - pad_bot)
+            for frac in (0.0, 0.5, 1.0):
+                y = pad_top + int(plot_h * (1.0 - frac))
+                self.create_line(pad_x, y, w - pad_x, y, fill=C["border"], dash=(2, 5))
+
+            if not self.series:
+                self.create_text(w // 2, h // 2, text="No daily data yet", fill=C["sub"], font=("Segoe UI", 9))
+                return
+
+            n = len(self.series)
+            mx = max([int(d.get("uploaded", 0) or 0) for d in self.series] + [1])
+            slot_w = plot_w / max(1, n)
+            bar_w = max(12, min(36, int(slot_w * 0.55)))
+            base_y = pad_top + plot_h
+
+            for idx, entry in enumerate(self.series):
+                val = int(entry.get("uploaded", 0) or 0)
+                is_today = idx == n - 1
+                cx = pad_x + slot_w * (idx + 0.5)
+                x0 = int(cx - bar_w / 2)
+                x1 = int(cx + bar_w / 2)
+                bar_h = int((val / mx) * (plot_h - 6)) if val > 0 else 2
+                y0 = base_y - max(2, bar_h)
+                fill_c = C["accent"] if (is_today and val > 0) else (C["accent2"] if val > 0 else C["border"])
+                self.create_rectangle(x0, y0, x1, base_y, fill=fill_c, outline="")
+                if val > 0:
+                    self.create_text(
+                        cx,
+                        max(10, y0 - 8),
+                        text=f"{val:,}",
+                        fill=C["accent"] if is_today else C["text"],
+                        font=("Consolas", 8, "bold"),
+                    )
+                self.create_text(
+                    cx,
+                    base_y + 12,
+                    text=str(entry.get("label", "")),
+                    fill=C["accent"] if is_today else C["sub"],
+                    font=("Segoe UI", 8, "bold" if is_today else "normal"),
+                )
+        except tk.TclError:
+            pass
+
+
 class ToolTip:
     """Lightweight themed hover tooltip that never steals window focus."""
 
@@ -1559,6 +1784,7 @@ class App(tk.Tk):
         self.v_auto_rescan_label = tk.StringVar(
             value=format_rescan_interval(parse_rescan_interval(cfg.get("auto_rescan_minutes", 0)))
         )
+        self.v_scan_on_startup = tk.BooleanVar(value=cfg.get("scan_on_startup", False))
 
         # Live UI StringVars
         self.v_status = tk.StringVar(value="⏹  Stopped")
@@ -1623,6 +1849,10 @@ class App(tk.Tk):
         self._queue_search = tk.StringVar()
         self._queue_status_filter = tk.StringVar(value="All")
         self._queue_search_trace_id = None
+        self._queue_sort_col = ""
+        self._queue_sort_desc = False
+        self._queue_summary_var = tk.StringVar(value="")
+        self._queue_detail_var = tk.StringVar(value="Select a queue item to inspect transfer details, timestamp, or error reason.")
         self._filter_test_input = tk.StringVar()
         self._filter_test_trace_id = None
         self._last_auto_rescan = time.monotonic()
@@ -2726,22 +2956,30 @@ class App(tk.Tk):
         btn_existing.grid(row=0, column=3, sticky="ew", padx=(6, 0))
         self._attach_tooltip(btn_existing, "Scan watched folders and queue unbacked files")
 
-        # Stat cards
+        # Stat cards (interactive shortcuts to Activity & Queue / Statistics)
         sc = tk.Frame(outer, bg=C["bg"])
         sc.grid(row=3, column=0, sticky="ew", pady=(0, 10))
         sc.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1)
-        for col, (lbl, var, clr) in enumerate([
-            ("UPLOADED", self.v_uploaded, C["done"]),
-            ("SKIPPED", self.v_skipped, C["warn"]),
-            ("ERRORS", self.v_err_skip, C["err"]),
-            ("DUPES", self.v_dup_skip, C["sub"]),
-            ("PENDING", self.v_queue, C["accent2"]),
-            ("TODAY DATA", self.v_today_data, C["purple"]),
-        ]):
-            f = tk.Frame(sc, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        stat_specs = [
+            ("UPLOADED", self.v_uploaded, C["done"], lambda: self._jump_to_queue_filter("Completed"), "Click to view completed uploads in Activity & Queue"),
+            ("SKIPPED", self.v_skipped, C["warn"], lambda: self._jump_to_queue_filter("Skipped"), "Click to view skipped & duplicate items"),
+            ("ERRORS", self.v_err_skip, C["err"], lambda: self._jump_to_queue_filter("Errors"), "Click to inspect failed uploads"),
+            ("DUPES", self.v_dup_skip, C["sub"], lambda: self._jump_to_queue_filter("Skipped"), "Click to view duplicate-skipped items"),
+            ("PENDING", self.v_queue, C["accent2"], lambda: self._jump_to_queue_filter("Active"), "Click to view pending & active queue items"),
+            ("TODAY DATA", self.v_today_data, C["purple"], lambda: self._switch_tab("stats"), "Click to open Statistics & 7-day breakdown"),
+        ]
+        for col, (lbl, var, clr, click_cmd, tip_text) in enumerate(stat_specs):
+            f = tk.Frame(sc, bg=C["card"], highlightbackground=C["border"], highlightthickness=1, cursor="hand2")
             f.grid(row=0, column=col, padx=(0 if col == 0 else 4, 0), sticky="ew")
-            tk.Label(f, textvariable=var, font=("Consolas", 17, "bold"), bg=C["card"], fg=clr).pack(pady=(10, 2))
-            tk.Label(f, text=lbl, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"]).pack(pady=(0, 10))
+            v_lbl = tk.Label(f, textvariable=var, font=("Consolas", 17, "bold"), bg=C["card"], fg=clr, cursor="hand2")
+            v_lbl.pack(pady=(10, 2))
+            t_lbl = tk.Label(f, text=lbl, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"], cursor="hand2")
+            t_lbl.pack(pady=(0, 10))
+            for w in (f, v_lbl, t_lbl):
+                w.bind("<Button-1>", lambda _e, cmd=click_cmd: cmd())
+                w.bind("<Enter>", lambda _e, card=f, hc=clr: card.configure(highlightbackground=hc))
+                w.bind("<Leave>", lambda _e, card=f: card.configure(highlightbackground=self.C["border"]))
+            self._attach_tooltip(f, tip_text)
 
         # Middle row: Watching summary + Destination quick toggles + Speed Graph
         mid = tk.Frame(outer, bg=C["bg"])
@@ -3105,9 +3343,9 @@ class App(tk.Tk):
         sz_row = tk.Frame(adv, bg=C["card"])
         sz_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 8))
         tk.Label(sz_row, text="Min file size (KB, 0 = off):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
-        tk.Entry(sz_row, textvariable=self.v_min_size_kb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 20), ipady=4)
+        self._style_entry(tk.Entry(sz_row, textvariable=self.v_min_size_kb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10)).pack(side="left", padx=(6, 20), ipady=4)
         tk.Label(sz_row, text="Max file size (MB, 0 = off):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
-        tk.Entry(sz_row, textvariable=self.v_max_size_mb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 0), ipady=4)
+        self._style_entry(tk.Entry(sz_row, textvariable=self.v_max_size_mb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10)).pack(side="left", padx=(6, 0), ipady=4)
 
         tk.Checkbutton(
             adv,
@@ -3177,13 +3415,17 @@ class App(tk.Tk):
         self.v_all_files.set(False)
         self._tog_dash()
 
-    # ── Tab: Activity & Queue (Live Progress Bar + Retry All Failed) ──────────
+    def _jump_to_queue_filter(self, status_pill: str):
+        self._queue_status_filter.set(status_pill)
+        self._switch_tab("activity")
+
+    # ── Tab: Activity & Queue (Live Progress Bar + Sort + Diagnostics) ────────
 
     def _tab_activity(self, outer):
         C = self.C
         outer.grid_rowconfigure(3, weight=2)
-        outer.grid_rowconfigure(6, weight=1)
-        self._page_header(outer, "Activity & Queue", "Inspect active uploads, filter queue items, retry failures, and search logs", row=0)
+        outer.grid_rowconfigure(7, weight=1)
+        self._page_header(outer, "Activity & Queue", "Inspect active uploads, sort & filter queue items, view error details, and search logs", row=0)
 
         # Current Upload + Live Progress bar + ETA
         current = tk.Frame(outer, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
@@ -3200,12 +3442,13 @@ class App(tk.Tk):
         self.act_progress.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 10))
         self.act_progress.set_progress(self.current_progress)
 
-        # Queue Search + Status Filter Pills
+        # Queue Search + Status Filter Pills + Live Summary
         qbar = tk.Frame(outer, bg=C["bg"])
         qbar.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         tk.Label(qbar, text="Filter Queue:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
-        q_entry = self._style_entry(tk.Entry(qbar, textvariable=self._queue_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24))
-        q_entry.pack(side="left", padx=(0, 10), ipady=3)
+        q_entry = self._style_entry(tk.Entry(qbar, textvariable=self._queue_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=22))
+        q_entry.pack(side="left", padx=(0, 2), ipady=3)
+        self._big_btn(qbar, "✕", lambda: self._queue_search.set(""), bg=C["tag"], fg=C["sub"], padx=6, pady=3, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
         self._queue_filter_btns = {}
         cur_f = self._queue_status_filter.get()
         for pill in ("All", "Active", "Completed", "Errors", "Skipped"):
@@ -3223,30 +3466,37 @@ class App(tk.Tk):
             )
             b.pack(side="left", padx=2)
             self._queue_filter_btns[pill] = b
+        tk.Label(qbar, textvariable=self._queue_summary_var, font=("Consolas", 8), bg=C["bg"], fg=C["sub"]).pack(side="right")
 
-        # Queue Treeview
+        # Queue Treeview (with sortable headers)
         frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         frame.grid(row=3, column=0, sticky="nsew")
         frame.grid_rowconfigure(0, weight=1)
         frame.grid_columnconfigure(0, weight=1)
         cols = ("file", "size", "source", "destination", "status", "progress", "retry")
         self.queue_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="extended")
-        heads = {"file": "File", "size": "Size", "source": "Source", "destination": "Destination", "status": "Status", "progress": "Progress", "retry": "Retries"}
+        self._queue_col_heads = {"file": "File", "size": "Size", "source": "Source", "destination": "Destination", "status": "Status", "progress": "Progress", "retry": "Retries"}
         widths = {"file": 220, "size": 84, "source": 180, "destination": 100, "status": 92, "progress": 76, "retry": 64}
         for col in cols:
-            self.queue_tree.heading(col, text=heads[col])
+            self.queue_tree.heading(col, text=self._queue_heading_text(col), command=lambda c=col: self._sort_queue_column(c))
             self.queue_tree.column(col, width=widths[col], anchor="w")
         self.queue_tree.grid(row=0, column=0, sticky="nsew")
         self._configure_queue_tags()
         self.queue_tree.bind("<Double-1>", lambda _e: self._open_selected_queue_folder())
         self.queue_tree.bind("<Button-3>", self._on_queue_right_click)
+        self.queue_tree.bind("<<TreeviewSelect>>", self._on_queue_select)
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.queue_tree.yview)
         sb.grid(row=0, column=1, sticky="ns")
         self.queue_tree.configure(yscrollcommand=sb.set)
 
+        # Selected-item Diagnostic Detail Strip
+        det_bar = tk.Frame(outer, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+        det_bar.grid(row=4, column=0, sticky="ew", pady=(4, 0))
+        tk.Label(det_bar, textvariable=self._queue_detail_var, font=("Consolas", 8), bg=C["card2"], fg=C["sub"], anchor="w", padx=10, pady=5).pack(fill="x")
+
         # Action bar including Retry All Failed
         controls = tk.Frame(outer, bg=C["bg"])
-        controls.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        controls.grid(row=5, column=0, sticky="ew", pady=(8, 0))
         self._big_btn(controls, "🔄  Retry All Failed", self._retry_all_failed, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=7, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
         for text, cmd in [
             ("Retry Selected", self._retry_selected),
@@ -3259,10 +3509,11 @@ class App(tk.Tk):
 
         # Log filter bar
         log_head = tk.Frame(outer, bg=C["bg"])
-        log_head.grid(row=5, column=0, sticky="ew", pady=(10, 4))
+        log_head.grid(row=6, column=0, sticky="ew", pady=(10, 4))
         tk.Label(log_head, text="Activity Log", font=("Segoe UI", 11, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
-        l_entry = self._style_entry(tk.Entry(log_head, textvariable=self._log_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=24))
-        l_entry.pack(side="left", padx=10, ipady=3)
+        l_entry = self._style_entry(tk.Entry(log_head, textvariable=self._log_search, font=("Segoe UI", 9), bg=C["inp"], fg=C["text"], relief="flat", width=22))
+        l_entry.pack(side="left", padx=(10, 2), ipady=3)
+        self._big_btn(log_head, "✕", lambda: self._log_search.set(""), bg=C["tag"], fg=C["sub"], padx=6, pady=3, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 8))
         om = tk.OptionMenu(log_head, self._log_filter, "All", "Info", "Success", "Warning", "Error", command=lambda _v: self._repopulate_log())
         self._style_option_menu(om)
         om.pack(side="left")
@@ -3271,7 +3522,7 @@ class App(tk.Tk):
         self._big_btn(log_head, "Clear", self._clear_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
 
         log_frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        log_frame.grid(row=6, column=0, sticky="nsew")
+        log_frame.grid(row=7, column=0, sticky="nsew")
         log_frame.grid_rowconfigure(0, weight=1)
         log_frame.grid_columnconfigure(0, weight=1)
         self.log_box = scrolledtext.ScrolledText(log_frame, bg=C["bg"], fg=C["text"], font=("Consolas", 8), relief="flat", bd=0, state="disabled", height=6, wrap="word")
@@ -3293,6 +3544,43 @@ class App(tk.Tk):
         self._repopulate_queue()
         self._repopulate_log()
 
+    def _queue_heading_text(self, col: str) -> str:
+        base = getattr(self, "_queue_col_heads", {}).get(col, col.title())
+        if self._queue_sort_col == col:
+            return f"{base} {'▼' if self._queue_sort_desc else '▲'}"
+        return base
+
+    def _sort_queue_column(self, col: str):
+        if self._queue_sort_col == col:
+            self._queue_sort_desc = not self._queue_sort_desc
+        else:
+            self._queue_sort_col = col
+            self._queue_sort_desc = col in {"size", "progress", "retry"}
+        tree = getattr(self, "queue_tree", None)
+        if tree and tree.winfo_exists():
+            for c in getattr(self, "_queue_col_heads", {}):
+                tree.heading(c, text=self._queue_heading_text(c))
+        self._repopulate_queue()
+
+    def _on_queue_select(self, _event=None):
+        tree = getattr(self, "queue_tree", None)
+        if not tree or not tree.selection():
+            return
+        item = self.queue_items.get(tree.selection()[0])
+        if not item:
+            return
+        name = os.path.basename(item.get("path", ""))
+        dest = item.get("destination", "")
+        status = item.get("status", "")
+        ts = item.get("updated_at", "")
+        detail = item.get("detail", "")
+        parts = [f"{name}", format_bytes(item.get("size", 0)), dest, status]
+        if ts:
+            parts.append(ts)
+        if detail:
+            parts.append(detail)
+        self._queue_detail_var.set("  •  ".join(parts))
+
     def _set_queue_status_filter(self, status_pill: str):
         self._queue_status_filter.set(status_pill)
         C = self.C
@@ -3310,26 +3598,31 @@ class App(tk.Tk):
                 pass
         self._repopulate_queue()
 
-    # ── Tab: Statistics (with CSV export) ─────────────────────────────────────
+    # ── Tab: Statistics (Scrollable + 7-Day Chart + Category Breakdown) ───────
 
     def _tab_stats(self, outer):
         C = self.C
-        hdr = self._page_header(outer, "Statistics", "Daily, session, and lifetime transfer metrics", row=0)
+        outer.grid_rowconfigure(1, weight=1)
+        hdr = self._page_header(outer, "Statistics", "Daily, session, 7-day trend, and file-category breakdown", row=0)
         self._big_btn(
             hdr, "📊  Export CSV", self._export_stats_csv_ui,
             bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=9, font=("Segoe UI", 10, "bold"),
         ).grid(row=0, column=1, rowspan=2, sticky="e")
+
+        sf = ScrollableFrame(outer, bg=C["bg"])
+        sf.grid(row=1, column=0, sticky="nsew")
+        b = sf.inner
 
         snap = self.stats.snapshot()
         today = snap["data"].get("today", {})
         session = snap["session"]
         all_time = snap["data"].get("all_time", {})
         sections = [("Today", today, C["accent"]), ("Current Session", session, C["accent2"]), ("All Time", all_time, C["purple"])]
-        for idx, (title, bucket, accent_c) in enumerate(sections, start=1):
-            card = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-            card.grid(row=idx, column=0, sticky="ew", pady=6)
+        for idx, (title, bucket, accent_c) in enumerate(sections):
+            card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=idx, column=0, sticky="ew", pady=(0, 8))
             card.grid_columnconfigure((0, 1, 2, 3), weight=1)
-            tk.Label(card, text=title, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=accent_c).grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(12, 8))
+            tk.Label(card, text=title, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=accent_c).grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(10, 6))
             metrics = [
                 ("Uploaded", f"{bucket.get('uploaded', 0):,}", C["done"]),
                 ("Total Data", format_bytes(bucket.get("bytes", 0)), C["text"]),
@@ -3338,12 +3631,73 @@ class App(tk.Tk):
             ]
             for c_i, (m_lbl, m_val, m_clr) in enumerate(metrics):
                 box = tk.Frame(card, bg=C["card2"])
-                box.grid(row=1, column=c_i, sticky="ew", padx=(16 if c_i == 0 else 6, 16 if c_i == 3 else 6), pady=(0, 14))
+                box.grid(row=1, column=c_i, sticky="ew", padx=(16 if c_i == 0 else 6, 16 if c_i == 3 else 6), pady=(0, 12))
                 tk.Label(box, text=m_val, font=("Consolas", 14, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(8, 2))
                 tk.Label(box, text=m_lbl, font=("Segoe UI", 8), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 8))
 
-        foot = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        foot.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        # 2-column visual analytics row: 7-Day Chart + File Category Breakdown
+        analytics = tk.Frame(b, bg=C["bg"])
+        analytics.grid(row=3, column=0, sticky="ew", pady=(2, 8))
+        analytics.grid_columnconfigure(0, weight=1)
+        analytics.grid_columnconfigure(1, weight=1)
+
+        trend_card = tk.Frame(analytics, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        trend_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        trend_card.grid_columnconfigure(0, weight=1)
+        trend_hdr = tk.Frame(trend_card, bg=C["card"])
+        trend_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        tk.Label(trend_hdr, text="7-DAY UPLOAD ACTIVITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        series = self.stats.daily_series(7)
+        week_total = sum(d["uploaded"] for d in series)
+        tk.Label(trend_hdr, text=f"{week_total:,} files (7d)", font=("Consolas", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right")
+        self.daily_chart = DailyTrendChart(trend_card, C, series, height=150)
+        self.daily_chart.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 12))
+
+        cat_card = tk.Frame(analytics, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        cat_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        cat_card.grid_columnconfigure(0, weight=1)
+        tk.Label(cat_card, text="STORAGE BY FILE CATEGORY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 8))
+        cats = self.stats.category_breakdown()
+        if not cats:
+            tk.Label(
+                cat_card,
+                text="Category breakdown will appear here as new files finish uploading.",
+                font=("Segoe UI", 9),
+                bg=C["card"],
+                fg=C["sub"],
+                wraplength=300,
+                justify="left",
+            ).grid(row=1, column=0, sticky="w", padx=14, pady=(12, 24))
+        else:
+            palette = [C["accent"], C["accent2"], C["purple"], C["done"], C["warn"]]
+            for c_idx, cat_row in enumerate(cats[:6], start=1):
+                bar_color = palette[(c_idx - 1) % len(palette)]
+                row_f = tk.Frame(cat_card, bg=C["card"])
+                row_f.grid(row=c_idx, column=0, sticky="ew", padx=14, pady=3)
+                row_f.grid_columnconfigure(0, weight=1)
+                lbl_row = tk.Frame(row_f, bg=C["card"])
+                lbl_row.grid(row=0, column=0, sticky="ew")
+                tk.Label(lbl_row, text=cat_row["category"], font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+                tk.Label(
+                    lbl_row,
+                    text=f"{cat_row['uploaded']:,}  •  {format_bytes(cat_row['bytes'])} ({cat_row['share'] * 100:.0f}%)",
+                    font=("Consolas", 8),
+                    bg=C["card"],
+                    fg=C["sub"],
+                ).pack(side="right")
+                meter = tk.Canvas(row_f, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
+                meter.grid(row=1, column=0, sticky="ew", pady=(2, 2))
+                meter.bind(
+                    "<Configure>",
+                    lambda e, m=meter, sh=cat_row["share"], clr=bar_color: (
+                        m.delete("all"),
+                        m.create_rectangle(0, 0, max(4, int(e.width * sh)), e.height, fill=clr, outline=""),
+                    ),
+                )
+            tk.Frame(cat_card, bg=C["card"], height=8).grid(row=len(cats[:6]) + 1, column=0)
+
+        foot = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        foot.grid(row=4, column=0, sticky="ew", pady=(2, 12))
         tk.Label(
             foot,
             text=f"Session started: {session.get('start_time', '—')}    •    Average speed: {self.v_avg_speed.get()}    •    Peak speed: {self.v_peak_speed.get()}",
@@ -3400,11 +3754,10 @@ class App(tk.Tk):
         tok_row = tk.Frame(tg, bg=C["card"])
         tok_row.grid(row=3, column=0, sticky="ew", padx=14)
         tok_row.grid_columnconfigure(0, weight=1)
-        self._settings_tok_entry = tk.Entry(
+        self._settings_tok_entry = self._style_entry(tk.Entry(
             tok_row, textvariable=self.v_token, font=("Consolas", 10), bg=C["inp"], fg=C["text"],
             relief="flat", insertbackground=C["text"], show="" if self.v_show_token.get() else "•",
-            highlightbackground=C["border"], highlightthickness=1,
-        )
+        ))
         self._settings_tok_entry.grid(row=0, column=0, sticky="ew", ipady=7)
         self._big_btn(tok_row, "👁 Show" if not self.v_show_token.get() else "🙈 Hide", self._toggle_token_visibility, bg=C["tag"], fg=C["text"], padx=10, pady=6, font=("Segoe UI", 8)).grid(row=0, column=1, padx=(6, 0))
 
@@ -3467,9 +3820,9 @@ class App(tk.Tk):
         qh_row = tk.Frame(qh, bg=C["card"])
         qh_row.grid(row=2, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
         tk.Label(qh_row, text="Start (HH:MM):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
-        tk.Entry(qh_row, textvariable=self.v_quiet_start, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 16), ipady=4)
+        self._style_entry(tk.Entry(qh_row, textvariable=self.v_quiet_start, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8)).pack(side="left", padx=(6, 16), ipady=4)
         tk.Label(qh_row, text="End (HH:MM):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
-        tk.Entry(qh_row, textvariable=self.v_quiet_end, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8, highlightbackground=C["border"], highlightthickness=1).pack(side="left", padx=(6, 12), ipady=4)
+        self._style_entry(tk.Entry(qh_row, textvariable=self.v_quiet_end, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8)).pack(side="left", padx=(6, 12), ipady=4)
         tk.Label(qh_row, text="Supports overnight ranges like 22:00 → 07:00", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
         # 5. Reliability Card
@@ -3486,13 +3839,25 @@ class App(tk.Tk):
             self._style_entry(tk.Entry(backup, textvariable=var, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=11)).grid(row=2, column=col, sticky="w", padx=14, pady=(2, 10), ipady=4)
         tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         rescan_row = tk.Frame(backup, bg=C["card"])
-        rescan_row.grid(row=4, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        rescan_row.grid(row=4, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
         tk.Label(rescan_row, text="Periodic auto-rescan (catch missed files):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         rescan_choices = [lbl for lbl, _ in AUTO_RESCAN_CHOICES]
         rescan_menu = tk.OptionMenu(rescan_row, self.v_auto_rescan_label, *rescan_choices, command=lambda _v: self._apply_s())
         self._style_option_menu(rescan_menu)
         rescan_menu.pack(side="left", padx=(10, 8))
         tk.Label(rescan_row, text="Background os.scandir() check for USB / offline drops", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
+        tk.Checkbutton(
+            backup,
+            text="  🔍  Scan watched folders automatically when backup starts (catch missed files)",
+            variable=self.v_scan_on_startup,
+            command=self._apply_s,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
 
         # 6. System Options
         opts = [
@@ -3669,6 +4034,8 @@ class App(tk.Tk):
         if "quiet_hours_end" in cfg: self.v_quiet_end.set(str(cfg["quiet_hours_end"]))
         if "auto_rescan_minutes" in cfg:
             self.v_auto_rescan_label.set(format_rescan_interval(parse_rescan_interval(cfg["auto_rescan_minutes"])))
+        if "scan_on_startup" in cfg:
+            self.v_scan_on_startup.set(bool(cfg["scan_on_startup"]))
 
     # ── Backup engine & filtering helpers ─────────────────────────────────────
 
@@ -3835,10 +4202,10 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
 
-    def _on_queue_item(self, path, destination, status, progress=0.0, retries=0):
-        self._post_ui(self._queue_item_ui, path, destination, status, progress, retries)
+    def _on_queue_item(self, path, destination, status, progress=0.0, retries=0, detail=""):
+        self._post_ui(self._queue_item_ui, path, destination, status, progress, retries, detail)
 
-    def _queue_item_ui(self, path, destination, status, progress=0.0, retries=0):
+    def _queue_item_ui(self, path, destination, status, progress=0.0, retries=0, detail=""):
         key = self._queue_key(path, destination)
         old = self.queue_items.get(key, {})
         size = old.get("size", 0)
@@ -3847,6 +4214,7 @@ class App(tk.Tk):
                 size = os.path.getsize(path)
             except OSError:
                 size = 0
+        detail_text = str(detail or "").strip() or old.get("detail", "")
         item = {
             "path": path,
             "destination": destination,
@@ -3855,6 +4223,8 @@ class App(tk.Tk):
             "retries": retries,
             "size": size,
             "source": str(Path(path).parent),
+            "detail": detail_text,
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
         }
         self.queue_items[key] = item
         is_new = key not in self.queue_order
@@ -3878,14 +4248,15 @@ class App(tk.Tk):
             self.v_eta.set(estimate_eta(rem, self._last_bps))
         elif status == "Completed":
             if old.get("status") != "Completed":
-                self.stats.record_upload(item["size"])
+                self.stats.record_upload(item["size"], filename=path)
             if self.v_current.get() == os.path.basename(path):
                 self._update_progress_bars(1.0)
                 self.v_eta.set("")
         elif status == "Error":
             self.v_health.set("Attention")
 
-        pending = sum(1 for x in self.queue_items.values() if x.get("status") in {"Waiting", "Uploading", "Retrying", "Paused"})
+        q_sum = summarize_queue_items(self.queue_items)
+        pending = q_sum["pending"]
         self.v_queue.set(str(pending))
         self.v_queue_badge.set(str(pending) if pending > 0 else "")
         if pending == 0 and status in {"Completed", "Error", "Duplicate", "Skipped", "Removed"}:
@@ -3897,11 +4268,11 @@ class App(tk.Tk):
         self.v_today_data.set(format_bytes(snap["data"].get("today", {}).get("bytes", 0)))
         self.v_summary.set(f"Queue: {pending}  •  Speed: {self.v_speed.get()}  •  Health: {self.v_health.get()}")
 
-        # Incremental Treeview update (respecting active search/status filters)
+        # Incremental Treeview update (respecting active search/status filters & sorting)
         tree = getattr(self, "queue_tree", None)
         try:
             if tree and tree.winfo_exists():
-                has_filter = bool(self._queue_search.get().strip()) or self._queue_status_filter.get() != "All"
+                has_filter = bool(self._queue_search.get().strip()) or self._queue_status_filter.get() != "All" or bool(self._queue_sort_col)
                 pct = "—" if progress is None else f"{progress * 100:.0f}%"
                 vals = (os.path.basename(path), format_bytes(size), item["source"], destination, status, pct, retries)
                 if trimmed or has_filter:
@@ -3909,11 +4280,29 @@ class App(tk.Tk):
                 elif tree.exists(key):
                     idx = tree.index(key)
                     tree.item(key, values=vals, tags=self._queue_row_tags(status, idx))
+                    if key in tree.selection():
+                        self._on_queue_select()
                 else:
                     idx = len(tree.get_children())
                     tree.insert("", "end", iid=key, values=vals, tags=self._queue_row_tags(status, idx))
         except tk.TclError:
             pass
+        self._refresh_queue_summary()
+
+    def _refresh_queue_summary(self, shown_count: int | None = None):
+        q_sum = summarize_queue_items(self.queue_items)
+        tree = getattr(self, "queue_tree", None)
+        if shown_count is None:
+            try:
+                shown_count = len(tree.get_children()) if (tree and tree.winfo_exists()) else q_sum["total"]
+            except tk.TclError:
+                shown_count = q_sum["total"]
+        parts = [f"Showing {shown_count}/{q_sum['total']}"]
+        if q_sum["pending"]:
+            parts.append(f"{q_sum['pending']} pending ({format_bytes(q_sum['pending_bytes'])})")
+        if q_sum["errors"]:
+            parts.append(f"{q_sum['errors']} failed")
+        self._queue_summary_var.set("  •  ".join(parts))
 
     def _configure_queue_tags(self):
         tree = getattr(self, "queue_tree", None)
@@ -3966,6 +4355,7 @@ class App(tk.Tk):
         menu.add_command(label="📂  Open Containing Folder", command=self._open_selected_queue_folder)
         menu.add_command(label="🔄  Retry Selected Failed", command=self._retry_selected)
         menu.add_command(label="📋  Copy File Path", command=self._copy_selected_queue_path)
+        menu.add_command(label="🚫  Ignore File / Extension Pattern", command=self._ignore_selected_queue_pattern)
         menu.add_separator()
         menu.add_command(label="🗑  Remove from Queue", command=self._remove_selected)
         try:
@@ -3994,6 +4384,25 @@ class App(tk.Tk):
             self.clipboard_append(item["path"])
             self.update_idletasks()
 
+    def _ignore_selected_queue_pattern(self):
+        tree = getattr(self, "queue_tree", None)
+        if not tree or not tree.selection():
+            return
+        item = self.queue_items.get(tree.selection()[0])
+        if not item or not item.get("path"):
+            return
+        name = os.path.basename(item["path"])
+        ext = Path(name).suffix.lower()
+        pattern = f"*{ext}" if ext else name
+        existing = parse_ignore_patterns(self.v_ignore_patterns.get())
+        if pattern not in existing:
+            existing.append(pattern)
+            self.v_ignore_patterns.set(", ".join(existing))
+            self._save()
+            self._log(f"🚫  Added '{pattern}' to custom ignore patterns.", "warn")
+        else:
+            self._log(f"ℹ️  Pattern '{pattern}' is already ignored.", "sub")
+
     def _repopulate_queue(self):
         tree = getattr(self, "queue_tree", None)
         try:
@@ -4008,7 +4417,8 @@ class App(tk.Tk):
             query=self._queue_search.get(),
             status_filter=self._queue_status_filter.get(),
         )
-        for idx, (key, item) in enumerate(filtered):
+        ordered = sort_queue_items(filtered, self._queue_sort_col, self._queue_sort_desc)
+        for idx, (key, item) in enumerate(ordered):
             pct = "—" if item["progress"] is None else f"{item['progress'] * 100:.0f}%"
             tree.insert(
                 "", "end", iid=key,
@@ -4023,6 +4433,7 @@ class App(tk.Tk):
                 ),
                 tags=self._queue_row_tags(item.get("status", "Waiting"), idx),
             )
+        self._refresh_queue_summary(len(ordered))
 
     def _retry_all_failed(self):
         retried = 0
@@ -4203,6 +4614,10 @@ class App(tk.Tk):
         )
         self._refresh_action_buttons()
         self._refresh_status_colors()
+        if self.v_scan_on_startup.get():
+            active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
+            if active_folders:
+                self._scan_folders_async(active_folders, label="startup scan", silent_empty=True)
 
     def _stop_backup(self):
         self.cancel_event.set()
@@ -4235,6 +4650,10 @@ class App(tk.Tk):
         self._notify("Backup stopped", "TelegramBackup has stopped watching.")
         self._refresh_action_buttons()
         self._refresh_status_colors()
+        if self.v_scan_on_startup.get():
+            active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
+            if active_folders:
+                self._scan_folders_async(active_folders, label="startup scan", silent_empty=True)
 
     def _refresh_action_buttons(self):
         C = self.C
@@ -4791,6 +5210,7 @@ class App(tk.Tk):
             "quiet_hours_start": self.v_quiet_start.get().strip() or "22:00",
             "quiet_hours_end": self.v_quiet_end.get().strip() or "07:00",
             "auto_rescan_minutes": parse_rescan_interval(self.v_auto_rescan_label.get()),
+            "scan_on_startup": self.v_scan_on_startup.get(),
         }
 
     def _save(self):
