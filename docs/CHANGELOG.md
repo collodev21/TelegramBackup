@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.4] — 2026-12-15
+
+### Added
+- **Directory-Pruning Ignore Presets & Fast Traversal**: One-click ignore presets (`Dev Artifacts`, `Logs & Temp`, `System Cache`) in File Filters (`IGNORE_PRESETS`, `merge_ignore_patterns`), plus directory-level pruning (`FileFilter.should_descend`, `skip_dir_cb` in `iter_files_scandir` / `count_files`) so folders like `node_modules`, `.git`, `__pycache__`, and `.venv` are skipped immediately during background scans and dry-run previews.
+- **Selective Backup History Inspector & Queue CSV Export**: Searchable **Inspect / Forget Files…** dialog in Settings (`load_history_records`, `parse_history_record`, `remove_history_keys`) to inspect Telegram and Google Drive backup records and selectively forget individual files without wiping all history, plus one-click **Export CSV** in Activity & Queue (`export_queue_csv`).
+
+### UI Polish
+- **Dynamic Hero Card, Quick Policy Strip & Live Queue Pill Counters**: Dashboard Hero card and header summary badge dynamically adapt border color to engine state (`Watching`, `Paused` / `Quiet Hours`, `Offline`, `Stopped`); new Dashboard policy strip lets users cycle speed limits in one click; Activity & Queue filter pills show live counts (`All (N)`, `Active (N)`, `Completed (N)`, `Errors (N)`, `Skipped (N)`) with `Ctrl+F` search focus.
+- **Interactive 7-Day Chart Hover Inspection**: Hovering over any bar in Statistics → `DailyTrendChart` highlights the bar and displays the day's exact date, file count, transferred bytes, and errors across both Dark and Light themes.
+
+### Fixed
+- Stopping backup no longer triggers a redundant `scan_on_startup` background pass, and `ScrollableFrame` cleanly unbinds mousewheel hooks on destruction.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.3] — 2026-12-14
 
 ### Added

@@ -20,6 +20,7 @@ from drive_backup import (
 )
 from telegram import InputFile
 from telegram_backup_v3 import (
+    IGNORE_PRESETS,
     VERSION,
     FileFilter,
     FolderWatcher,
@@ -31,7 +32,9 @@ from telegram_backup_v3 import (
     count_files,
     estimate_eta,
     export_config_file,
+    export_queue_csv,
     export_stats_csv,
+    extract_prunable_dir_names,
     fhash,
     filter_queue_items,
     format_limit,
@@ -39,10 +42,14 @@ from telegram_backup_v3 import (
     import_config_file,
     is_in_quiet_hours,
     iter_files_scandir,
+    load_history_records,
     matches_ignore_patterns,
+    merge_ignore_patterns,
+    parse_history_record,
     parse_limit,
     parse_rescan_interval,
     preview_backup_scan,
+    remove_history_keys,
     should_run_auto_rescan,
     sort_queue_items,
     summarize_queue_items,
@@ -291,7 +298,7 @@ def test_v51_eta_queue_filter_and_history_reset():
 
 
 def test_v52_dry_run_preview_filter_explain_and_auto_rescan():
-    assert VERSION == "v5.3"
+    assert VERSION.startswith("v5.")
 
     # FileFilter.explain
     ff = FileFilter(
@@ -367,7 +374,7 @@ def test_v52_dry_run_preview_filter_explain_and_auto_rescan():
 
 
 def test_v53_category_analytics_queue_sort_and_diagnostics():
-    assert VERSION == "v5.3"
+    assert VERSION.startswith("v5.")
 
     # File category classification
     assert classify_file_category("Q4_Report.PDF") == "Documents"
@@ -468,6 +475,110 @@ def test_v53_category_analytics_queue_sort_and_diagnostics():
         assert six_arg_calls == [("Waiting", "Queued for Google Drive")]
 
 
+def test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv():
+    assert VERSION == "v5.4"
+
+    # Merge ignore presets without case-insensitive duplicates
+    merged = merge_ignore_patterns("*.log, node_modules/*", IGNORE_PRESETS["Dev Artifacts"])
+    assert merged.count("*.log") == 1
+    assert merged.count("node_modules/*") == 1
+    assert ".git/*" in merged
+    assert "__pycache__/*" in merged
+
+    prunable = extract_prunable_dir_names(["node_modules/*", "*/.git/*", "src/build/*", "*.log"])
+    assert "node_modules" in prunable
+    assert ".git" in prunable
+    assert "build" not in prunable
+
+    # Directory pruning during os.scandir(), count_files(), and preview_backup_scan()
+    ff = FileFilter(exts=[], smart_ignore=True, ignore_patterns=IGNORE_PRESETS["Dev Artifacts"])
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "project"
+        (root / "src").mkdir(parents=True)
+        (root / "node_modules" / "pkg").mkdir(parents=True)
+        (root / ".git" / "objects").mkdir(parents=True)
+        (root / "src" / "app.py").write_text("print('ok')", encoding="utf-8")
+        (root / "node_modules" / "pkg" / "index.js").write_text("module.exports={}", encoding="utf-8")
+        (root / ".git" / "objects" / "abc").write_bytes(b"1234")
+
+        assert not ff.should_descend(str(root / "node_modules"))
+        assert not ff.should_descend(str(root / ".git"))
+        assert ff.should_descend(str(root / "src"))
+
+        found = list(iter_files_scandir(str(root), recursive=True, skip_dir_cb=lambda d: not ff.should_descend(d)))
+        assert found == [str(root / "src" / "app.py")]
+        assert count_files(str(root), recursive=True, skip_dir_cb=lambda d: not ff.should_descend(d)) == 1
+
+        preview = preview_backup_scan([str(root)], ff, recursive=True, tg_enabled=True, drive_enabled=False)
+        assert preview["pruned_dirs"] >= 2
+        assert preview["total_files"] == 1
+        assert preview["eligible_files"] == 1
+
+        # Selective History Inspector & HistoryStore.remove_keys (backward-compatible format)
+        tg_hist_file = Path(tmp) / ".tgbackup_v3_history.json"
+        gd_hist_file = Path(tmp) / ".tgbackup_v3_drive_history.json"
+        k1 = r"C:\Work\report.pdf::abcdef123456"
+        k2 = r"C:\Work\notes.txt::999999aaaaaa"
+        g1 = r"C:\Work\video.mp4::1734200000.0::2048"
+        tg_hist_file.write_text(json.dumps([k1, k2]), encoding="utf-8")
+        gd_hist_file.write_text(json.dumps([g1]), encoding="utf-8")
+
+        parsed_tg = parse_history_record(k1, "Telegram")
+        assert parsed_tg["path"] == r"C:\Work\report.pdf"
+        assert parsed_tg["name"] == "report.pdf"
+        assert "MD5 abcdef1234" in parsed_tg["meta"]
+
+        parsed_gd = parse_history_record(g1, "Google Drive")
+        assert parsed_gd["path"] == r"C:\Work\video.mp4"
+        assert "2.0 KB" in parsed_gd["meta"]
+
+        records = load_history_records(str(tg_hist_file), str(gd_hist_file))
+        assert len(records) == 3
+
+        assert remove_history_keys(str(tg_hist_file), {k1}) == 1
+        assert json.loads(tg_hist_file.read_text(encoding="utf-8")) == [k2]
+
+        hs = HistoryStore(str(tg_hist_file), debounce_seconds=60.0)
+        assert k2 in hs
+        assert hs.remove_keys({k2}) == 1
+        assert k2 not in hs
+        assert json.loads(tg_hist_file.read_text(encoding="utf-8")) == []
+
+        # Queue CSV export
+        q_items = {
+            "Telegram::C:/a/report.pdf": {
+                "path": "C:/a/report.pdf",
+                "size": 1024,
+                "source": "C:/a",
+                "destination": "Telegram",
+                "status": "Completed",
+                "progress": 1.0,
+                "retries": 0,
+                "updated_at": "18:00:01",
+                "detail": "Uploaded to Telegram",
+            },
+            "Google Drive::C:/a/fail.zip": {
+                "path": "C:/a/fail.zip",
+                "size": 2048,
+                "source": "C:/a",
+                "destination": "Google Drive",
+                "status": "Error",
+                "progress": 0.0,
+                "retries": 4,
+                "updated_at": "18:00:05",
+                "detail": "Timeout",
+            },
+        }
+        q_csv = Path(tmp) / "queue.csv"
+        exported = export_queue_csv(q_items, list(q_items.keys()), str(q_csv))
+        assert exported == 2
+        with open(q_csv, encoding="utf-8") as handle:
+            rows = list(csv.reader(handle))
+        assert len(rows) == 3
+        assert rows[1][0] == "report.pdf" and rows[1][6] == "Completed"
+        assert rows[2][0] == "fail.zip" and rows[2][10] == "Timeout"
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -477,4 +588,5 @@ if __name__ == "__main__":
     test_v51_eta_queue_filter_and_history_reset()
     test_v52_dry_run_preview_filter_explain_and_auto_rescan()
     test_v53_category_analytics_queue_sort_and_diagnostics()
+    test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv()
     print("core tests passed")
