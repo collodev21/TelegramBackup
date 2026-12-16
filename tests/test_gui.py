@@ -34,16 +34,39 @@ def _exercise_dashboard():
         assert hasattr(app, "_dash_status_card") and app._dash_status_card.winfo_exists()
         app._cycle_quick_speed()
         assert app.v_limit_label.get() == "512 KB/s"
-        # Exercise File Filters Quick Ignore Presets + Live Filter Rule Tester
+        # Exercise File Filters Quick Ignore Presets + Custom Extensions + Live Filter Rule Tester
         app._switch_tab("filetypes")
         app._add_ignore_preset("Dev Artifacts")
+        app.v_all_files.set(False)
+        app._tog_dash()
+        app.v_custom_exts.set(".md, .psd")
+        app.update_idletasks()
+        assert ".md" in app._get_exts() and ".psd" in app._get_exts()
+        app._filter_test_input.set("readme.md")
+        app.update_idletasks()
+        assert "Included" in app._filter_test_result_lbl.cget("text")
+        app.v_all_files.set(True)
+        app._tog_dash()
         app._filter_test_input.set("node_modules/pkg/index.js")
         app.update_idletasks()
         assert "Excluded" in app._filter_test_result_lbl.cget("text")
         app._filter_test_input.set("~$draft.docx")
         app.update_idletasks()
         assert "Excluded" in app._filter_test_result_lbl.cget("text")
-        # Exercise Queue status tagging, pill counts, sorting, diagnostics & filtering on activity tab
+        # Exercise Backup Sources folder coverage bars
+        with tempfile.TemporaryDirectory() as folder_tmp:
+            app.watch_folders = [folder_tmp]
+            app.folder_counts[folder_tmp] = 4
+            app.folder_coverage[folder_tmp] = {
+                "total_files": 4, "eligible_files": 4, "backed_up_files": 3,
+                "pending_files": 1, "pending_bytes": 1024, "coverage_pct": 75.0,
+            }
+            app._switch_tab("folders")
+            app.update_idletasks()
+            app.watch_folders = []
+            app.folder_counts.clear()
+            app.folder_coverage.clear()
+        # Exercise Queue status tagging, pill counts, destination filter, empty-state overlay & sorting
         app._switch_tab("activity")
         app._queue_item_ui("C:/tmp/sample.pdf", "Telegram", "Uploading", 0.5, 0, "Uploading (50%)")
         app._queue_item_ui("C:/tmp/fail.zip", "Google Drive", "Error", 0.0, 2, "Network timeout")
@@ -55,6 +78,23 @@ def _exercise_dashboard():
         assert "Showing 3/3" in app._queue_summary_var.get()
         assert app._queue_filter_btns["All"].cget("text") == "All (3)"
         assert app._queue_filter_btns["Errors"].cget("text") == "Errors (1)"
+        # Destination filter + empty-state overlay + reset filters
+        app._queue_dest_filter.set("Google Drive")
+        app._repopulate_queue()
+        app.update_idletasks()
+        assert app.queue_tree.get_children() == ("Google Drive::C:/tmp/fail.zip",)
+        app._queue_search.set("nonexistent_xyz_file")
+        app.update_idletasks()
+        assert len(app.queue_tree.get_children()) == 0
+        assert bool(app._queue_empty_overlay.place_info())
+        app._reset_queue_filters()
+        app.update_idletasks()
+        assert len(app.queue_tree.get_children()) == 3
+        assert not app._queue_empty_overlay.place_info()
+        # Config round-trip & backward compatibility check
+        exported = app._collect_config_dict()
+        assert "custom_extensions" in exported
+        app._apply_config_dict({"theme": "dark"})  # legacy payload without custom_extensions
         # Exercise Ctrl+F search focus helper
         app._focus_queue_search()
         assert hasattr(app, "_queue_search_entry") and app._queue_search_entry.winfo_exists()

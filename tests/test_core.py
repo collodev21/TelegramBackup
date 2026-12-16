@@ -29,11 +29,13 @@ from telegram_backup_v3 import (
     build_telegram_caption,
     classify_file_category,
     clear_upload_history,
+    compute_folder_coverage,
     count_files,
     estimate_eta,
     export_config_file,
     export_queue_csv,
     export_stats_csv,
+    extract_history_paths,
     extract_prunable_dir_names,
     fhash,
     filter_queue_items,
@@ -45,6 +47,7 @@ from telegram_backup_v3 import (
     load_history_records,
     matches_ignore_patterns,
     merge_ignore_patterns,
+    parse_extensions,
     parse_history_record,
     parse_limit,
     parse_rescan_interval,
@@ -476,7 +479,7 @@ def test_v53_category_analytics_queue_sort_and_diagnostics():
 
 
 def test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv():
-    assert VERSION == "v5.4"
+    assert VERSION.startswith("v5.")
 
     # Merge ignore presets without case-insensitive duplicates
     merged = merge_ignore_patterns("*.log, node_modules/*", IGNORE_PRESETS["Dev Artifacts"])
@@ -579,6 +582,94 @@ def test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv():
         assert rows[2][0] == "fail.zip" and rows[2][10] == "Timeout"
 
 
+def test_v55_custom_extensions_folder_coverage_and_dest_filter():
+    assert VERSION == "v5.5"
+
+    # Custom extension normalization
+    assert parse_extensions("md, .psd; *.yml  .MD") == [".md", ".psd", ".yml"]
+    assert parse_extensions([".epub", "heic", ""]) == [".epub", ".heic"]
+    assert parse_extensions("") == []
+
+    ff = FileFilter(
+        exts=parse_extensions("md, .psd"),
+        smart_ignore=True,
+        ignore_patterns=IGNORE_PRESETS["Dev Artifacts"],
+    )
+    assert ff.should_include_path("notes.md")[0]
+    assert ff.should_include_path("design.PSD")[0]
+    assert not ff.should_include_path("photo.jpg")[0]
+
+    # Fast path-index extraction & per-folder coverage telemetry
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "workspace"
+        (root / "sub").mkdir(parents=True)
+        (root / "node_modules" / "pkg").mkdir(parents=True)
+
+        backed = root / "readme.md"
+        backed.write_text("done", encoding="utf-8")
+        pending = root / "sub" / "draft.psd"
+        pending.write_bytes(b"123456")
+        ignored_ext = root / "photo.jpg"
+        ignored_ext.write_bytes(b"1234")
+        ignored_tmp = root / "temp.tmp"
+        ignored_tmp.write_bytes(b"1234")
+        pruned = root / "node_modules" / "pkg" / "doc.md"
+        pruned.write_text("skip", encoding="utf-8")
+
+        tg_hist = {f"{backed}::deadbeef"}
+        gd_hist = {f"{backed}::1734200000.0::4", f"{pending}::1734200000.0::6"}
+        tg_paths, gd_paths = extract_history_paths(tg_hist, gd_hist)
+
+        # Telegram-only coverage: backed is covered, pending is missing (1/2 = 50%)
+        cov_tg = compute_folder_coverage(
+            str(root), ff, recursive=True, tg_paths=tg_paths, gd_paths=gd_paths,
+            tg_enabled=True, drive_enabled=False,
+        )
+        assert cov_tg["total_files"] == 4
+        assert cov_tg["eligible_files"] == 2
+        assert cov_tg["backed_up_files"] == 1
+        assert cov_tg["pending_files"] == 1
+        assert cov_tg["pending_bytes"] == 6
+        assert abs(cov_tg["coverage_pct"] - 50.0) < 1e-6
+
+        # Drive-only coverage: both backed and pending are in gd_paths (2/2 = 100%)
+        cov_gd = compute_folder_coverage(
+            str(root), ff, recursive=True, tg_paths=tg_paths, gd_paths=gd_paths,
+            tg_enabled=False, drive_enabled=True,
+        )
+        assert cov_gd["eligible_files"] == 2
+        assert cov_gd["backed_up_files"] == 2
+        assert cov_gd["pending_files"] == 0
+        assert abs(cov_gd["coverage_pct"] - 100.0) < 1e-6
+
+        # Both destinations enabled: pending still missing from Telegram (1/2 = 50%)
+        cov_both = compute_folder_coverage(
+            str(root), ff, recursive=True, tg_paths=tg_paths, gd_paths=gd_paths,
+            tg_enabled=True, drive_enabled=True,
+        )
+        assert cov_both["backed_up_files"] == 1
+        assert cov_both["pending_files"] == 1
+
+    # Queue destination filtering (preserving backward compatibility)
+    q_items = {
+        "Telegram::C:/a/r.pdf": {"path": "C:/a/r.pdf", "source": "C:/a", "destination": "Telegram", "status": "Completed"},
+        "Google Drive::C:/a/r.pdf": {"path": "C:/a/r.pdf", "source": "C:/a", "destination": "Google Drive", "status": "Uploading"},
+        "Telegram::C:/b/e.txt": {"path": "C:/b/e.txt", "source": "C:/b", "destination": "Telegram", "status": "Error"},
+    }
+    order = list(q_items.keys())
+    assert len(filter_queue_items(q_items, order)) == 3
+    assert len(filter_queue_items(q_items, order, dest_filter="All Destinations")) == 3
+    assert [k for k, _ in filter_queue_items(q_items, order, dest_filter="Telegram")] == [
+        "Telegram::C:/a/r.pdf", "Telegram::C:/b/e.txt",
+    ]
+    assert [k for k, _ in filter_queue_items(q_items, order, dest_filter="Google Drive")] == [
+        "Google Drive::C:/a/r.pdf",
+    ]
+    assert [k for k, _ in filter_queue_items(q_items, order, status_filter="Errors", dest_filter="Telegram")] == [
+        "Telegram::C:/b/e.txt",
+    ]
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -589,4 +680,5 @@ if __name__ == "__main__":
     test_v52_dry_run_preview_filter_explain_and_auto_rescan()
     test_v53_category_analytics_queue_sort_and_diagnostics()
     test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv()
+    test_v55_custom_extensions_folder_coverage_and_dest_filter()
     print("core tests passed")

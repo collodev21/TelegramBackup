@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.5] — 2026-12-16
+
+### Added
+- **Custom Included Extensions (`custom_extensions`)**: Add specific extra extensions (e.g. `.md`, `.psd`, `.yml`, `.epub`, `.heic`) in File Filters when "Back up ALL file types" is unchecked, parsed via `parse_extensions`, saved backward-compatibly in `.tgbackup_v3_config.json`, and validated live in the Filter Rule Tester.
+- **Per-Folder Backup Coverage Telemetry**: Fast, non-blocking background coverage calculation (`extract_history_paths`, `compute_folder_coverage`) with directory pruning so **Backup Sources** shows per-folder backed-up counts, percentages, and visual coverage bars, and the **Dashboard** summarizes overall coverage.
+- **Activity Destination Filter & Forget-and-Reupload**: Filter the Activity & Queue table by destination (`All Destinations`, `Telegram`, `Google Drive`) via `filter_queue_items(..., dest_filter=...)`, plus a right-click **Forget & Re-Upload** action that clears only the selected file's history key off-thread and re-enqueues it.
+
+### UI Polish
+- **Framed Search Inputs & Queue Empty-State Card**: Replaced standalone entry + clear buttons with unified focus-reactive framed search inputs (`_make_search_box`) across Activity & Queue, Backup History Inspector, and Live Filter Rule Tester, plus a themed empty-state overlay in Activity & Queue with a one-click **Reset Filters** action.
+- **Seamless Sidebar Hover & Header Version Pill**: Sidebar navigation rows smoothly highlight the full row including indicator stripe on hover, paired with a crisp version badge pill in the brand header across Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.4] — 2026-12-15
 
 ### Added

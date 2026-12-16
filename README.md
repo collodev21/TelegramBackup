@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v5.4-00e5b0?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.5-00e5b0?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -44,6 +44,7 @@
 | 🔎 **Dry-Run Preview, Filter Tester & Auto-Rescan** | Non-destructive pre-backup scan summary, live Filter Rule Tester, configurable periodic auto-rescan (`Off`–`6 hours`), startup auto-scan, status-colored queue rows, sortable columns, and queue right-click actions |
 | 📈 **7-Day Analytics & Category Breakdown** | Visual 7-day upload bar chart with interactive day hover inspection, file-type category storage breakdown, interactive Dashboard stat shortcuts, and selected-item transfer diagnostics |
 | 🧹 **Ignore Presets & History Inspector** | One-click directory-pruning ignore presets (`Dev Artifacts`, `Logs & Temp`, `System Cache`), selective History Inspector to forget individual files without wiping history, queue CSV export, and one-click Dashboard speed/policy strip |
+| 🎯 **Custom Extensions & Folder Coverage** | Custom included extensions (`custom_extensions`) alongside category filters, per-folder live backup coverage bars, Activity destination filtering (`Telegram` / `Google Drive`), and right-click **Forget & Re-Upload** |
 | 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---
