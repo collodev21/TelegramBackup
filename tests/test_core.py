@@ -26,6 +26,7 @@ from telegram_backup_v3 import (
     FolderWatcher,
     HistoryStore,
     StatsManager,
+    annotate_history_existence,
     build_telegram_caption,
     classify_file_category,
     clear_upload_history,
@@ -38,7 +39,9 @@ from telegram_backup_v3 import (
     extract_history_paths,
     extract_prunable_dir_names,
     fhash,
+    filter_history_records,
     filter_queue_items,
+    find_missing_history_keys,
     format_limit,
     format_rescan_interval,
     import_config_file,
@@ -583,7 +586,7 @@ def test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv():
 
 
 def test_v55_custom_extensions_folder_coverage_and_dest_filter():
-    assert VERSION == "v5.5"
+    assert VERSION.startswith("v5.")
 
     # Custom extension normalization
     assert parse_extensions("md, .psd; *.yml  .MD") == [".md", ".psd", ".yml"]
@@ -670,6 +673,70 @@ def test_v55_custom_extensions_folder_coverage_and_dest_filter():
     ]
 
 
+def test_v56_destination_analytics_and_history_audit():
+    assert VERSION == "v5.6"
+
+    # Backward compatibility with legacy .tgbackup_v4_stats.json without by_destination
+    with tempfile.TemporaryDirectory() as tmp:
+        stats_path = os.path.join(tmp, ".tgbackup_v4_stats.json")
+        legacy_payload = {
+            "date": date.today().isoformat(),
+            "today": {"uploaded": 1, "bytes": 100, "errors": 0, "skipped": 0},
+            "all_time": {"uploaded": 5, "bytes": 500, "errors": 0, "skipped": 1},
+        }
+        Path(stats_path).write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+        sm = StatsManager(stats_path)
+        assert sm.destination_breakdown() == []
+        sm.record_upload(3000, filename="deck.pdf", destination="Google Drive")
+        sm.record_upload(1000, filename="note.txt", destination="Telegram")
+        sm.record_destination_error("Google Drive")
+        # record_destination_error must NOT double-count global today/all_time errors
+        assert sm.snapshot()["data"]["today"].get("errors", 0) == 0
+        sm.record_error(destination="Telegram")
+        assert sm.snapshot()["data"]["today"]["errors"] == 1
+        sm.flush()
+
+        # Reload from disk and verify destination breakdown persistence
+        sm2 = StatsManager(stats_path)
+        bd = sm2.destination_breakdown()
+        assert len(bd) == 2
+        assert bd[0]["destination"] == "Google Drive"
+        assert bd[0]["uploaded"] == 1 and bd[0]["bytes"] == 3000 and bd[0]["errors"] == 1
+        assert bd[1]["destination"] == "Telegram"
+        assert bd[1]["uploaded"] == 1 and bd[1]["bytes"] == 1000 and bd[1]["errors"] == 1
+        assert abs(bd[0]["share"] + bd[1]["share"] - 1.0) < 1e-6
+
+        # Stale history audit & missing-file pruning
+        keep_file = Path(tmp) / "present.pdf"
+        keep_file.write_bytes(b"keep")
+        gone_tg = Path(tmp) / "deleted_tg.txt"
+        gone_gd = Path(tmp) / "deleted_gd.zip"
+
+        tg_hist = Path(tmp) / ".tgbackup_v3_history.json"
+        gd_hist = Path(tmp) / ".tgbackup_v3_drive_history.json"
+        tg_keep_key = f"{keep_file}::1111"
+        tg_gone_key = f"{gone_tg}::2222"
+        gd_gone_key = f"{gone_gd}::1734200000.0::4096"
+        tg_hist.write_text(json.dumps([tg_keep_key, tg_gone_key]), encoding="utf-8")
+        gd_hist.write_text(json.dumps([gd_gone_key]), encoding="utf-8")
+
+        records = annotate_history_existence(load_history_records(str(tg_hist), str(gd_hist)))
+        assert len(records) == 3
+        only_missing = filter_history_records(records, dest_filter="Missing on disk")
+        assert len(only_missing) == 2
+        assert len(filter_history_records(records, query="present")) == 1
+
+        tg_missing, gd_missing = find_missing_history_keys(records)
+        assert tg_missing == {tg_gone_key}
+        assert gd_missing == {gd_gone_key}
+
+        assert remove_history_keys(str(tg_hist), tg_missing) == 1
+        assert remove_history_keys(str(gd_hist), gd_missing) == 1
+        assert json.loads(tg_hist.read_text(encoding="utf-8")) == [tg_keep_key]
+        assert json.loads(gd_hist.read_text(encoding="utf-8")) == []
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -681,4 +748,5 @@ if __name__ == "__main__":
     test_v53_category_analytics_queue_sort_and_diagnostics()
     test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv()
     test_v55_custom_extensions_folder_coverage_and_dest_filter()
+    test_v56_destination_analytics_and_history_audit()
     print("core tests passed")

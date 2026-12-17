@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.6] — 2026-12-17
+
+### Added
+- **Per-Destination Analytics & Transfer Reliability (`by_destination`)**: `StatsManager` now records per-destination uploaded counts, transferred bytes, and errors (`record_upload(..., destination=...)`, `record_destination_error`, `destination_breakdown`) in `.tgbackup_v4_stats.json` (100% backward compatible with legacy stats files), surfacing exact Telegram vs Google Drive metrics in **Destinations** cards and a new **Uploads by Destination & Transfer Reliability** panel in **Statistics**.
+- **Stale History Audit & One-Click Missing-File Pruner**: Added off-thread local-file existence checks (`annotate_history_existence`, `filter_history_records`, `find_missing_history_keys`) in the **Backup History Inspector** with a `Missing on disk` filter, `Local File` status column, and one-click **Prune Missing** action to clean orphaned history records without touching disk files.
+
+### UI Polish
+- **Non-Intrusive In-App Toast Notifications (`_show_toast`)**: Sleek floating bottom-right status pill banner across Dark and Light themes confirming actions like saving Settings/Filters, copying paths/logs, adding ignore presets, exporting CSVs, and switching themes without stealing focus.
+- **Interactive 7D / 14D Trend Toggle & Visual Card Upgrades**: Segmented `7D` / `14D` toggle in **Statistics** with collision-free `DailyTrendChart` axis labels, modern 3-metric Destination cards with status pills, and zebra-striped History Inspector rows highlighting missing-on-disk items.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.5] — 2026-12-16
 
 ### Added

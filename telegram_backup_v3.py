@@ -1,22 +1,23 @@
 """
-TelegramBackup v5.5
+TelegramBackup v5.6
 ===================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.5
+Version : 5.6
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.5 Highlights:
-  - Custom Included Extensions (custom_extensions) in File Filters so users can
-    add extra extensions (.md, .psd, .yml, .epub, etc.) alongside categories.
-  - Per-Folder Backup Coverage Telemetry & Visual Coverage Bars computed off the
-    main thread using fast path indexing and os.scandir() directory pruning.
-  - Activity & Queue Destination Filter (All / Telegram / Google Drive), right-click
-    Forget & Re-Upload action, interactive Queue Empty-State card, framed search
-    inputs, and seamless sidebar hover states across Dark & Light themes.
+v5.6 Highlights:
+  - Per-Destination Analytics & Health Telemetry (by_destination) in StatsManager,
+    Statistics, and Destinations cards showing exact Telegram vs Google Drive counts,
+    transferred volume, and success rate (100% backward compatible with v4 stats JSON).
+  - Stale History Audit & One-Click Missing-File Pruner in Backup History Inspector
+    (annotate_history_existence, find_missing_history_keys) to detect and clean up
+    orphaned records for files deleted or moved locally off the Tk main thread.
+  - Non-intrusive In-App Toast Notification banner (_show_toast), interactive 7D / 14D
+    DailyTrendChart toggle, and zebra-striped History Inspector with missing-file tags.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -92,7 +93,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.5"
+VERSION      = "v5.6"
 AUTHOR       = "Made by 3ala"
 
 IGNORE_PRESETS = {
@@ -875,6 +876,66 @@ def remove_history_keys(path: str, keys_to_remove: set[str] | list[str]) -> int:
     return removed
 
 
+def annotate_history_existence(records: list[dict]) -> list[dict]:
+    """Annotate history records with whether their local path still exists on disk."""
+    annotated = []
+    for rec in (records or []):
+        entry = dict(rec)
+        fpath = str(entry.get("path", "") or "")
+        exists = bool(fpath and os.path.exists(fpath))
+        entry["exists"] = exists
+        entry["status_label"] = "On disk" if exists else "Missing on disk"
+        annotated.append(entry)
+    return annotated
+
+
+def filter_history_records(
+    records: list[dict],
+    query: str = "",
+    dest_filter: str = "All",
+    only_missing: bool = False,
+) -> list[dict]:
+    """Filter history records by text query, destination, or missing-on-disk status."""
+    q = str(query or "").strip().lower()
+    d_flt = str(dest_filter or "All").strip()
+    missing_only = bool(only_missing) or d_flt == "Missing on disk"
+    result = []
+    for rec in (records or []):
+        if missing_only and rec.get("exists", True):
+            continue
+        if d_flt not in {"", "All", "Missing on disk"} and rec.get("destination") != d_flt:
+            continue
+        if q:
+            path_l = str(rec.get("path", "")).lower()
+            name_l = str(rec.get("name", "")).lower()
+            if q not in path_l and q not in name_l:
+                continue
+        result.append(rec)
+    return result
+
+
+def find_missing_history_keys(records: list[dict]) -> tuple[set[str], set[str]]:
+    """Return (telegram_missing_keys, drive_missing_keys) for records missing on disk."""
+    tg_missing: set[str] = set()
+    gd_missing: set[str] = set()
+    for rec in (records or []):
+        if "exists" in rec:
+            exists = bool(rec["exists"])
+        else:
+            fpath = str(rec.get("path", "") or "")
+            exists = bool(fpath and os.path.exists(fpath))
+        if exists:
+            continue
+        raw_key = rec.get("raw_key", "")
+        if not raw_key:
+            continue
+        if rec.get("destination") == "Google Drive":
+            gd_missing.add(raw_key)
+        else:
+            tg_missing.add(raw_key)
+    return tg_missing, gd_missing
+
+
 def export_queue_csv(queue_items: dict, queue_order: list[str], path: str) -> int:
     """Export Activity & Queue diagnostics to a CSV file and return row count."""
     keys = [k for k in (queue_order or []) if k in (queue_items or {})]
@@ -1228,6 +1289,7 @@ class StatsManager:
             "all_time": {},
             "daily_history": {},
             "by_category": {},
+            "by_destination": {},
         }
         try:
             with open(path, encoding="utf-8") as handle:
@@ -1240,6 +1302,8 @@ class StatsManager:
             self.data["daily_history"] = {}
         if not isinstance(self.data.get("by_category"), dict):
             self.data["by_category"] = {}
+        if not isinstance(self.data.get("by_destination"), dict):
+            self.data["by_destination"] = {}
         if self.data.get("date") != date.today().isoformat():
             prev_date = self.data.get("date")
             prev_today = self.data.get("today")
@@ -1253,6 +1317,7 @@ class StatsManager:
             "bytes": 0,
             "errors": 0,
             "skipped": 0,
+            "by_destination": {},
         }
 
     def _sync_daily_history_locked(self):
@@ -1269,7 +1334,7 @@ class StatsManager:
             for old_key in sorted(dh.keys())[:-self.HISTORY_DAYS_LIMIT]:
                 dh.pop(old_key, None)
 
-    def record_upload(self, size=0, filename: str | None = None):
+    def record_upload(self, size=0, filename: str | None = None, destination: str | None = None):
         with self.lock:
             self._rollover_day_locked()
             sz = int(size or 0)
@@ -1282,18 +1347,50 @@ class StatsManager:
                 cb = cats.setdefault(cat, {"uploaded": 0, "bytes": 0})
                 cb["uploaded"] = int(cb.get("uploaded", 0) or 0) + 1
                 cb["bytes"] = int(cb.get("bytes", 0) or 0) + sz
+            dest_name = str(destination or "").strip()
+            if dest_name:
+                dests = self.data.setdefault("by_destination", {})
+                db = dests.setdefault(dest_name, {"uploaded": 0, "bytes": 0, "errors": 0})
+                db["uploaded"] = int(db.get("uploaded", 0) or 0) + 1
+                db["bytes"] = int(db.get("bytes", 0) or 0) + sz
+                s_dests = self.session.setdefault("by_destination", {})
+                sb = s_dests.setdefault(dest_name, {"uploaded": 0, "bytes": 0, "errors": 0})
+                sb["uploaded"] = int(sb.get("uploaded", 0) or 0) + 1
+                sb["bytes"] = int(sb.get("bytes", 0) or 0) + sz
             self._sync_daily_history_locked()
             self.session["uploaded"] += 1
             self.session["bytes"] += sz
             self._flush_locked()
 
-    def record_error(self):
+    def record_error(self, destination: str | None = None):
         with self.lock:
             self._rollover_day_locked()
             for bucket in (self.data.setdefault("today", {}), self.data.setdefault("all_time", {})):
                 bucket["errors"] = bucket.get("errors", 0) + 1
+            dest_name = str(destination or "").strip()
+            if dest_name:
+                dests = self.data.setdefault("by_destination", {})
+                db = dests.setdefault(dest_name, {"uploaded": 0, "bytes": 0, "errors": 0})
+                db["errors"] = int(db.get("errors", 0) or 0) + 1
+                s_dests = self.session.setdefault("by_destination", {})
+                sb = s_dests.setdefault(dest_name, {"uploaded": 0, "bytes": 0, "errors": 0})
+                sb["errors"] = int(sb.get("errors", 0) or 0) + 1
             self._sync_daily_history_locked()
             self.session["errors"] += 1
+            self._flush_locked()
+
+    def record_destination_error(self, destination: str):
+        """Record a per-destination error without double-counting global totals."""
+        dest_name = str(destination or "").strip()
+        if not dest_name:
+            return
+        with self.lock:
+            dests = self.data.setdefault("by_destination", {})
+            db = dests.setdefault(dest_name, {"uploaded": 0, "bytes": 0, "errors": 0})
+            db["errors"] = int(db.get("errors", 0) or 0) + 1
+            s_dests = self.session.setdefault("by_destination", {})
+            sb = s_dests.setdefault(dest_name, {"uploaded": 0, "bytes": 0, "errors": 0})
+            sb["errors"] = int(sb.get("errors", 0) or 0) + 1
             self._flush_locked()
 
     def record_skip(self):
@@ -1363,6 +1460,32 @@ class StatsManager:
                     "share": max(0.0, min(1.0, share)),
                 })
             rows.sort(key=lambda r: (r["bytes"], r["uploaded"]), reverse=True)
+            return rows
+
+    def destination_breakdown(self) -> list[dict]:
+        """Return per-destination upload stats sorted by bytes then uploaded count."""
+        with self.lock:
+            dests = self.data.get("by_destination", {})
+            rows = []
+            total_bytes = sum(int(v.get("bytes", 0) or 0) for v in dests.values() if isinstance(v, dict))
+            total_count = sum(int(v.get("uploaded", 0) or 0) for v in dests.values() if isinstance(v, dict))
+            for dest, info in dests.items():
+                if not isinstance(info, dict):
+                    continue
+                cnt = int(info.get("uploaded", 0) or 0)
+                b_val = int(info.get("bytes", 0) or 0)
+                errs = int(info.get("errors", 0) or 0)
+                if cnt <= 0 and b_val <= 0 and errs <= 0:
+                    continue
+                share = (b_val / total_bytes) if total_bytes > 0 else (cnt / max(1, total_count))
+                rows.append({
+                    "destination": str(dest),
+                    "uploaded": cnt,
+                    "bytes": b_val,
+                    "errors": errs,
+                    "share": max(0.0, min(1.0, share)),
+                })
+            rows.sort(key=lambda r: (r["bytes"], r["uploaded"], r["destination"]), reverse=True)
             return rows
 
     def flush(self):
@@ -1921,8 +2044,9 @@ class DailyTrendChart(tk.Canvas):
             n = len(self.series)
             mx = max([int(d.get("uploaded", 0) or 0) for d in self.series] + [1])
             slot_w = plot_w / max(1, n)
-            bar_w = max(12, min(36, int(slot_w * 0.55)))
+            bar_w = max(8, min(36, int(slot_w * 0.55)))
             base_y = pad_top + plot_h
+            label_step = 1 if (n <= 7 or slot_w >= 44) else 2
 
             for idx, entry in enumerate(self.series):
                 val = int(entry.get("uploaded", 0) or 0)
@@ -1944,7 +2068,7 @@ class DailyTrendChart(tk.Canvas):
                 else:
                     fill_c = C["accent"] if (is_today and val > 0) else (C["accent2"] if val > 0 else C["border"])
                 self.create_rectangle(x0, y0, x1, base_y, fill=fill_c, outline=C["accent"] if is_hover else "", width=1 if is_hover else 0)
-                if val > 0:
+                if val > 0 and (slot_w >= 26 or is_hover or is_today):
                     self.create_text(
                         cx,
                         max(10, y0 - 8),
@@ -1952,13 +2076,14 @@ class DailyTrendChart(tk.Canvas):
                         fill=C["accent"] if (is_today or is_hover) else C["text"],
                         font=("Consolas", 8, "bold"),
                     )
-                self.create_text(
-                    cx,
-                    base_y + 12,
-                    text=str(entry.get("label", "")),
-                    fill=C["accent"] if (is_today or is_hover) else C["sub"],
-                    font=("Segoe UI", 8, "bold" if (is_today or is_hover) else "normal"),
-                )
+                if (idx % label_step == 0) or is_today or is_hover:
+                    self.create_text(
+                        cx,
+                        base_y + 12,
+                        text=str(entry.get("label", "")),
+                        fill=C["accent"] if (is_today or is_hover) else C["sub"],
+                        font=("Segoe UI", 8, "bold" if (is_today or is_hover) else "normal"),
+                    )
         except tk.TclError:
             pass
 
@@ -2171,6 +2296,9 @@ class App(tk.Tk):
         self._last_auto_rescan = time.monotonic()
         self._current_item_size = 0
         self._last_bps = 0.0
+        self._stats_days = 7
+        self._toast_frame = None
+        self._toast_after_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
 
@@ -2275,6 +2403,7 @@ class App(tk.Tk):
         self._apply_theme()
         self._save()
         self._rebuild()
+        self._show_toast(f"Switched to {self.theme_name.get().title()} theme", "info")
 
     def _bind_shortcuts(self):
         """App-wide keyboard shortcuts active on Dashboard views."""
@@ -2419,7 +2548,77 @@ class App(tk.Tk):
         ToolTip(widget, text, self.C)
         return widget
 
+    def _dismiss_toast(self):
+        if self._toast_after_id is not None:
+            try:
+                self.after_cancel(self._toast_after_id)
+            except tk.TclError:
+                pass
+            self._toast_after_id = None
+        frame = self._toast_frame
+        self._toast_frame = None
+        if frame is not None:
+            try:
+                if frame.winfo_exists():
+                    frame.destroy()
+            except tk.TclError:
+                pass
+
+    def _show_toast(self, message: str, kind: str = "info", duration_ms: int = 2800):
+        """Show a sleek, non-intrusive floating toast pill inside the content pane."""
+        try:
+            content = getattr(self, "content", None)
+            if not content or not content.winfo_exists():
+                return
+            self._dismiss_toast()
+            C = self.C
+            palette = {
+                "done": ("✅", C["done"]),
+                "info": ("ℹ️", C["accent2"]),
+                "warn": ("⚠️", C["warn"]),
+                "err": ("❌", C["err"]),
+            }
+            icon, accent_c = palette.get(kind, ("✨", C["accent"]))
+            toast = tk.Frame(
+                content,
+                bg=C["card2"],
+                highlightbackground=accent_c,
+                highlightthickness=1,
+            )
+            stripe = tk.Frame(toast, bg=accent_c, width=4)
+            stripe.pack(side="left", fill="y")
+            tk.Label(
+                toast,
+                text=f" {icon}  {message}",
+                font=("Segoe UI", 9, "bold"),
+                bg=C["card2"],
+                fg=C["text"],
+                padx=10,
+                pady=8,
+            ).pack(side="left")
+            close_lbl = tk.Label(
+                toast,
+                text="✕",
+                font=("Segoe UI", 8, "bold"),
+                bg=C["card2"],
+                fg=C["sub"],
+                padx=8,
+                cursor="hand2",
+            )
+            close_lbl.pack(side="right")
+            close_lbl.bind("<Button-1>", lambda _e: self._dismiss_toast())
+            close_lbl.bind("<Enter>", lambda _e: close_lbl.configure(fg=self.C["text"]))
+            close_lbl.bind("<Leave>", lambda _e: close_lbl.configure(fg=self.C["sub"]))
+            toast.place(relx=1.0, rely=1.0, x=-18, y=-16, anchor="se")
+            toast.lift()
+            self._toast_frame = toast
+            if duration_ms > 0:
+                self._toast_after_id = self.after(int(duration_ms), self._dismiss_toast)
+        except tk.TclError:
+            pass
+
     def _rebuild(self):
+        self._dismiss_toast()
         for w in self.winfo_children():
             w.destroy()
         self._build_layout()
@@ -3689,20 +3888,61 @@ class App(tk.Tk):
         holder = tk.Frame(outer, bg=C["bg"])
         holder.grid(row=1, column=0, sticky="ew")
         holder.grid_columnconfigure((0, 1), weight=1)
+        snap = self.stats.snapshot()
+        by_dest = snap["data"].get("by_destination", {})
         cards = [
-            ("📡  Telegram Backup", "telegram", self.v_telegram_enabled, C["accent"], "Bot API with persistent HTTPX pooling, live streaming progress, HTML-escaped captions, and 50 MB per-file limit."),
-            ("☁️  Google Drive Backup", "drive", self.v_drive_enabled, C["accent2"], "Local desktop OAuth with adaptive 4 MB unlimited resumable chunks and unlimited file sizes."),
+            (
+                "📡  Telegram Backup", "telegram", "Telegram", self.v_telegram_enabled, C["accent"],
+                "Bot API with persistent HTTPX pooling, live streaming progress, HTML-escaped captions, and 50 MB per-file limit.",
+                "50 MB / file • HTTPX pool",
+            ),
+            (
+                "☁️  Google Drive Backup", "drive", "Google Drive", self.v_drive_enabled, C["accent2"],
+                "Local desktop OAuth with adaptive 4 MB unlimited resumable chunks and unlimited file sizes.",
+                "Unlimited size • 4 MB chunks",
+            ),
         ]
-        for col, (title, which, var, color, desc) in enumerate(cards):
+        for col, (title, which, dest_key, var, color, desc, cap_txt) in enumerate(cards):
             card = tk.Frame(holder, bg=C["card"], highlightbackground=color if var.get() else C["border"], highlightthickness=1)
             card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0))
             card.grid_columnconfigure(0, weight=1)
-            tk.Label(card, text=title, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w", padx=16, pady=(16, 4))
+            top_hdr = tk.Frame(card, bg=C["card"])
+            top_hdr.grid(row=0, column=0, sticky="ew", padx=16, pady=(16, 4))
+            top_hdr.grid_columnconfigure(0, weight=1)
+            tk.Label(top_hdr, text=title, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
             configured = (which == "telegram" and bool(self.v_token.get().strip() and self.v_chat.get().strip())) or (which == "drive" and bool(self.v_drive_credentials.get().strip()))
             status = "Connected & Enabled" if (var.get() and configured) else ("Disabled" if not var.get() else "Credentials required")
-            tk.Label(card, text="●  " + status, font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["done"] if status.startswith("Connected") else C["warn"]).grid(row=1, column=0, sticky="w", padx=16)
+            st_clr = C["done"] if status.startswith("Connected") else (C["sub"] if status == "Disabled" else C["warn"])
+            tk.Label(
+                top_hdr,
+                text="●  " + status,
+                font=("Segoe UI", 8, "bold"),
+                bg=C["tag"],
+                fg=st_clr,
+                padx=10,
+                pady=3,
+            ).grid(row=0, column=1, sticky="e")
+
+            tk.Label(card, text=cap_txt, font=("Consolas", 8, "bold"), bg=C["card"], fg=color).grid(row=1, column=0, sticky="w", padx=16)
             tk.Label(card, text=desc, font=("Segoe UI", 9), wraplength=340, justify="left", bg=C["card"], fg=C["sub"]).grid(row=2, column=0, sticky="w", padx=16, pady=(8, 12))
-            tk.Label(card, text=f"Pending queue: {self._destination_queue(which)}    Total uploaded: {self.n_uploaded}", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=3, column=0, sticky="w", padx=16, pady=(0, 14))
+
+            dest_bucket = by_dest.get(dest_key, {}) if isinstance(by_dest, dict) else {}
+            dest_up = int(dest_bucket.get("uploaded", 0) or 0)
+            dest_bytes = int(dest_bucket.get("bytes", 0) or 0)
+            dest_pending = self._destination_queue(which)
+            metrics_row = tk.Frame(card, bg=C["card"])
+            metrics_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 14))
+            metrics_row.grid_columnconfigure((0, 1, 2), weight=1)
+            for m_col, (m_lbl, m_val, m_clr) in enumerate([
+                ("UPLOADED", f"{dest_up:,}", C["done"]),
+                ("DATA SENT", format_bytes(dest_bytes), color),
+                ("PENDING", f"{dest_pending:,}", C["warn"] if dest_pending else C["text"]),
+            ]):
+                m_box = tk.Frame(metrics_row, bg=C["card2"])
+                m_box.grid(row=0, column=m_col, sticky="ew", padx=(0 if m_col == 0 else 4, 0 if m_col == 2 else 4))
+                tk.Label(m_box, text=m_val, font=("Consolas", 12, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(6, 1))
+                tk.Label(m_box, text=m_lbl, font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 6))
+
             btn_row = tk.Frame(card, bg=C["card"])
             btn_row.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 16))
             self._big_btn(
@@ -3914,6 +4154,7 @@ class App(tk.Tk):
         self.v_ignore_patterns.set(", ".join(merged))
         self._update_filter_test()
         self._log(f"🛡️  Added '{preset_name}' ignore preset ({len(patterns)} rules). Click Save Filters to apply.", "accent2")
+        self._show_toast(f"Added '{preset_name}' preset — click Save Filters", "info")
 
     def _clear_ignore_patterns(self):
         self.v_ignore_patterns.set("")
@@ -3922,6 +4163,7 @@ class App(tk.Tk):
     def _apply_filters(self):
         self._save()
         self._log("🗂️  File filters & Smart Ignore saved.", "done")
+        self._show_toast("File filters saved", "done")
         if self.running:
             self._restart_backup()
 
@@ -4202,16 +4444,21 @@ class App(tk.Tk):
         trend_card.grid_columnconfigure(0, weight=1)
         trend_hdr = tk.Frame(trend_card, bg=C["card"])
         trend_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
-        tk.Label(trend_hdr, text="7-DAY UPLOAD ACTIVITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
-        series = self.stats.daily_series(7)
-        week_total = sum(d["uploaded"] for d in series)
-        week_default_txt = f"{week_total:,} files (7d)"
-        trend_info_var = tk.StringVar(value=week_default_txt)
+        tk.Label(trend_hdr, text="UPLOAD ACTIVITY TREND", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+
+        days_count = self._stats_days if getattr(self, "_stats_days", 7) in (7, 14) else 7
+        series = self.stats.daily_series(days_count)
+        trend_state = {"days": days_count, "default": f"{sum(d['uploaded'] for d in series):,} files ({days_count}d)"}
+        trend_info_var = tk.StringVar(value=trend_state["default"])
+
+        days_seg = tk.Frame(trend_hdr, bg=C["card"])
+        days_seg.pack(side="right", padx=(8, 0))
+        self._stats_day_btns = {}
         tk.Label(trend_hdr, textvariable=trend_info_var, font=("Consolas", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right")
 
         def _on_trend_hover(entry):
             if entry is None:
-                trend_info_var.set(week_default_txt)
+                trend_info_var.set(trend_state["default"])
             else:
                 trend_info_var.set(
                     f"{entry.get('date', '')}: {entry.get('uploaded', 0):,} files • "
@@ -4220,6 +4467,43 @@ class App(tk.Tk):
 
         self.daily_chart = DailyTrendChart(trend_card, C, series, on_hover=_on_trend_hover, height=150)
         self.daily_chart.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 12))
+
+        def _set_trend_days(n_days: int):
+            self._stats_days = n_days
+            new_series = self.stats.daily_series(n_days)
+            trend_state["days"] = n_days
+            trend_state["default"] = f"{sum(d['uploaded'] for d in new_series):,} files ({n_days}d)"
+            trend_info_var.set(trend_state["default"])
+            self.daily_chart.set_series(new_series)
+            for d_opt, btn in self._stats_day_btns.items():
+                try:
+                    if not btn.winfo_exists():
+                        continue
+                    act = d_opt == n_days
+                    bg = C["accent"] if act else C["tag"]
+                    fg = C["btn_fg_dark"] if act else C["sub"]
+                    btn.configure(bg=bg, fg=fg, font=("Segoe UI", 7, "bold" if act else "normal"))
+                    btn._base_bg = bg
+                    btn._hover_bg = C["accent_hover"] if act else C["hover"]
+                except tk.TclError:
+                    pass
+
+        self._set_stats_trend_days = _set_trend_days
+        for d_opt in (7, 14):
+            act = d_opt == days_count
+            dbtn = self._big_btn(
+                days_seg,
+                f"{d_opt}D",
+                lambda n=d_opt: _set_trend_days(n),
+                bg=C["accent"] if act else C["tag"],
+                fg=C["btn_fg_dark"] if act else C["sub"],
+                hover=C["accent_hover"] if act else C["hover"],
+                padx=7,
+                pady=2,
+                font=("Segoe UI", 7, "bold" if act else "normal"),
+            )
+            dbtn.pack(side="left", padx=(2, 0))
+            self._stats_day_btns[d_opt] = dbtn
 
         cat_card = tk.Frame(analytics, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         cat_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
@@ -4264,8 +4548,88 @@ class App(tk.Tk):
                 )
             tk.Frame(cat_card, bg=C["card"], height=8).grid(row=len(cats[:6]) + 1, column=0)
 
+        # 2-column Destination Split & Backup Health row
+        dest_health = tk.Frame(b, bg=C["bg"])
+        dest_health.grid(row=4, column=0, sticky="ew", pady=(0, 8))
+        dest_health.grid_columnconfigure(0, weight=1)
+        dest_health.grid_columnconfigure(1, weight=1)
+
+        dest_card = tk.Frame(dest_health, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        dest_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        dest_card.grid_columnconfigure(0, weight=1)
+        tk.Label(dest_card, text="UPLOADS BY DESTINATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 8))
+        dest_rows = self.stats.destination_breakdown()
+        if not dest_rows:
+            tk.Label(
+                dest_card,
+                text="Per-destination breakdown will populate as Telegram or Google Drive uploads complete.",
+                font=("Segoe UI", 9),
+                bg=C["card"],
+                fg=C["sub"],
+                wraplength=300,
+                justify="left",
+            ).grid(row=1, column=0, sticky="w", padx=14, pady=(8, 16))
+        else:
+            for d_idx, d_row in enumerate(dest_rows, start=1):
+                d_clr = C["accent"] if d_row["destination"] == "Telegram" else C["accent2"]
+                row_f = tk.Frame(dest_card, bg=C["card"])
+                row_f.grid(row=d_idx, column=0, sticky="ew", padx=14, pady=4)
+                row_f.grid_columnconfigure(0, weight=1)
+                lbl_row = tk.Frame(row_f, bg=C["card"])
+                lbl_row.grid(row=0, column=0, sticky="ew")
+                icon = "📡" if d_row["destination"] == "Telegram" else "☁️"
+                tk.Label(lbl_row, text=f"{icon}  {d_row['destination']}", font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+                err_note = f" • {d_row['errors']} err" if d_row.get("errors") else ""
+                tk.Label(
+                    lbl_row,
+                    text=f"{d_row['uploaded']:,}  •  {format_bytes(d_row['bytes'])} ({d_row['share'] * 100:.0f}%){err_note}",
+                    font=("Consolas", 8),
+                    bg=C["card"],
+                    fg=C["sub"],
+                ).pack(side="right")
+                meter = tk.Canvas(row_f, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
+                meter.grid(row=1, column=0, sticky="ew", pady=(3, 2))
+                meter.bind(
+                    "<Configure>",
+                    lambda e, m=meter, sh=d_row["share"], clr=d_clr: (
+                        m.delete("all"),
+                        m.create_rectangle(0, 0, max(4, int(e.width * sh)) if sh > 0 else 0, e.height, fill=clr, outline=""),
+                    ),
+                )
+            tk.Frame(dest_card, bg=C["card"], height=8).grid(row=len(dest_rows) + 1, column=0)
+
+        health_card = tk.Frame(dest_health, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        health_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        health_card.grid_columnconfigure((0, 1), weight=1)
+        tk.Label(health_card, text="TRANSFER RELIABILITY & HISTORY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8))
+        all_up = int(all_time.get("uploaded", 0) or 0)
+        all_err = int(all_time.get("errors", 0) or 0)
+        all_bytes = int(all_time.get("bytes", 0) or 0)
+        rate = (all_up / max(1, all_up + all_err)) * 100.0 if (all_up + all_err) > 0 else 100.0
+        avg_sz = (all_bytes / all_up) if all_up > 0 else 0
+        for h_col, (h_lbl, h_val, h_clr) in enumerate([
+            ("SUCCESS RATE", f"{rate:.1f}%", C["done"] if rate >= 95 else C["warn"]),
+            ("AVG FILE SIZE", format_bytes(avg_sz) if avg_sz else "—", C["accent2"]),
+        ]):
+            hbox = tk.Frame(health_card, bg=C["card2"])
+            hbox.grid(row=1, column=h_col, sticky="ew", padx=(14 if h_col == 0 else 6, 14 if h_col == 1 else 6), pady=(0, 10))
+            tk.Label(hbox, text=h_val, font=("Consolas", 13, "bold"), bg=C["card2"], fg=h_clr).pack(pady=(8, 2))
+            tk.Label(hbox, text=h_lbl, font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 8))
+        h_actions = tk.Frame(health_card, bg=C["card"])
+        h_actions.grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 12))
+        self._big_btn(
+            h_actions,
+            "🔍  Inspect & Prune History…",
+            self._open_history_inspector,
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+
         foot = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        foot.grid(row=4, column=0, sticky="ew", pady=(2, 12))
+        foot.grid(row=5, column=0, sticky="ew", pady=(2, 12))
         tk.Label(
             foot,
             text=f"Session started: {session.get('start_time', '—')}    •    Average speed: {self.v_avg_speed.get()}    •    Peak speed: {self.v_peak_speed.get()}",
@@ -4287,6 +4651,7 @@ class App(tk.Tk):
         try:
             export_stats_csv(self.stats.snapshot(), path, self.v_avg_speed.get(), self.v_peak_speed.get())
             self._log(f"📊  Exported stats CSV to {os.path.basename(path)}", "done")
+            self._show_toast("Statistics CSV exported", "done")
             messagebox.showinfo("Export complete", f"Statistics exported to:\n{path}")
         except OSError as exc:
             self._log(f"❌  CSV export failed: {exc}", "err")
@@ -4496,6 +4861,7 @@ class App(tk.Tk):
         except Exception:
             pass
         self._log(f"🧹  Cleared {cleared:,} duplicate-history record(s).", "warn")
+        self._show_toast(f"Cleared {cleared:,} history record(s)", "warn")
 
     def _toggle_token_visibility(self):
         self.v_show_token.set(not self.v_show_token.get())
@@ -4516,6 +4882,7 @@ class App(tk.Tk):
         self._save()
         self._check_quiet_hours_now()
         self._log("⚙️  Settings saved.", "sub")
+        self._show_toast("Settings saved", "done")
 
     def _export_config_ui(self):
         path = filedialog.asksaveasfilename(
@@ -4843,11 +5210,13 @@ class App(tk.Tk):
             self.v_eta.set(estimate_eta(rem, self._last_bps))
         elif status == "Completed":
             if old.get("status") != "Completed":
-                self.stats.record_upload(item["size"], filename=path)
+                self.stats.record_upload(item["size"], filename=path, destination=destination)
             if self.v_current.get() == os.path.basename(path):
                 self._update_progress_bars(1.0)
                 self.v_eta.set("")
         elif status == "Error":
+            if old.get("status") != "Error":
+                self.stats.record_destination_error(destination)
             self.v_health.set("Attention")
             self._refresh_status_colors()
 
@@ -5001,6 +5370,7 @@ class App(tk.Tk):
             self.clipboard_clear()
             self.clipboard_append(item["path"])
             self.update_idletasks()
+            self._show_toast("File path copied to clipboard", "done")
 
     def _ignore_selected_queue_pattern(self):
         tree = getattr(self, "queue_tree", None)
@@ -5018,6 +5388,7 @@ class App(tk.Tk):
             self.v_ignore_patterns.set(", ".join(existing))
             self._save()
             self._log(f"🚫  Added '{pattern}' to custom ignore patterns.", "warn")
+            self._show_toast(f"Ignored pattern '{pattern}'", "warn")
         else:
             self._log(f"ℹ️  Pattern '{pattern}' is already ignored.", "sub")
 
@@ -5228,18 +5599,19 @@ class App(tk.Tk):
         try:
             count = export_queue_csv(self.queue_items, self.queue_order, path)
             self._log(f"📊  Exported {count:,} queue item(s) to {os.path.basename(path)}", "done")
+            self._show_toast(f"Exported {count:,} queue rows", "done")
             messagebox.showinfo("Export complete", f"Exported {count:,} queue row(s) to:\n{path}")
         except OSError as exc:
             self._log(f"❌  Queue CSV export failed: {exc}", "err")
             messagebox.showerror("Export failed", str(exc))
 
     def _open_history_inspector(self):
-        """Open a non-blocking History Inspector to search or selectively forget backed-up files."""
+        """Open a non-blocking History Inspector to search, audit missing files, or selectively forget records."""
         C = self.C
         dlg = tk.Toplevel(self)
         dlg.title("Backup History Inspector")
-        dlg.geometry("760x520")
-        dlg.minsize(600, 400)
+        dlg.geometry("820x540")
+        dlg.minsize(640, 420)
         dlg.configure(bg=C["bg"])
         dlg.transient(self)
 
@@ -5256,7 +5628,7 @@ class App(tk.Tk):
         tk.Label(bar, text="Search:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
         s_box, _s_entry = self._make_search_box(bar, search_var, width=26)
         s_box.pack(side="left", padx=(0, 10))
-        om = tk.OptionMenu(bar, dest_var, "All", "Telegram", "Google Drive")
+        om = tk.OptionMenu(bar, dest_var, "All", "Telegram", "Google Drive", "Missing on disk")
         self._style_option_menu(om)
         om.pack(side="left")
 
@@ -5264,17 +5636,27 @@ class App(tk.Tk):
         tree_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
-        cols = ("name", "destination", "meta", "path")
+        cols = ("name", "destination", "status", "meta", "path")
         tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended")
-        for c_id, heading, w in [("name", "File", 190), ("destination", "Destination", 105), ("meta", "Metadata", 150), ("path", "Full Path", 260)]:
+        for c_id, heading, w in [
+            ("name", "File", 180),
+            ("destination", "Destination", 100),
+            ("status", "Local File", 100),
+            ("meta", "Metadata", 145),
+            ("path", "Full Path", 240),
+        ]:
             tree.heading(c_id, text=heading)
             tree.column(c_id, width=w, anchor="w")
+        tree.tag_configure("even", background=C["bg"], foreground=C["text"])
+        tree.tag_configure("odd", background=C["odd_row"], foreground=C["text"])
+        tree.tag_configure("st_missing", foreground=C["warn"])
         tree.grid(row=0, column=0, sticky="nsew")
         sb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
         sb.grid(row=0, column=1, sticky="ns")
         tree.configure(yscrollcommand=sb.set)
 
         records_state = {"all": [], "by_iid": {}}
+        prune_btn = None
 
         def _populate():
             try:
@@ -5282,25 +5664,36 @@ class App(tk.Tk):
                     return
             except tk.TclError:
                 return
-            q = search_var.get().strip().lower()
-            d_flt = dest_var.get()
             tree.delete(*tree.get_children())
             records_state["by_iid"].clear()
-            shown = 0
-            for idx, rec in enumerate(records_state["all"]):
-                if d_flt != "All" and rec["destination"] != d_flt:
-                    continue
-                if q and q not in rec["path"].lower() and q not in rec["name"].lower():
-                    continue
+            filtered = filter_history_records(
+                records_state["all"],
+                query=search_var.get(),
+                dest_filter=dest_var.get(),
+            )
+            for idx, rec in enumerate(filtered):
                 iid = f"h_{idx}"
                 records_state["by_iid"][iid] = rec
-                tree.insert("", "end", iid=iid, values=(rec["name"], rec["destination"], rec["meta"], rec["path"]))
-                shown += 1
+                zebra = "odd" if (idx % 2) else "even"
+                exists = rec.get("exists", True)
+                tags = (zebra,) if exists else (zebra, "st_missing")
+                st_txt = "On disk" if exists else "Missing"
+                tree.insert("", "end", iid=iid, values=(rec["name"], rec["destination"], st_txt, rec["meta"], rec["path"]), tags=tags)
             total = len(records_state["all"])
+            missing_cnt = sum(1 for r in records_state["all"] if not r.get("exists", True))
             status_lbl.configure(
-                text=f"Showing {shown:,} of {total:,} tracked upload record(s) — forget selected files to allow re-upload",
-                fg=C["sub"],
+                text=f"Showing {len(filtered):,} of {total:,} tracked record(s)  •  {missing_cnt:,} missing on disk",
+                fg=C["warn"] if missing_cnt else C["sub"],
             )
+            if prune_btn is not None:
+                try:
+                    if prune_btn.winfo_exists():
+                        prune_btn.configure(
+                            text=f"🧹  Prune Missing ({missing_cnt})" if missing_cnt else "🧹  Prune Missing",
+                            state="normal" if missing_cnt else "disabled",
+                        )
+                except tk.TclError:
+                    pass
 
         def _load_async():
             try:
@@ -5310,13 +5703,37 @@ class App(tk.Tk):
                 gd_path = None
 
             def _worker():
-                recs = load_history_records(HISTORY_FILE, gd_path)
+                recs = annotate_history_existence(load_history_records(HISTORY_FILE, gd_path))
 
                 def _apply():
                     records_state["all"] = recs
                     _populate()
 
                 self._post_ui(_apply)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _remove_keys_async(tg_keys: set[str], gd_keys: set[str], verb: str = "Forgot"):
+            def _worker():
+                removed = 0
+                if tg_keys:
+                    removed += remove_history_keys(HISTORY_FILE, tg_keys)
+                    if self.uploader and hasattr(self.uploader, "history"):
+                        self.uploader.history.remove_keys(tg_keys)
+                if gd_keys:
+                    try:
+                        from drive_backup import DRIVE_HISTORY_FILE
+                        removed += remove_history_keys(DRIVE_HISTORY_FILE, gd_keys)
+                    except Exception:
+                        pass
+                    if self.drive_uploader:
+                        with self.drive_uploader._history_lock:
+                            self.drive_uploader.uploaded.difference_update(gd_keys)
+                            self.drive_uploader._history_dirty = False
+                self._log(f"🧹  {verb} {removed:,} file record(s) from upload history.", "warn")
+                self._post_ui(_load_async)
+                self._post_ui(self._update_fc_async)
+                self._post_ui(self._show_toast, f"{verb} {removed:,} history record(s)", "warn")
 
             threading.Thread(target=_worker, daemon=True).start()
 
@@ -5334,27 +5751,22 @@ class App(tk.Tk):
                 return
             tg_keys = {records_state["by_iid"][i]["raw_key"] for i in sel if i in records_state["by_iid"] and records_state["by_iid"][i]["destination"] == "Telegram"}
             gd_keys = {records_state["by_iid"][i]["raw_key"] for i in sel if i in records_state["by_iid"] and records_state["by_iid"][i]["destination"] == "Google Drive"}
+            _remove_keys_async(tg_keys, gd_keys, verb="Forgot")
 
-            def _worker():
-                removed = 0
-                if tg_keys:
-                    removed += remove_history_keys(HISTORY_FILE, tg_keys)
-                    if self.uploader and hasattr(self.uploader, "history"):
-                        self.uploader.history.remove_keys(tg_keys)
-                if gd_keys:
-                    try:
-                        from drive_backup import DRIVE_HISTORY_FILE
-                        removed += remove_history_keys(DRIVE_HISTORY_FILE, gd_keys)
-                    except Exception:
-                        pass
-                    if self.drive_uploader:
-                        with self.drive_uploader._history_lock:
-                            self.drive_uploader.uploaded.difference_update(gd_keys)
-                            self.drive_uploader._history_dirty = False
-                self._log(f"🧹  Forgot {removed:,} file record(s) from upload history.", "warn")
-                self._post_ui(_load_async)
-
-            threading.Thread(target=_worker, daemon=True).start()
+        def _prune_missing():
+            tg_missing, gd_missing = find_missing_history_keys(records_state["all"])
+            total_missing = len(tg_missing) + len(gd_missing)
+            if total_missing == 0:
+                messagebox.showinfo("History clean", "All tracked history records still exist on disk.", parent=dlg)
+                return
+            if not messagebox.askyesno(
+                "Prune missing files",
+                f"Remove {total_missing:,} orphaned history record(s) whose local files no longer exist on disk?\n\n"
+                "Existing files and source folders are untouched.",
+                parent=dlg,
+            ):
+                return
+            _remove_keys_async(tg_missing, gd_missing, verb="Pruned missing")
 
         def _open_sel_folder():
             sel = tree.selection()
@@ -5370,10 +5782,18 @@ class App(tk.Tk):
         btn_row = tk.Frame(dlg, bg=C["bg"])
         btn_row.pack(fill="x", padx=20, pady=(0, 16))
         self._big_btn(btn_row, "🧹  Forget Selected", _forget_selected, bg=C["warn"], fg=C["btn_fg_dark"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        prune_btn = self._big_btn(btn_row, "🧹  Prune Missing", _prune_missing, bg=C["tag"], fg=C["warn"], padx=12, pady=8, font=("Segoe UI", 9, "bold"), state="disabled")
+        prune_btn.pack(side="left", padx=(0, 8))
         self._big_btn(btn_row, "📂  Open Folder", _open_sel_folder, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
         self._big_btn(btn_row, "🔄  Refresh", _load_async, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left")
         self._big_btn(btn_row, "Close", dlg.destroy, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
 
+        dlg._history_state = records_state
+        dlg._history_tree = tree
+        dlg._history_dest_var = dest_var
+        dlg._history_search_var = search_var
+        dlg._history_populate = _populate
+        self._last_history_dlg = dlg
         _load_async()
 
     # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
@@ -6003,6 +6423,7 @@ class App(tk.Tk):
 
     def _full_quit(self):
         self._quitting = True
+        self._dismiss_toast()
         self._scan_stop.set()
         self._save()
         self.stats.flush()
@@ -6064,6 +6485,7 @@ class App(tk.Tk):
         self.clipboard_clear()
         self.clipboard_append(text)
         self.update_idletasks()
+        self._show_toast("Activity log copied to clipboard", "done")
 
     def _export_log(self):
         path = filedialog.asksaveasfilename(

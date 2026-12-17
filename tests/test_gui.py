@@ -106,16 +106,36 @@ def _exercise_dashboard():
         app.queue_tree.selection_set("Google Drive::C:/tmp/fail.zip")
         app._on_queue_select()
         assert "Network timeout" in app._queue_detail_var.get()
-        # Exercise Statistics 7-day chart & interactive hover
+        # Exercise Statistics 7-day / 14-day toggle, destination split & interactive hover
         app._switch_tab("stats")
         app.update_idletasks()
         assert hasattr(app, "daily_chart") and app.daily_chart.winfo_exists()
+        assert len(app.daily_chart.series) == 7
+        app._set_stats_trend_days(14)
+        app.update_idletasks()
+        assert len(app.daily_chart.series) == 14
+        app._set_stats_trend_days(7)
+        app.update_idletasks()
         app.daily_chart._handle_leave()
-        # Exercise History Inspector dialog on settings tab
+        # Exercise Destinations tab per-destination stats
+        app._switch_tab("destinations")
+        app.update_idletasks()
+        # Exercise Toast notification lifecycle
+        app._show_toast("Verification toast", "done", duration_ms=100)
+        app.update_idletasks()
+        assert app._toast_frame is not None and app._toast_frame.winfo_exists()
+        app._dismiss_toast()
+        assert app._toast_frame is None
+        # Exercise History Inspector dialog & Missing on disk filter on settings tab
         app._switch_tab("settings")
         app.update_idletasks()
         app._open_history_inspector()
         app.update_idletasks()
+        dlg = getattr(app, "_last_history_dlg", None)
+        assert dlg is not None and dlg.winfo_exists()
+        dlg._history_dest_var.set("Missing on disk")
+        app.update_idletasks()
+        dlg.destroy()
         # Exercise Dashboard stat-card jump shortcut
         app._jump_to_queue_filter("Errors")
         app.update_idletasks()
