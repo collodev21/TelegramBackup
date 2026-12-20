@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.7] — 2026-12-20
+
+### Added
+- **Pending Files Explorer & Selective Queueing (`collect_pending_files`, `filter_pending_files`)**: Inspect exact unbacked eligible files per watched folder or across all Backup Sources off the Tk main thread, see destination gaps (`Telegram`, `Google Drive`, `TG + Drive`, `Drive (>50MB)`), filter by query/destination, selectively queue individual files or all filtered results, or add ignore patterns directly from the explorer.
+- **Pre-Flight System Health & Readiness Diagnostics (`evaluate_backup_readiness`, `format_diagnostics_report`)**: Off-thread readiness audit verifying watched folders, active destination credentials & live APIs, network reachability, queue errors/backlog, Quiet Hours/pause state, and local store writability with one-click remediation actions, dynamic Dashboard health sync, and secret-free report copying.
+- **Quiet Hours Live Override (`_override_quiet_hours`)**: Override an active Quiet Hours pause directly from the Dashboard Hero context banner for the remainder of the current window without altering saved schedule settings.
+
+### UI Polish
+- **Interactive Dashboard Header Pill Bar & Hero Context Strip**: Replaced the static summary label with clickable Queue, Speed, and Health pills, plus a dynamic context banner inside the Hero Status Card that surfaces Quiet Hours overrides, Offline retry checks, or failed-upload jump links only when active.
+- **Accent-Topped Stat Cards, Backup Sources Summary & Chart Average Line**: Added 3 px color-coded top accent bars to Dashboard metric cards, a live total-coverage summary header in Backup Sources with per-folder `Pending (N)` buttons, and a dashed N-day average reference line on `DailyTrendChart` across Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.6] — 2026-12-17
 
 ### Added

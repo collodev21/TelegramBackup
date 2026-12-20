@@ -30,9 +30,11 @@ from telegram_backup_v3 import (
     build_telegram_caption,
     classify_file_category,
     clear_upload_history,
+    collect_pending_files,
     compute_folder_coverage,
     count_files,
     estimate_eta,
+    evaluate_backup_readiness,
     export_config_file,
     export_queue_csv,
     export_stats_csv,
@@ -40,8 +42,10 @@ from telegram_backup_v3 import (
     extract_prunable_dir_names,
     fhash,
     filter_history_records,
+    filter_pending_files,
     filter_queue_items,
     find_missing_history_keys,
+    format_diagnostics_report,
     format_limit,
     format_rescan_interval,
     import_config_file,
@@ -674,7 +678,7 @@ def test_v55_custom_extensions_folder_coverage_and_dest_filter():
 
 
 def test_v56_destination_analytics_and_history_audit():
-    assert VERSION == "v5.6"
+    assert VERSION.startswith("v5.")
 
     # Backward compatibility with legacy .tgbackup_v4_stats.json without by_destination
     with tempfile.TemporaryDirectory() as tmp:
@@ -737,6 +741,141 @@ def test_v56_destination_analytics_and_history_audit():
         assert json.loads(gd_hist.read_text(encoding="utf-8")) == []
 
 
+def test_v57_pending_explorer_and_readiness_diagnostics():
+    assert VERSION == "v5.7"
+
+    ff = FileFilter(
+        exts=[".md", ".txt"],
+        smart_ignore=True,
+        ignore_patterns=["node_modules/*", "*.tmp"],
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "docs"
+        (root / "sub").mkdir(parents=True)
+        (root / "node_modules" / "pkg").mkdir(parents=True)
+
+        both_missing = root / "todo.md"
+        both_missing.write_text("pending both", encoding="utf-8")
+        gd_only_missing = root / "notes.txt"
+        gd_only_missing.write_text("tg already has me", encoding="utf-8")
+        already_both = root / "done.txt"
+        already_both.write_text("complete", encoding="utf-8")
+        ignored_dir_file = root / "node_modules" / "pkg" / "readme.md"
+        ignored_dir_file.write_text("skip dir", encoding="utf-8")
+        empty_file = root / "sub" / "empty.txt"
+        empty_file.write_bytes(b"")
+
+        tg_hist = {
+            f"{gd_only_missing}::hash1",
+            f"{already_both}::hash2",
+        }
+        gd_hist = {
+            f"{already_both}::1734200000.0::8",
+        }
+        tg_paths, gd_paths = extract_history_paths(tg_hist, gd_hist)
+
+        res = collect_pending_files(
+            [str(root)],
+            ff,
+            recursive=True,
+            tg_paths=tg_paths,
+            gd_paths=gd_paths,
+            tg_enabled=True,
+            drive_enabled=True,
+            limit=10,
+        )
+        assert res["total_pending"] == 2
+        assert res["total_bytes"] == len("pending both") + len("tg already has me")
+        assert not res["truncated"]
+        by_name = {item["name"]: item for item in res["items"]}
+        assert set(by_name.keys()) == {"todo.md", "notes.txt"}
+        assert by_name["todo.md"]["dest_label"] == "TG + Drive"
+        assert by_name["todo.md"]["missing_tg"] and by_name["todo.md"]["missing_gd"]
+        assert by_name["notes.txt"]["dest_label"] == "Google Drive"
+        assert not by_name["notes.txt"]["missing_tg"] and by_name["notes.txt"]["missing_gd"]
+
+        # Truncation when limit=1
+        trunc_res = collect_pending_files(
+            [str(root)],
+            ff,
+            recursive=True,
+            tg_paths=tg_paths,
+            gd_paths=gd_paths,
+            tg_enabled=True,
+            drive_enabled=True,
+            limit=1,
+        )
+        assert trunc_res["total_pending"] == 2
+        assert len(trunc_res["items"]) == 1
+        assert trunc_res["truncated"] is True
+
+        # Filtering helper including >50 MB (TG Skip)
+        synthetic = list(res["items"]) + [{
+            "path": str(root / "video.mp4"),
+            "name": "video.mp4",
+            "folder": str(root),
+            "size": 60 * 1024 * 1024,
+            "category": "🎬 Videos",
+            "missing_tg": False,
+            "missing_gd": True,
+            "oversized_tg": True,
+            "dest_label": "Drive (>50MB)",
+        }]
+        assert len(filter_pending_files(synthetic, query="todo")) == 1
+        assert len(filter_pending_files(synthetic, dest_filter="Telegram")) == 1
+        assert len(filter_pending_files(synthetic, dest_filter="Google Drive")) == 3
+        assert [x["name"] for x in filter_pending_files(synthetic, dest_filter=">50 MB (TG Skip)")] == ["video.mp4"]
+
+        # Readiness diagnostics: Healthy vs Attention vs Offline
+        healthy = evaluate_backup_readiness(
+            watch_folders=[str(root)],
+            tg_enabled=True,
+            tg_configured=True,
+            drive_enabled=False,
+            running=True,
+            network_ok=True,
+            tg_live_ok=True,
+            tg_live_note="@mybackupbot",
+            missing_history_count=0,
+            writable_paths=[str(root / "dummy.json")],
+        )
+        assert healthy["overall"] == "Healthy"
+        assert healthy["score"] == 100
+        assert healthy["errors"] == 0 and healthy["warnings"] == 0
+
+        attention = evaluate_backup_readiness(
+            watch_folders=[str(root), str(Path(tmp) / "missing_dir")],
+            tg_enabled=True,
+            tg_configured=True,
+            drive_enabled=False,
+            running=True,
+            quiet_paused=True,
+            network_ok=True,
+            queue_errors=3,
+            missing_history_count=2,
+        )
+        assert attention["overall"] == "Attention"
+        assert attention["warnings"] >= 3
+        by_id = {c["id"]: c for c in attention["checks"]}
+        assert by_id["folders"]["status"] == "warn"
+        assert by_id["queue_engine"]["action"] == "retry_failed"
+        assert by_id["storage_history"]["action"] == "open_history"
+
+        offline = evaluate_backup_readiness(
+            watch_folders=[str(root)],
+            tg_enabled=True,
+            tg_configured=True,
+            running=True,
+            network_ok=False,
+        )
+        assert offline["overall"] == "Offline"
+
+        report_txt = format_diagnostics_report(attention)
+        assert "TelegramBackup v5.7" in report_txt
+        assert "Overall Status: Attention" in report_txt
+        assert "[WARN] Watched Folders:" in report_txt
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -749,4 +888,5 @@ if __name__ == "__main__":
     test_v54_ignore_presets_dir_pruning_history_inspector_and_queue_csv()
     test_v55_custom_extensions_folder_coverage_and_dest_filter()
     test_v56_destination_analytics_and_history_audit()
+    test_v57_pending_explorer_and_readiness_diagnostics()
     print("core tests passed")

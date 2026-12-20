@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v5.6-00e5b0?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.7-00e5b0?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -46,6 +46,7 @@
 | 🧹 **Ignore Presets & History Inspector** | One-click directory-pruning ignore presets (`Dev Artifacts`, `Logs & Temp`, `System Cache`), selective History Inspector to forget individual files without wiping history, queue CSV export, and one-click Dashboard speed/policy strip |
 | 🎯 **Custom Extensions & Folder Coverage** | Custom included extensions (`custom_extensions`) alongside category filters, per-folder live backup coverage bars, Activity destination filtering (`Telegram` / `Google Drive`), and right-click **Forget & Re-Upload** |
 | 📡 **Destination Analytics & History Audit** | Per-destination upload & error telemetry (`Telegram` vs `Google Drive`), transfer reliability rate, 7D/14D trend switcher, floating toast feedback, and stale history audit with one-click **Prune Missing** |
+| 🩺 **Pending Explorer & Health Diagnostics** | Per-folder & global Pending Files Explorer with destination-gap badges and selective queueing/ignoring, pre-flight System Health & Readiness diagnostics, interactive header pill bar, Quiet Hours live override, and trend-average chart overlay |
 | 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---

@@ -53,8 +53,10 @@ def _exercise_dashboard():
         app._filter_test_input.set("~$draft.docx")
         app.update_idletasks()
         assert "Excluded" in app._filter_test_result_lbl.cget("text")
-        # Exercise Backup Sources folder coverage bars
+        # Exercise Backup Sources folder coverage bars & Pending Explorer
         with tempfile.TemporaryDirectory() as folder_tmp:
+            sample_pending = Path(folder_tmp) / "pending_doc.txt"
+            sample_pending.write_text("hello", encoding="utf-8")
             app.watch_folders = [folder_tmp]
             app.folder_counts[folder_tmp] = 4
             app.folder_coverage[folder_tmp] = {
@@ -63,6 +65,34 @@ def _exercise_dashboard():
             }
             app._switch_tab("folders")
             app.update_idletasks()
+            app._open_pending_explorer([folder_tmp], title="Test Pending")
+            app.update_idletasks()
+            pdlg = getattr(app, "_last_pending_dlg", None)
+            assert pdlg is not None and pdlg.winfo_exists()
+            pdlg._pending_state["res"] = {
+                "items": [{
+                    "path": str(sample_pending),
+                    "name": "pending_doc.txt",
+                    "folder": folder_tmp,
+                    "size": 5,
+                    "category": "📄 Documents",
+                    "missing_tg": True,
+                    "missing_gd": False,
+                    "oversized_tg": False,
+                    "dest_label": "Telegram",
+                }],
+                "total_pending": 1,
+                "total_bytes": 5,
+                "oversized_tg": 0,
+                "truncated": False,
+            }
+            pdlg._pending_populate()
+            app.update_idletasks()
+            assert len(pdlg._pending_tree.get_children()) == 1
+            pdlg._pending_search_var.set("no_match_xyz")
+            app.update_idletasks()
+            assert len(pdlg._pending_tree.get_children()) == 0
+            pdlg.destroy()
             app.watch_folders = []
             app.folder_counts.clear()
             app.folder_coverage.clear()
@@ -72,12 +102,20 @@ def _exercise_dashboard():
         app._queue_item_ui("C:/tmp/fail.zip", "Google Drive", "Error", 0.0, 2, "Network timeout")
         app._queue_item_ui("C:/tmp/done.jpg", "Telegram", "Completed", 1.0, 0, "Uploaded to Telegram")
         app.update_idletasks()
+        assert app.v_health.get() == "Attention"
         assert app.queue_tree.exists("Telegram::C:/tmp/sample.pdf")
         assert "st_Uploading" in app.queue_tree.item("Telegram::C:/tmp/sample.pdf", "tags")
         assert "st_Error" in app.queue_tree.item("Google Drive::C:/tmp/fail.zip", "tags")
         assert "Showing 3/3" in app._queue_summary_var.get()
         assert app._queue_filter_btns["All"].cget("text") == "All (3)"
         assert app._queue_filter_btns["Errors"].cget("text") == "Errors (1)"
+        # Clearing Error items restores Healthy status
+        app._clear_queue_by_status("Error")
+        app.update_idletasks()
+        assert app.v_health.get() == "Healthy"
+        # Re-add failed item for remaining sorting & detail strip checks
+        app._queue_item_ui("C:/tmp/fail.zip", "Google Drive", "Error", 0.0, 2, "Network timeout")
+        app.update_idletasks()
         # Destination filter + empty-state overlay + reset filters
         app._queue_dest_filter.set("Google Drive")
         app._repopulate_queue()
@@ -120,6 +158,34 @@ def _exercise_dashboard():
         # Exercise Destinations tab per-destination stats
         app._switch_tab("destinations")
         app.update_idletasks()
+        # Exercise Dashboard interactive header pills, Quiet Hours override banner & Diagnostics dialog
+        app._switch_tab("main")
+        app.update_idletasks()
+        assert hasattr(app, "_dash_health_pill") and app._dash_health_pill.winfo_exists()
+        app.running = True
+        app._quiet_paused = True
+        app._refresh_status_colors()
+        app.update_idletasks()
+        assert bool(app._dash_context_bar.winfo_children())
+        app._override_quiet_hours()
+        app.update_idletasks()
+        assert app._quiet_override is True and app._quiet_paused is False
+        app.running = False
+        app._open_health_diagnostics(live_probe=False)
+        app.update_idletasks()
+        ddlg = getattr(app, "_last_diag_dlg", None)
+        assert ddlg is not None and ddlg.winfo_exists()
+        ddlg._diag_render({
+            "overall": "Healthy",
+            "score": 100,
+            "passed": 1,
+            "warnings": 0,
+            "errors": 0,
+            "checks": [{"id": "folders", "title": "Watched Folders", "status": "ok", "detail": "Ready", "action": ""}],
+        })
+        app.update_idletasks()
+        assert ddlg._diag_report is not None and ddlg._diag_report["score"] == 100
+        ddlg.destroy()
         # Exercise Toast notification lifecycle
         app._show_toast("Verification toast", "done", duration_ms=100)
         app.update_idletasks()

@@ -1,23 +1,26 @@
 """
-TelegramBackup v5.6
+TelegramBackup v5.7
 ===================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.6
+Version : 5.7
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.6 Highlights:
-  - Per-Destination Analytics & Health Telemetry (by_destination) in StatsManager,
-    Statistics, and Destinations cards showing exact Telegram vs Google Drive counts,
-    transferred volume, and success rate (100% backward compatible with v4 stats JSON).
-  - Stale History Audit & One-Click Missing-File Pruner in Backup History Inspector
-    (annotate_history_existence, find_missing_history_keys) to detect and clean up
-    orphaned records for files deleted or moved locally off the Tk main thread.
-  - Non-intrusive In-App Toast Notification banner (_show_toast), interactive 7D / 14D
-    DailyTrendChart toggle, and zebra-striped History Inspector with missing-file tags.
+v5.7 Highlights:
+  - Pending Files Explorer & Selective Queueing (collect_pending_files,
+    filter_pending_files): inspect unbacked files per folder or globally, see
+    exact Telegram/Drive destination gaps and >50 MB notes, selectively queue
+    files, or add ignore patterns directly from the explorer.
+  - Pre-Flight System Health & Readiness Diagnostics (evaluate_backup_readiness,
+    format_diagnostics_report): off-thread verification of watched folders,
+    destination credentials & live APIs, network, queue errors, and local stores
+    with one-click remediation and secret-free report export.
+  - Interactive Dashboard Header Pill Bar, Hero Context Action Strip (with live
+    Quiet Hours Override & error jump), accent-topped Stat Cards, and average
+    reference line on DailyTrendChart across Dark and Light themes.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -93,7 +96,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.6"
+VERSION      = "v5.7"
 AUTHOR       = "Made by 3ala"
 
 IGNORE_PRESETS = {
@@ -1204,6 +1207,370 @@ def preview_backup_scan(
     return summary
 
 
+def collect_pending_files(
+    folders,
+    file_filter: FileFilter,
+    recursive: bool = True,
+    tg_paths: set[str] | None = None,
+    gd_paths: set[str] | None = None,
+    tg_enabled: bool = True,
+    drive_enabled: bool = False,
+    limit: int = 500,
+    stop_event: threading.Event | None = None,
+) -> dict:
+    """Collect unbacked eligible files across folders without reading file contents.
+
+    Uses normalized path-index sets from ``extract_history_paths`` and directory
+    pruning from ``FileFilter.should_descend`` so large trees scan smoothly off
+    the Tk main thread.
+    """
+    result = {
+        "items": [],
+        "total_pending": 0,
+        "total_bytes": 0,
+        "oversized_tg": 0,
+        "truncated": False,
+        "cancelled": False,
+    }
+    if not tg_enabled and not drive_enabled:
+        return result
+    tg_set = tg_paths or set()
+    gd_set = gd_paths or set()
+    max_items = max(1, int(limit or 500))
+    skip_dir = lambda d: not file_filter.should_descend(d)
+
+    for folder in (folders or []):
+        if stop_event and stop_event.is_set():
+            result["cancelled"] = True
+            break
+        if not folder or not os.path.isdir(folder):
+            continue
+        for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
+            if stop_event and stop_event.is_set():
+                result["cancelled"] = True
+                break
+            ok_path, _ = file_filter.should_include_path(fpath)
+            if not ok_path:
+                continue
+            try:
+                size = int(os.path.getsize(fpath))
+            except OSError:
+                continue
+            ok_file, _ = file_filter.should_include_file(fpath, size=size)
+            if not ok_file or size == 0:
+                continue
+            oversized_tg = bool(tg_enabled and size > MAX_SIZE)
+            if oversized_tg and not drive_enabled:
+                continue
+            norm_p = os.path.normcase(os.path.normpath(fpath))
+            missing_tg = bool(tg_enabled and not oversized_tg and norm_p not in tg_set)
+            missing_gd = bool(drive_enabled and norm_p not in gd_set)
+            if not missing_tg and not missing_gd:
+                continue
+
+            result["total_pending"] += 1
+            result["total_bytes"] += size
+            if oversized_tg:
+                result["oversized_tg"] += 1
+
+            if len(result["items"]) < max_items:
+                if missing_tg and missing_gd:
+                    dest_label = "TG + Drive"
+                elif missing_tg:
+                    dest_label = "Telegram"
+                elif oversized_tg:
+                    dest_label = "Drive (>50MB)"
+                else:
+                    dest_label = "Google Drive"
+                result["items"].append({
+                    "path": fpath,
+                    "name": os.path.basename(fpath),
+                    "folder": str(Path(fpath).parent),
+                    "size": size,
+                    "category": classify_file_category(fpath),
+                    "missing_tg": missing_tg,
+                    "missing_gd": missing_gd,
+                    "oversized_tg": oversized_tg,
+                    "dest_label": dest_label,
+                })
+            else:
+                result["truncated"] = True
+    return result
+
+
+def filter_pending_files(items: list[dict], query: str = "", dest_filter: str = "All") -> list[dict]:
+    """Filter pending-file records by search query and destination/size filter."""
+    q = str(query or "").strip().lower()
+    df = str(dest_filter or "All").strip()
+    out = []
+    for item in (items or ()):
+        if df == "Telegram" and not item.get("missing_tg"):
+            continue
+        if df == "Google Drive" and not item.get("missing_gd"):
+            continue
+        if df == ">50 MB (TG Skip)" and not item.get("oversized_tg"):
+            continue
+        if q:
+            hay = f"{item.get('name', '')} {item.get('folder', '')} {item.get('path', '')} {item.get('category', '')}".lower()
+            if q not in hay:
+                continue
+        out.append(item)
+    return out
+
+
+def evaluate_backup_readiness(
+    watch_folders: list[str],
+    paused_folders: set[str] | list[str] | None = None,
+    tg_enabled: bool = True,
+    tg_configured: bool = False,
+    drive_enabled: bool = False,
+    drive_configured: bool = False,
+    drive_pkg_ok: bool = True,
+    running: bool = False,
+    paused: bool = False,
+    quiet_paused: bool = False,
+    network_ok: bool | None = True,
+    queue_pending: int = 0,
+    queue_errors: int = 0,
+    queue_warning: int = 2500,
+    tg_live_ok: bool | None = None,
+    tg_live_note: str = "",
+    drive_live_ok: bool | None = None,
+    drive_live_note: str = "",
+    missing_history_count: int | None = None,
+    writable_paths: list[str] | None = None,
+) -> dict:
+    """Evaluate overall backup readiness and produce actionable diagnostic checks."""
+    folders = list(watch_folders or [])
+    paused_set = set(paused_folders or ())
+    checks = []
+
+    # 1. Watched Folders
+    if not folders:
+        checks.append({
+            "id": "folders",
+            "title": "Watched Folders",
+            "status": "err",
+            "detail": "No backup folders configured yet.",
+            "action": "open_folders",
+        })
+    else:
+        missing_dirs = [f for f in folders if not os.path.isdir(f)]
+        active_dirs = [f for f in folders if f not in paused_set and os.path.isdir(f)]
+        if missing_dirs:
+            checks.append({
+                "id": "folders",
+                "title": "Watched Folders",
+                "status": "warn",
+                "detail": f"{len(missing_dirs)} of {len(folders)} folder(s) missing/disconnected: {os.path.basename(missing_dirs[0]) or missing_dirs[0]}",
+                "action": "open_folders",
+            })
+        elif not active_dirs:
+            checks.append({
+                "id": "folders",
+                "title": "Watched Folders",
+                "status": "warn",
+                "detail": f"All {len(folders)} watched folder(s) are currently paused.",
+                "action": "open_folders",
+            })
+        else:
+            paused_note = f" ({len(paused_set & set(folders))} paused)" if (paused_set & set(folders)) else ""
+            checks.append({
+                "id": "folders",
+                "title": "Watched Folders",
+                "status": "ok",
+                "detail": f"{len(active_dirs)} active folder(s) ready{paused_note}.",
+                "action": "",
+            })
+
+    # 2. Destinations & Credentials
+    if not tg_enabled and not drive_enabled:
+        checks.append({
+            "id": "destinations",
+            "title": "Backup Destinations",
+            "status": "err",
+            "detail": "Both Telegram and Google Drive are disabled.",
+            "action": "open_destinations",
+        })
+    else:
+        dest_issues = []
+        dest_notes = []
+        if tg_enabled:
+            if not tg_configured:
+                dest_issues.append("Telegram Bot Token or Chat ID is missing")
+            elif tg_live_ok is False:
+                dest_issues.append(f"Telegram API check failed{': ' + tg_live_note if tg_live_note else ''}")
+            elif tg_live_ok is True:
+                dest_notes.append(f"Telegram verified{f' ({tg_live_note})' if tg_live_note else ''}")
+            else:
+                dest_notes.append("Telegram configured")
+        if drive_enabled:
+            if not drive_pkg_ok:
+                dest_issues.append("Google Drive client libraries are not installed")
+            elif not drive_configured:
+                dest_issues.append("Google Drive credentials JSON is missing")
+            elif drive_live_ok is False:
+                dest_issues.append(f"Google Drive check failed{': ' + drive_live_note if drive_live_note else ''}")
+            elif drive_live_ok is True:
+                dest_notes.append(f"Google Drive verified{f' ({drive_live_note})' if drive_live_note else ''}")
+            else:
+                dest_notes.append("Google Drive configured")
+        if dest_issues:
+            checks.append({
+                "id": "destinations",
+                "title": "Backup Destinations",
+                "status": "err",
+                "detail": "; ".join(dest_issues) + ".",
+                "action": "open_settings",
+            })
+        else:
+            checks.append({
+                "id": "destinations",
+                "title": "Backup Destinations",
+                "status": "ok",
+                "detail": " • ".join(dest_notes) + ".",
+                "action": "",
+            })
+
+    # 3. Network Connectivity
+    if network_ok is False:
+        checks.append({
+            "id": "network",
+            "title": "Network Connectivity",
+            "status": "err",
+            "detail": "Internet unreachable — uploads pause automatically until connection returns.",
+            "action": "",
+        })
+    elif network_ok is None:
+        checks.append({
+            "id": "network",
+            "title": "Network Connectivity",
+            "status": "warn",
+            "detail": "Offline pause check disabled or skipped.",
+            "action": "",
+        })
+    else:
+        checks.append({
+            "id": "network",
+            "title": "Network Connectivity",
+            "status": "ok",
+            "detail": "Internet endpoints reachable.",
+            "action": "",
+        })
+
+    # 4. Engine & Queue Health
+    q_err = int(queue_errors or 0)
+    q_pend = int(queue_pending or 0)
+    q_warn = max(1, int(queue_warning or 2500))
+    if q_err > 0:
+        checks.append({
+            "id": "queue_engine",
+            "title": "Engine & Queue",
+            "status": "warn",
+            "detail": f"{q_err:,} failed upload(s) in Activity & Queue waiting for retry.",
+            "action": "retry_failed",
+        })
+    elif q_pend >= q_warn:
+        checks.append({
+            "id": "queue_engine",
+            "title": "Engine & Queue",
+            "status": "warn",
+            "detail": f"Queue backlog ({q_pend:,}) reached warning limit ({q_warn:,}).",
+            "action": "open_activity",
+        })
+    elif not running:
+        checks.append({
+            "id": "queue_engine",
+            "title": "Engine & Queue",
+            "status": "warn",
+            "detail": "Backup engine is stopped — press Start Backup to watch folders.",
+            "action": "start_backup",
+        })
+    elif paused or quiet_paused:
+        reason = "Quiet Hours active" if quiet_paused else "Paused by user"
+        checks.append({
+            "id": "queue_engine",
+            "title": "Engine & Queue",
+            "status": "warn",
+            "detail": f"{reason} ({q_pend:,} pending in queue).",
+            "action": "resume_or_override",
+        })
+    else:
+        checks.append({
+            "id": "queue_engine",
+            "title": "Engine & Queue",
+            "status": "ok",
+            "detail": f"Watching live ({q_pend:,} pending, 0 failed).",
+            "action": "",
+        })
+
+    # 5. Local History & Config Stores
+    unwritable = []
+    for p in (writable_paths or ()):
+        parent = os.path.dirname(os.path.abspath(p))
+        if parent and os.path.isdir(parent) and not os.access(parent, os.W_OK):
+            unwritable.append(os.path.basename(p) or p)
+    miss_hist = int(missing_history_count or 0)
+    if unwritable:
+        checks.append({
+            "id": "storage_history",
+            "title": "Local History & Config",
+            "status": "err",
+            "detail": f"Directory not writable for: {', '.join(unwritable)}.",
+            "action": "",
+        })
+    elif miss_hist > 0:
+        checks.append({
+            "id": "storage_history",
+            "title": "Local History & Config",
+            "status": "warn",
+            "detail": f"{miss_hist:,} history record(s) reference files missing on disk (safe to prune).",
+            "action": "open_history",
+        })
+    else:
+        checks.append({
+            "id": "storage_history",
+            "title": "Local History & Config",
+            "status": "ok",
+            "detail": "Config, history, and stats stores are healthy and writable.",
+            "action": "",
+        })
+
+    passed = sum(1 for c in checks if c["status"] == "ok")
+    warnings = sum(1 for c in checks if c["status"] == "warn")
+    errors = sum(1 for c in checks if c["status"] == "err")
+    if network_ok is False:
+        overall = "Offline"
+    elif errors > 0 or warnings > 0:
+        overall = "Attention"
+    else:
+        overall = "Healthy"
+    score = int(round((passed / max(1, len(checks))) * 100))
+    return {
+        "overall": overall,
+        "score": score,
+        "passed": passed,
+        "warnings": warnings,
+        "errors": errors,
+        "checks": checks,
+    }
+
+
+def format_diagnostics_report(report: dict) -> str:
+    """Format a secret-free human-readable diagnostic report for clipboard/export."""
+    lines = [
+        f"TelegramBackup {VERSION} — System Health Report",
+        f"Overall Status: {report.get('overall', 'Unknown')} ({report.get('score', 0)}% ready)",
+        f"Summary: {report.get('passed', 0)} passed, {report.get('warnings', 0)} warning(s), {report.get('errors', 0)} error(s)",
+        "-" * 56,
+    ]
+    badge = {"ok": "[OK]", "warn": "[WARN]", "err": "[ERR]"}
+    for chk in report.get("checks", []):
+        st = badge.get(chk.get("status"), "[INFO]")
+        lines.append(f"{st} {chk.get('title', '')}: {chk.get('detail', '')}")
+    return "\n".join(lines)
+
+
 def format_bytes(value):
     value = float(value or 0)
     if value >= 1024 ** 3:
@@ -2042,11 +2409,25 @@ class DailyTrendChart(tk.Canvas):
                 return
 
             n = len(self.series)
-            mx = max([int(d.get("uploaded", 0) or 0) for d in self.series] + [1])
+            vals = [int(d.get("uploaded", 0) or 0) for d in self.series]
+            mx = max(vals + [1])
+            avg_val = sum(vals) / max(1, n)
             slot_w = plot_w / max(1, n)
             bar_w = max(8, min(36, int(slot_w * 0.55)))
             base_y = pad_top + plot_h
             label_step = 1 if (n <= 7 or slot_w >= 44) else 2
+
+            if avg_val > 0:
+                avg_y = base_y - max(2, int((avg_val / mx) * (plot_h - 6)))
+                self.create_line(pad_x, avg_y, w - pad_x, avg_y, fill=C["purple"], dash=(4, 4))
+                self.create_text(
+                    pad_x + 4,
+                    max(pad_top, avg_y - 7),
+                    text=f"avg {avg_val:.1f}",
+                    anchor="w",
+                    fill=C["purple"],
+                    font=("Consolas", 7, "bold"),
+                )
 
             for idx, entry in enumerate(self.series):
                 val = int(entry.get("uploaded", 0) or 0)
@@ -2233,6 +2614,9 @@ class App(tk.Tk):
         self.v_peak_speed = tk.StringVar(value="0 KB/s")
         self.v_today_data = tk.StringVar(value="0 B")
         self.v_health = tk.StringVar(value="Healthy")
+        self.v_health_pill = tk.StringVar(value="● Healthy")
+        self.v_queue_pill = tk.StringVar(value="📋 0")
+        self.v_speed_pill = tk.StringVar(value="⚡ 0 KB/s")
         self.v_summary = tk.StringVar(value="Queue: 0  •  Speed: 0 KB/s  •  Health: Healthy")
         self.v_uploaded = tk.StringVar(value="0")
         self.v_skipped = tk.StringVar(value="0")
@@ -2264,6 +2648,8 @@ class App(tk.Tk):
         self.running = False
         self.paused = False
         self._quiet_paused = False
+        self._quiet_override = False
+        self._quiet_override = False
         self.limiter = BandwidthLimiter(parse_limit(self.v_bandwidth.get()))
         self.cancel_event = threading.Event()
         self.network_last = None
@@ -2299,6 +2685,8 @@ class App(tk.Tk):
         self._stats_days = 7
         self._toast_frame = None
         self._toast_after_id = None
+        self._last_pending_dlg = None
+        self._last_diag_dlg = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
 
@@ -2430,18 +2818,90 @@ class App(tk.Tk):
         except tk.TclError:
             pass
 
+    def _recompute_health_status(self):
+        """Synchronize live health indicator based on connectivity, queue errors, and folders."""
+        q_sum = summarize_queue_items(self.queue_items)
+        missing_dir = any(f and not os.path.isdir(f) for f in self.watch_folders)
+        if self.network_last is False and self.v_pause_offline.get():
+            health = "Offline"
+        elif q_sum["errors"] > 0 or missing_dir:
+            health = "Attention"
+        else:
+            health = "Healthy"
+        self.v_health.set(health)
+        self.v_health_pill.set(f"● {health}")
+        self.v_queue_pill.set(f"📋 {self.v_queue.get()}")
+        self.v_speed_pill.set(f"⚡ {self.v_speed.get()}")
+        self.v_summary.set(f"Queue: {self.v_queue.get()}  •  Speed: {self.v_speed.get()}  •  Health: {health}")
+        self._refresh_status_colors()
+
+    def _refresh_dashboard_context(self):
+        bar = getattr(self, "_dash_context_bar", None)
+        if not bar:
+            return
+        try:
+            if not bar.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for w in bar.winfo_children():
+            w.destroy()
+        C = self.C
+        q_sum = summarize_queue_items(self.queue_items)
+        msg = None
+        accent_c = C["warn"]
+        btn_txt = None
+        btn_cmd = None
+        if self.running and self._quiet_paused:
+            end_s = self.v_quiet_end.get().strip() or "07:00"
+            msg = f"🌙  Quiet Hours active until {end_s} — uploads are paused automatically"
+            accent_c = C["purple"]
+            btn_txt = "Override Now"
+            btn_cmd = self._override_quiet_hours
+        elif self.running and self.v_health.get() == "Offline":
+            msg = "📡  Internet connection unavailable — waiting to resume automatically"
+            accent_c = C["err"]
+            btn_txt = "Check Now"
+            btn_cmd = lambda: threading.Thread(target=self._network_probe, daemon=True).start()
+        elif q_sum["errors"] > 0:
+            msg = f"⚠️  {q_sum['errors']:,} failed upload(s) in Activity & Queue"
+            accent_c = C["warn"]
+            btn_txt = "Inspect Errors →"
+            btn_cmd = lambda: self._jump_to_queue_filter("Errors")
+        if not msg:
+            bar.grid_remove()
+            return
+        bar.configure(bg=C["card2"], highlightbackground=accent_c, highlightthickness=1)
+        bar.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        tk.Label(bar, text=msg, font=("Segoe UI", 8, "bold"), bg=C["card2"], fg=accent_c, anchor="w").pack(side="left", padx=10, pady=6)
+        if btn_txt and btn_cmd:
+            self._big_btn(
+                bar,
+                btn_txt,
+                btn_cmd,
+                bg=C["tag"],
+                fg=accent_c,
+                padx=10,
+                pady=3,
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="right", padx=8, pady=4)
+
     def _refresh_status_colors(self):
         C = self.C
+        health = self.v_health.get()
+        self.v_health_pill.set(f"● {health}")
+        self.v_queue_pill.set(f"📋 {self.v_queue.get()}")
+        self.v_speed_pill.set(f"⚡ {self.v_speed.get()}")
         if not self.running:
             clr = C["sub"]
             border_clr = C["border"]
         elif self.paused or self._quiet_paused:
             clr = C["warn"]
             border_clr = C["warn"]
-        elif self.v_health.get() == "Offline":
+        elif health == "Offline":
             clr = C["err"]
             border_clr = C["err"]
-        elif self.v_health.get() == "Attention":
+        elif health == "Attention":
             clr = C["done"]
             border_clr = C["warn"]
         else:
@@ -2461,11 +2921,13 @@ class App(tk.Tk):
         except tk.TclError:
             pass
         pill = getattr(self, "_summary_pill_lbl", None)
+        h_clr = C["done"] if health == "Healthy" else (C["err"] if health == "Offline" else C["warn"])
         try:
             if pill and pill.winfo_exists():
-                pill.configure(highlightbackground=border_clr)
+                pill.configure(fg=h_clr, highlightbackground=h_clr if health != "Healthy" else C["border"])
         except tk.TclError:
             pass
+        self._refresh_dashboard_context()
 
     def _style_entry(self, entry):
         """Attach subtle accent focus border highlights to tk.Entry widgets."""
@@ -3452,20 +3914,40 @@ class App(tk.Tk):
         C = self.C
         outer.grid_rowconfigure(5, weight=1)
 
-        # Header + Quick Status pill
+        # Header + Interactive Status Pill Bar (Queue / Speed / Health Diagnostics)
         hdr = self._page_header(outer, "Dashboard", "Real-time multi-destination backup overview", row=0)
-        self._summary_pill_lbl = tk.Label(
-            hdr,
-            textvariable=self.v_summary,
-            font=("Segoe UI", 9, "bold"),
-            bg=C["tag"],
-            fg=C["text"],
-            padx=12,
-            pady=6,
-            highlightbackground=C["border"],
-            highlightthickness=1,
+        pill_bar = tk.Frame(hdr, bg=C["bg"])
+        pill_bar.grid(row=0, column=1, rowspan=2, sticky="e")
+
+        def _make_hdr_pill(var, cmd, fg_clr, tip):
+            lbl = tk.Label(
+                pill_bar,
+                textvariable=var,
+                font=("Segoe UI", 9, "bold"),
+                bg=C["tag"],
+                fg=fg_clr,
+                padx=11,
+                pady=6,
+                highlightbackground=C["border"],
+                highlightthickness=1,
+                cursor="hand2",
+            )
+            lbl.pack(side="left", padx=(6, 0))
+            lbl.bind("<Button-1>", lambda _e: cmd())
+            lbl.bind("<Enter>", lambda _e, w=lbl: w.configure(bg=self.C["hover"]))
+            lbl.bind("<Leave>", lambda _e, w=lbl: w.configure(bg=self.C["tag"]))
+            self._attach_tooltip(lbl, tip)
+            return lbl
+
+        _make_hdr_pill(self.v_queue_pill, lambda: self._jump_to_queue_filter("Active"), C["accent2"], "Click to open pending queue")
+        _make_hdr_pill(self.v_speed_pill, self._cycle_quick_speed, C["text"], "Live upload speed — click to cycle speed limit")
+        self._summary_pill_lbl = _make_hdr_pill(
+            self.v_health_pill,
+            self._open_health_diagnostics,
+            C["done"],
+            "Click to run System Health & Readiness Diagnostics",
         )
-        self._summary_pill_lbl.grid(row=0, column=1, rowspan=2, sticky="e")
+        self._dash_health_pill = self._summary_pill_lbl
 
         # Hero Status + Live Progress Bar card
         status_card = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -3492,6 +3974,7 @@ class App(tk.Tk):
         self.dash_progress = LiveProgressBar(status_card, C, height=10)
         self.dash_progress.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
         self.dash_progress.set_progress(self.current_progress)
+        self._dash_context_bar = tk.Frame(status_card, bg=C["card2"])
         self._refresh_status_colors()
 
         # Big Primary Action Controls
@@ -3570,11 +4053,13 @@ class App(tk.Tk):
         for col, (lbl, var, clr, click_cmd, tip_text) in enumerate(stat_specs):
             f = tk.Frame(sc, bg=C["card"], highlightbackground=C["border"], highlightthickness=1, cursor="hand2")
             f.grid(row=0, column=col, padx=(0 if col == 0 else 4, 0), sticky="ew")
+            top_bar = tk.Frame(f, bg=clr, height=3)
+            top_bar.pack(fill="x")
             v_lbl = tk.Label(f, textvariable=var, font=("Consolas", 17, "bold"), bg=C["card"], fg=clr, cursor="hand2")
-            v_lbl.pack(pady=(10, 2))
+            v_lbl.pack(pady=(8, 2))
             t_lbl = tk.Label(f, text=lbl, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"], cursor="hand2")
             t_lbl.pack(pady=(0, 10))
-            for w in (f, v_lbl, t_lbl):
+            for w in (f, top_bar, v_lbl, t_lbl):
                 w.bind("<Button-1>", lambda _e, cmd=click_cmd: cmd())
                 w.bind("<Enter>", lambda _e, card=f, hc=clr: card.configure(highlightbackground=hc))
                 w.bind("<Leave>", lambda _e, card=f: card.configure(highlightbackground=self.C["border"]))
@@ -3712,6 +4197,10 @@ class App(tk.Tk):
         btn_bar = tk.Frame(hdr, bg=C["bg"])
         btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
         self._big_btn(
+            btn_bar, "📋  Pending Explorer", self._open_pending_explorer,
+            bg=C["tag"], fg=C["accent"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+        self._big_btn(
             btn_bar, "🔎  Preview Scan", self._open_preview_scan,
             bg=C["tag"], fg=C["text"], hover=C["hover"], padx=14, pady=9, font=("Segoe UI", 9, "bold"),
         ).pack(side="left", padx=(0, 6))
@@ -3739,7 +4228,25 @@ class App(tk.Tk):
             empty.grid(row=0, column=0, sticky="ew", pady=8)
             tk.Label(empty, text="📁  No folders added yet. Click 'Add Folder' to begin backing up.", font=("Segoe UI", 11), bg=C["card"], fg=C["sub"], pady=30).pack()
             return
-        for i, folder in enumerate(self.watch_folders):
+        sum_card = tk.Frame(frame, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+        sum_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        sum_card.grid_columnconfigure(0, weight=1)
+        sum_left = tk.Frame(sum_card, bg=C["card2"])
+        sum_left.grid(row=0, column=0, sticky="w", padx=14, pady=8)
+        tk.Label(sum_left, text=f"{self.v_folders_n.get()}  •  {self.v_files_n.get()}", font=("Segoe UI", 10, "bold"), bg=C["card2"], fg=C["text"]).pack(side="left")
+        tk.Label(sum_left, textvariable=self.v_coverage_n, font=("Segoe UI", 9, "bold"), bg=C["card2"], fg=C["accent"]).pack(side="left", padx=(12, 0))
+        self._big_btn(
+            sum_card,
+            "📋  Inspect All Pending",
+            self._open_pending_explorer,
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).grid(row=0, column=1, sticky="e", padx=12, pady=6)
+
+        for i, folder in enumerate(self.watch_folders, start=1):
             is_paused = folder in self.paused_folders
             exists = os.path.isdir(folder)
             card = tk.Frame(
@@ -3791,6 +4298,18 @@ class App(tk.Tk):
 
             actions = tk.Frame(card, bg=C["card"])
             actions.grid(row=0, column=2, sticky="e", padx=12, pady=10)
+            pend_n = int(cov.get("pending_files", 0)) if isinstance(cov, dict) else 0
+            pend_lbl = f"📋 Pending ({pend_n:,})" if pend_n > 0 else "📋 Pending"
+            self._big_btn(
+                actions,
+                pend_lbl,
+                lambda f=folder: self._open_pending_explorer([f], title=f"Pending Files — {os.path.basename(f) or f}"),
+                bg=C["tag"],
+                fg=C["accent"] if pend_n > 0 else C["text"],
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 9, "bold" if pend_n > 0 else "normal"),
+            ).pack(side="left", padx=3)
             self._big_btn(
                 actions,
                 "▶ Resume" if is_paused else "⏸ Pause",
@@ -3825,7 +4344,7 @@ class App(tk.Tk):
             self._big_btn(
                 actions,
                 "✕",
-                lambda x=i: self._rm_folder_dash(x),
+                lambda x=i - 1: self._rm_folder_dash(x),
                 bg=C["tag"],
                 fg=C["err"],
                 padx=10,
@@ -4626,6 +5145,16 @@ class App(tk.Tk):
             padx=12,
             pady=6,
             font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        self._big_btn(
+            h_actions,
+            "🩺  Run Diagnostics",
+            self._open_health_diagnostics,
+            bg=C["tag"],
+            fg=C["purple"],
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 8, "bold"),
         ).pack(side="left")
 
         foot = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -4823,6 +5352,7 @@ class App(tk.Tk):
         self._big_btn(cio_btns, "📤  Export Config", self._export_config_ui, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🔍  Inspect / Forget Files…", self._open_history_inspector, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(cio_btns, "🩺  Health Diagnostics", self._open_health_diagnostics, bg=C["tag"], fg=C["purple"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🧹  Reset Upload History", self._reset_upload_history_ui, bg=C["tag"], fg=C["warn"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
 
         # 8. Keyboard Shortcuts Reference Card
@@ -5054,19 +5584,33 @@ class App(tk.Tk):
             )
             self.btn_pause._base_bg = self.C["warn"] if self.paused else self.C["tag"]
 
+    def _override_quiet_hours(self):
+        if not self.running or not self._quiet_paused:
+            return
+        self._quiet_override = True
+        self._quiet_paused = False
+        self._sync_limiter_pause()
+        self.v_status.set("⏸  Backup Paused" if self.paused else "🟢  Watching… (Quiet override)")
+        self._refresh_status_colors()
+        self._log("☀️  Quiet Hours overridden for the current window.", "accent2")
+        self._show_toast("Quiet Hours overridden until window ends", "info")
+
     def _check_quiet_hours_now(self):
         if not self.running:
             self._quiet_paused = False
+            self._quiet_override = False
             return
         in_quiet = self.v_quiet_enabled.get() and is_in_quiet_hours(self.v_quiet_start.get(), self.v_quiet_end.get())
-        if in_quiet and not self._quiet_paused:
+        if not in_quiet:
+            self._quiet_override = False
+        if in_quiet and not self._quiet_override and not self._quiet_paused:
             self._quiet_paused = True
             self._sync_limiter_pause()
             end_s = self.v_quiet_end.get().strip() or "07:00"
             self.v_status.set(f"🌙  Quiet Hours (until {end_s})")
             self._refresh_status_colors()
             self._log(f"🌙  Quiet Hours active — uploads paused until {end_s}.", "warn")
-        elif not in_quiet and self._quiet_paused:
+        elif (not in_quiet or self._quiet_override) and self._quiet_paused:
             self._quiet_paused = False
             self._sync_limiter_pause()
             if not self.paused:
@@ -5113,8 +5657,7 @@ class App(tk.Tk):
         if previous is True and current is False:
             self._log("Offline — waiting for internet connection", "warn")
         if current != previous:
-            self._post_ui(self.v_health.set, "Healthy" if current else "Offline")
-            self._post_ui(self._refresh_status_colors)
+            self._post_ui(self._recompute_health_status)
 
     def _post_ui(self, callback, *args):
         self.ui_events.put((callback, args))
@@ -5217,13 +5760,14 @@ class App(tk.Tk):
         elif status == "Error":
             if old.get("status") != "Error":
                 self.stats.record_destination_error(destination)
-            self.v_health.set("Attention")
-            self._refresh_status_colors()
+            self._recompute_health_status()
 
         q_sum = summarize_queue_items(self.queue_items)
         pending = q_sum["pending"]
         self.v_queue.set(str(pending))
         self.v_queue_badge.set(str(pending) if pending > 0 else "")
+        if status != "Error":
+            self._recompute_health_status()
         if pending == 0 and status in {"Completed", "Error", "Duplicate", "Skipped", "Removed"}:
             self.v_current.set("Idle — watching for new files" if self.running else "Idle")
             self._current_item_size = 0
@@ -5541,7 +6085,7 @@ class App(tk.Tk):
                 sink.enqueue(item["path"])
                 retried += 1
         if retried:
-            self.v_health.set("Healthy")
+            self._recompute_health_status()
             self._log(f"🔄  Re-queued {retried} failed upload(s).", "accent2")
         else:
             self._log("ℹ️  No failed items to retry.", "sub")
@@ -5574,6 +6118,7 @@ class App(tk.Tk):
         for key, item in list(self.queue_items.items()):
             if item.get("status") == status:
                 self.queue_items.pop(key, None)
+        self._recompute_health_status()
         self._repopulate_queue()
 
     def _clear_all_activity(self):
@@ -5582,6 +6127,7 @@ class App(tk.Tk):
                 self.cancelled_paths.add(item["path"])
         self.queue_items.clear()
         self.queue_order.clear()
+        self._recompute_health_status()
         self._repopulate_queue()
 
     def _export_queue_csv_ui(self):
@@ -5796,6 +6342,484 @@ class App(tk.Tk):
         self._last_history_dlg = dlg
         _load_async()
 
+    def _open_pending_explorer(self, folders: list[str] | None = None, title: str = "Pending Files Explorer"):
+        """Inspect unbacked eligible files off-thread and selectively queue or ignore them."""
+        target_folders = list(folders) if folders is not None else (
+            [f for f in self.watch_folders if f not in self.paused_folders] or list(self.watch_folders)
+        )
+        if not target_folders:
+            messagebox.showinfo("No folders", "Add at least one folder in Backup Sources first.")
+            return
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title(title)
+        dlg.geometry("860x560")
+        dlg.minsize(680, 440)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        stop_ev = threading.Event()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (stop_ev.set(), dlg.destroy()))
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 8))
+        tk.Label(hdr, text=f"📋  {title}", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        status_lbl = tk.Label(hdr, text="⏳  Scanning folders for pending files…", font=("Segoe UI", 9), bg=C["bg"], fg=C["accent"])
+        status_lbl.pack(anchor="w", pady=(2, 0))
+
+        bar = tk.Frame(dlg, bg=C["bg"])
+        bar.pack(fill="x", padx=20, pady=(4, 8))
+        search_var = tk.StringVar()
+        dest_var = tk.StringVar(value="All")
+        tk.Label(bar, text="Filter:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
+        s_box, _s_entry = self._make_search_box(bar, search_var, width=24)
+        s_box.pack(side="left", padx=(0, 10))
+        om = tk.OptionMenu(bar, dest_var, "All", "Telegram", "Google Drive", ">50 MB (TG Skip)")
+        self._style_option_menu(om)
+        om.pack(side="left")
+        summary_var = tk.StringVar(value="")
+        tk.Label(bar, textvariable=summary_var, font=("Consolas", 8, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="right")
+
+        tree_frame = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tree_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        tree_frame.grid_rowconfigure(0, weight=1)
+        tree_frame.grid_columnconfigure(0, weight=1)
+        cols = ("name", "size", "category", "dest", "folder")
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended")
+        for c_id, heading, w in [
+            ("name", "File", 200),
+            ("size", "Size", 88),
+            ("category", "Category", 120),
+            ("dest", "Pending For", 115),
+            ("folder", "Folder", 270),
+        ]:
+            tree.heading(c_id, text=heading)
+            tree.column(c_id, width=w, anchor="w")
+        tree.tag_configure("even", background=C["bg"], foreground=C["text"])
+        tree.tag_configure("odd", background=C["odd_row"], foreground=C["text"])
+        tree.tag_configure("oversized", foreground=C["warn"])
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=sb.set)
+
+        pending_state = {"res": {"items": [], "total_pending": 0, "total_bytes": 0, "oversized_tg": 0, "truncated": False}, "by_iid": {}, "filtered": []}
+
+        def _populate():
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            tree.delete(*tree.get_children())
+            pending_state["by_iid"].clear()
+            items = pending_state["res"].get("items", [])
+            filtered = filter_pending_files(items, query=search_var.get(), dest_filter=dest_var.get())
+            pending_state["filtered"] = filtered
+            for idx, rec in enumerate(filtered):
+                iid = f"p_{idx}"
+                pending_state["by_iid"][iid] = rec
+                zebra = "odd" if (idx % 2) else "even"
+                tags = (zebra, "oversized") if rec.get("oversized_tg") else (zebra,)
+                tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(rec["name"], format_bytes(rec["size"]), rec["category"], rec["dest_label"], rec["folder"]),
+                    tags=tags,
+                )
+            shown_bytes = sum(int(r.get("size", 0) or 0) for r in filtered)
+            summary_var.set(f"Shown: {len(filtered):,} ({format_bytes(shown_bytes)})")
+
+        def _load_async():
+            try:
+                if dlg.winfo_exists():
+                    status_lbl.configure(text="⏳  Scanning folders for pending files…", fg=C["accent"])
+            except tk.TclError:
+                return
+            file_filter = self._build_file_filter()
+            recursive = self.v_sub.get()
+            tg_enabled = self.v_telegram_enabled.get()
+            drive_enabled = self.v_drive_enabled.get()
+            if self.uploader and hasattr(self.uploader, "history"):
+                with self.uploader.history._lock:
+                    tg_hist = set(self.uploader.history._items)
+            else:
+                tg_hist = load_hist(HISTORY_FILE) if tg_enabled else set()
+            if self.drive_uploader:
+                with self.drive_uploader._history_lock:
+                    gd_hist = set(self.drive_uploader.uploaded)
+            else:
+                try:
+                    from drive_backup import DRIVE_HISTORY_FILE, _load_history
+                    gd_hist = _load_history(DRIVE_HISTORY_FILE) if drive_enabled else set()
+                except Exception:
+                    gd_hist = set()
+
+            def _worker():
+                tg_paths, gd_paths = extract_history_paths(tg_hist, gd_hist)
+                res = collect_pending_files(
+                    target_folders,
+                    file_filter,
+                    recursive=recursive,
+                    tg_paths=tg_paths,
+                    gd_paths=gd_paths,
+                    tg_enabled=tg_enabled,
+                    drive_enabled=drive_enabled,
+                    limit=1000,
+                    stop_event=stop_ev,
+                )
+
+                def _apply():
+                    try:
+                        if not dlg.winfo_exists():
+                            return
+                    except tk.TclError:
+                        return
+                    pending_state["res"] = res
+                    trunc_note = " (showing first 1,000)" if res.get("truncated") else ""
+                    if res["total_pending"] == 0:
+                        status_lbl.configure(text="✅  Everything eligible in these folders is already backed up.", fg=C["done"])
+                    else:
+                        status_lbl.configure(
+                            text=f"📦  {res['total_pending']:,} pending file(s) • {format_bytes(res['total_bytes'])}{trunc_note}",
+                            fg=C["text"],
+                        )
+                    _populate()
+
+                if not stop_ev.is_set():
+                    self._post_ui(_apply)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _enqueue_records(recs: list[dict]):
+            if not recs:
+                messagebox.showinfo("No files", "No pending files selected to queue.", parent=dlg)
+                return
+            if not self.running:
+                self._start_backup()
+                if not self.running:
+                    messagebox.showwarning("Not configured", "Please configure at least one active destination before queueing uploads.", parent=dlg)
+                    return
+            queued_ops = 0
+            for rec in recs:
+                fpath = rec.get("path", "")
+                if not fpath or not os.path.isfile(fpath):
+                    continue
+                self.cancelled_paths.discard(fpath)
+                sent = False
+                if rec.get("missing_tg") and self.uploader:
+                    self.uploader.enqueue(fpath)
+                    queued_ops += 1
+                    sent = True
+                if rec.get("missing_gd") and self.drive_uploader:
+                    self.drive_uploader.enqueue(fpath)
+                    queued_ops += 1
+                    sent = True
+                if not sent:
+                    for sink in self.sinks:
+                        sink.enqueue(fpath)
+                        queued_ops += 1
+            if queued_ops:
+                self._log(f"📤  Pending Explorer queued {len(recs):,} file(s) ({queued_ops:,} transfer(s)).", "accent")
+                self._show_toast(f"Queued {len(recs):,} pending file(s)", "done")
+
+        def _queue_selected():
+            sel = tree.selection()
+            recs = [pending_state["by_iid"][i] for i in sel if i in pending_state["by_iid"]]
+            _enqueue_records(recs)
+
+        def _queue_all_shown():
+            recs = list(pending_state.get("filtered") or ())
+            _enqueue_records(recs)
+
+        def _ignore_selected_ext():
+            sel = tree.selection()
+            if not sel or sel[0] not in pending_state["by_iid"]:
+                messagebox.showinfo("No selection", "Select a pending file to add its extension or name to ignore patterns.", parent=dlg)
+                return
+            rec = pending_state["by_iid"][sel[0]]
+            ext = Path(rec["name"]).suffix.lower()
+            pat = f"*{ext}" if ext else rec["name"]
+            merged = merge_ignore_patterns(self.v_ignore_patterns.get(), [pat])
+            self.v_ignore_patterns.set(", ".join(merged))
+            self._save()
+            self._update_filter_test()
+            self._update_fc_async()
+            self._log(f"🛡️  Added ignore pattern '{pat}' from Pending Explorer.", "warn")
+            self._show_toast(f"Ignored pattern {pat}", "warn")
+            _load_async()
+
+        def _open_sel_folder():
+            sel = tree.selection()
+            if not sel or sel[0] not in pending_state["by_iid"]:
+                return
+            folder = pending_state["by_iid"][sel[0]]["folder"]
+            if not open_in_explorer(folder):
+                messagebox.showwarning("Folder not found", f"Could not open:\n{folder}", parent=dlg)
+
+        search_var.trace_add("write", lambda *_: _populate())
+        dest_var.trace_add("write", lambda *_: _populate())
+        tree.bind("<Double-1>", lambda _e: _open_sel_folder())
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+        self._big_btn(btn_row, "📤  Queue Selected", _queue_selected, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(btn_row, "📤  Queue All Shown", _queue_all_shown, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(btn_row, "🚫  Ignore Pattern", _ignore_selected_ext, bg=C["tag"], fg=C["warn"], padx=12, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(btn_row, "📂  Open Folder", _open_sel_folder, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(0, 8))
+        self._big_btn(btn_row, "🔄  Refresh", _load_async, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left")
+        self._big_btn(btn_row, "Close", lambda: (stop_ev.set(), dlg.destroy()), bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        dlg._pending_state = pending_state
+        dlg._pending_tree = tree
+        dlg._pending_search_var = search_var
+        dlg._pending_dest_var = dest_var
+        dlg._pending_populate = _populate
+        self._last_pending_dlg = dlg
+        _load_async()
+
+    def _open_health_diagnostics(self, live_probe: bool = True):
+        """Run off-thread readiness & health diagnostics and surface actionable fixes."""
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("System Health & Readiness Diagnostics")
+        dlg.geometry("740x540")
+        dlg.minsize(600, 440)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        stop_ev = threading.Event()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (stop_ev.set(), dlg.destroy()))
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 10))
+        hdr.grid_columnconfigure(0, weight=1)
+        tk.Label(hdr, text="🩺  System Health & Readiness", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+        status_lbl = tk.Label(hdr, text="⏳  Running pre-flight checks off main thread…", font=("Segoe UI", 9), bg=C["bg"], fg=C["accent"])
+        status_lbl.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        score_pill = tk.Label(
+            hdr,
+            text="…",
+            font=("Consolas", 10, "bold"),
+            bg=C["tag"],
+            fg=C["text"],
+            padx=12,
+            pady=6,
+            highlightbackground=C["border"],
+            highlightthickness=1,
+        )
+        score_pill.grid(row=0, column=1, rowspan=2, sticky="e")
+
+        body_sf = ScrollableFrame(dlg, bg=C["bg"])
+        body_sf.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        checks_frame = body_sf.inner
+
+        diag_state = {"report": None}
+
+        def _run_action(action: str):
+            if action == "open_folders":
+                dlg.destroy()
+                self._switch_tab("folders")
+            elif action == "open_destinations":
+                dlg.destroy()
+                self._switch_tab("destinations")
+            elif action == "open_settings":
+                dlg.destroy()
+                self._switch_tab("settings")
+            elif action == "open_activity":
+                dlg.destroy()
+                self._switch_tab("activity")
+            elif action == "open_history":
+                dlg.destroy()
+                self._open_history_inspector()
+            elif action == "retry_failed":
+                self._retry_all_failed()
+                _run_async()
+            elif action == "start_backup":
+                self._start_backup()
+                _run_async()
+            elif action == "resume_or_override":
+                if self._quiet_paused:
+                    self._override_quiet_hours()
+                elif self.paused:
+                    self._pause_resume()
+                _run_async()
+
+        def _render_report(report: dict):
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            diag_state["report"] = report
+            dlg._diag_report = report
+            overall = report.get("overall", "Healthy")
+            score = report.get("score", 100)
+            ov_clr = C["done"] if overall == "Healthy" else (C["err"] if overall == "Offline" else C["warn"])
+            status_lbl.configure(
+                text=f"{report.get('passed', 0)} passed  •  {report.get('warnings', 0)} warning(s)  •  {report.get('errors', 0)} error(s)",
+                fg=ov_clr,
+            )
+            score_pill.configure(text=f"● {overall} ({score}%)", fg=ov_clr, highlightbackground=ov_clr)
+            self.v_health.set(overall)
+            self._refresh_status_colors()
+
+            for w in checks_frame.winfo_children():
+                w.destroy()
+
+            action_labels = {
+                "open_folders": "Open Sources",
+                "open_destinations": "Destinations",
+                "open_settings": "Open Settings",
+                "open_activity": "Open Queue",
+                "open_history": "Inspect History",
+                "retry_failed": "Retry Failed",
+                "start_backup": "Start Backup",
+                "resume_or_override": "Resume Now",
+            }
+            for idx, chk in enumerate(report.get("checks", [])):
+                st = chk.get("status", "ok")
+                st_clr = C["done"] if st == "ok" else (C["err"] if st == "err" else C["warn"])
+                st_ico = "✅" if st == "ok" else ("❌" if st == "err" else "⚠️")
+                card = tk.Frame(checks_frame, bg=C["card"], highlightbackground=st_clr if st != "ok" else C["border"], highlightthickness=1)
+                card.grid(row=idx, column=0, sticky="ew", pady=4)
+                card.grid_columnconfigure(1, weight=1)
+                tk.Frame(card, bg=st_clr, width=4).grid(row=0, column=0, sticky="ns")
+                info = tk.Frame(card, bg=C["card"])
+                info.grid(row=0, column=1, sticky="ew", padx=12, pady=10)
+                tk.Label(info, text=f"{st_ico}  {chk.get('title', '')}", font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["text"], anchor="w").pack(anchor="w")
+                tk.Label(info, text=chk.get("detail", ""), font=("Segoe UI", 9), bg=C["card"], fg=C["sub"], anchor="w", wraplength=500, justify="left").pack(anchor="w", pady=(2, 0))
+                act = chk.get("action", "")
+                if act and act in action_labels:
+                    self._big_btn(
+                        card,
+                        action_labels[act],
+                        lambda a=act: _run_action(a),
+                        bg=C["tag"],
+                        fg=st_clr,
+                        padx=10,
+                        pady=5,
+                        font=("Segoe UI", 8, "bold"),
+                    ).grid(row=0, column=2, padx=12, pady=10)
+
+        def _run_async():
+            try:
+                if dlg.winfo_exists():
+                    status_lbl.configure(text="⏳  Running pre-flight checks off main thread…", fg=C["accent"])
+            except tk.TclError:
+                return
+            folders = list(self.watch_folders)
+            paused_folders = set(self.paused_folders)
+            tg_enabled = self.v_telegram_enabled.get()
+            tok = self.v_token.get().strip()
+            chat = self.v_chat.get().strip()
+            tg_configured = bool(tok and chat)
+            drive_enabled = self.v_drive_enabled.get()
+            drive_creds = self.v_drive_credentials.get().strip()
+            drive_configured = bool(drive_creds)
+            drive_pkg_ok = drive_available()
+            running = self.running
+            paused = self.paused
+            quiet_paused = self._quiet_paused
+            pause_offline = self.v_pause_offline.get()
+            q_sum = summarize_queue_items(self.queue_items)
+            q_warn = safe_int(self.v_queue_warning.get(), 2500, 1)
+
+            def _worker():
+                net_ok = network_available() if (live_probe or pause_offline) else None
+                tg_live_ok = None
+                tg_live_note = ""
+                if live_probe and tg_enabled and tg_configured and net_ok:
+                    loop = asyncio.new_event_loop()
+                    try:
+                        async def _probe_tg():
+                            async with Bot(token=tok) as bot:
+                                info = await bot.get_me()
+                                return f"@{info.username}"
+                        tg_live_note = loop.run_until_complete(_probe_tg())
+                        tg_live_ok = True
+                    except Exception as exc:
+                        tg_live_ok = False
+                        tg_live_note = str(exc)[:80]
+                    finally:
+                        loop.close()
+
+                drive_live_ok = None
+                drive_live_note = ""
+                if live_probe and drive_enabled and drive_configured and drive_pkg_ok and net_ok:
+                    try:
+                        from drive_backup import DRIVE_TOKEN_FILE
+                        if self.drive_client and self.drive_client.service:
+                            self.drive_client.test_connection()
+                            drive_live_ok = True
+                            drive_live_note = "token active"
+                        elif os.path.isfile(DRIVE_TOKEN_FILE):
+                            drive_live_ok = True
+                            drive_live_note = "OAuth token cached"
+                        else:
+                            drive_live_ok = None
+                    except Exception as exc:
+                        drive_live_ok = False
+                        drive_live_note = str(exc)[:80]
+
+                try:
+                    from drive_backup import DRIVE_HISTORY_FILE
+                    gd_path = DRIVE_HISTORY_FILE
+                except Exception:
+                    gd_path = None
+                try:
+                    recs = annotate_history_existence(load_history_records(HISTORY_FILE, gd_path))
+                    missing_hist_cnt = sum(1 for r in recs if not r.get("exists", True))
+                except Exception:
+                    missing_hist_cnt = 0
+
+                report = evaluate_backup_readiness(
+                    watch_folders=folders,
+                    paused_folders=paused_folders,
+                    tg_enabled=tg_enabled,
+                    tg_configured=tg_configured,
+                    drive_enabled=drive_enabled,
+                    drive_configured=drive_configured,
+                    drive_pkg_ok=drive_pkg_ok,
+                    running=running,
+                    paused=paused,
+                    quiet_paused=quiet_paused,
+                    network_ok=net_ok,
+                    queue_pending=q_sum["pending"],
+                    queue_errors=q_sum["errors"],
+                    queue_warning=q_warn,
+                    tg_live_ok=tg_live_ok,
+                    tg_live_note=tg_live_note,
+                    drive_live_ok=drive_live_ok,
+                    drive_live_note=drive_live_note,
+                    missing_history_count=missing_hist_cnt,
+                    writable_paths=[CONFIG_FILE, HISTORY_FILE, STATS_FILE],
+                )
+                if not stop_ev.is_set():
+                    self._post_ui(_render_report, report)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _copy_report():
+            rep = diag_state.get("report")
+            if not rep:
+                return
+            txt = format_diagnostics_report(rep)
+            self.clipboard_clear()
+            self.clipboard_append(txt)
+            self.update_idletasks()
+            self._show_toast("Diagnostic report copied to clipboard", "done")
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+        self._big_btn(btn_row, "🔄  Re-run Checks", _run_async, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(btn_row, "📋  Copy Report", _copy_report, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left")
+        self._big_btn(btn_row, "Close", lambda: (stop_ev.set(), dlg.destroy()), bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        dlg._diag_report = None
+        dlg._diag_render = _render_report
+        self._last_diag_dlg = dlg
+        _run_async()
+
     # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
 
     def _start_backup(self):
@@ -5808,6 +6832,7 @@ class App(tk.Tk):
         self.limiter.set_paused(False)
         self.paused = False
         self._quiet_paused = False
+        self._quiet_override = False
 
         if not self.watch_folders:
             self._log("⚠  Add at least one folder first.", "warn")
@@ -5949,6 +6974,7 @@ class App(tk.Tk):
         self.running = False
         self.paused = False
         self._quiet_paused = False
+        self._quiet_override = False
         self.v_status.set("⏹  Stopped")
         self.v_current.set("Idle — backup stopped")
         self.v_destination.set("—")
@@ -6138,7 +7164,17 @@ class App(tk.Tk):
             font=("Segoe UI", 9, "bold"),
             state="disabled",
         )
-        queue_btn.pack(side="left")
+        queue_btn.pack(side="left", padx=(0, 8))
+        self._big_btn(
+            btn_row,
+            "📋  Inspect Pending…",
+            lambda: (stop_ev.set(), dlg.destroy(), self._open_pending_explorer()),
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=12,
+            pady=8,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
         self._big_btn(
             btn_row, "Close", lambda: (stop_ev.set(), dlg.destroy()),
             bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9),
@@ -6252,6 +7288,7 @@ class App(tk.Tk):
         peak = max(self.speed_hist or [0.0])
         lbl = f"{bps / 1024:.1f} KB/s" if bps < 1048576 else f"{bps / 1048576:.2f} MB/s"
         self.v_speed.set(lbl)
+        self.v_speed_pill.set(f"⚡ {lbl}")
         self.v_avg_speed.set(format_bytes(avg) + "/s")
         self.v_peak_speed.set(format_bytes(peak) + "/s")
         if self._current_item_size > 0 and 0.0 < self.current_progress < 1.0:
@@ -6345,6 +7382,7 @@ class App(tk.Tk):
                                 self._render_folder_dash(self._folders_container)
                         except tk.TclError:
                             pass
+                    self._recompute_health_status()
                 self._post_ui(_apply)
 
         threading.Thread(target=worker, daemon=True).start()
