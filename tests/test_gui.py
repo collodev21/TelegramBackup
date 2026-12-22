@@ -93,6 +93,38 @@ def _exercise_dashboard():
             app.update_idletasks()
             assert len(pdlg._pending_tree.get_children()) == 0
             pdlg.destroy()
+            # Exercise Duplicate Files Finder dialog & search filter
+            app._open_duplicate_finder([folder_tmp])
+            app.update_idletasks()
+            dupdlg = getattr(app, "_last_dup_dlg", None)
+            assert dupdlg is not None and dupdlg.winfo_exists()
+            dupdlg._dup_render({
+                "groups": [{
+                    "hash": "deadbeef12345678",
+                    "size": 2048,
+                    "count": 2,
+                    "wasted_bytes": 2048,
+                    "paths": [
+                        {"path": str(sample_pending), "name": "pending_doc.txt", "folder": folder_tmp, "in_tg": True, "in_gd": False},
+                        {"path": str(Path(folder_tmp) / "copy_doc.txt"), "name": "copy_doc.txt", "folder": folder_tmp, "in_tg": False, "in_gd": False},
+                    ],
+                }],
+                "total_groups": 1,
+                "total_duplicate_files": 1,
+                "total_wasted_bytes": 2048,
+                "scanned_files": 4,
+                "truncated": False,
+                "cancelled": False,
+            })
+            app.update_idletasks()
+            assert len(dupdlg._dup_tree.get_children()) == 1
+            dupdlg._dup_search_var.set("copy_doc")
+            app.update_idletasks()
+            assert len(dupdlg._dup_tree.get_children()) == 1
+            dupdlg._dup_search_var.set("nomatch_xyz")
+            app.update_idletasks()
+            assert len(dupdlg._dup_tree.get_children()) == 0
+            dupdlg.destroy()
             app.watch_folders = []
             app.folder_counts.clear()
             app.folder_coverage.clear()
@@ -132,7 +164,8 @@ def _exercise_dashboard():
         # Config round-trip & backward compatibility check
         exported = app._collect_config_dict()
         assert "custom_extensions" in exported
-        app._apply_config_dict({"theme": "dark"})  # legacy payload without custom_extensions
+        assert "caption_template" in exported
+        app._apply_config_dict({"theme": "dark"})  # legacy payload without custom_extensions/caption_template
         # Exercise Ctrl+F search focus helper
         app._focus_queue_search()
         assert hasattr(app, "_queue_search_entry") and app._queue_search_entry.winfo_exists()
@@ -192,8 +225,13 @@ def _exercise_dashboard():
         assert app._toast_frame is not None and app._toast_frame.winfo_exists()
         app._dismiss_toast()
         assert app._toast_frame is None
-        # Exercise History Inspector dialog & Missing on disk filter on settings tab
+        # Exercise History Inspector dialog, Caption Templates & Missing on disk filter on settings tab
         app._switch_tab("settings")
+        app.update_idletasks()
+        app._apply_caption_preset("Compact")
+        app.update_idletasks()
+        assert "quarterly_report.pdf" in app._caption_preview_var.get()
+        app._apply_caption_preset("Standard")
         app.update_idletasks()
         app._open_history_inspector()
         app.update_idletasks()
@@ -207,8 +245,8 @@ def _exercise_dashboard():
         app.update_idletasks()
         assert app._active_tab == "activity"
         assert app._queue_status_filter.get() == "Errors"
-        # Exercise Light & Dark theme toggle (also refreshes stats & activity cleanly)
-        app._toggle_theme()
+        # Exercise Light & Dark theme toggle & segmented setter (also refreshes stats & activity cleanly)
+        app._set_theme("light")
         app.update_idletasks()
         assert app.theme_name.get() == "light"
         app._switch_tab("stats")

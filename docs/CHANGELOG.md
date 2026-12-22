@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.8] — 2026-12-22
+
+### Added
+- **Local Duplicate Files & Wasted-Space Finder (`scan_duplicate_files`, `export_duplicates_csv`, `_open_duplicate_finder`)**: Fast off-thread two-phase duplicate scanner (file-size grouping → partial head/tail MD5 → full MD5) across watched folders respecting `FileFilter` directory pruning, highlighting reclaimable disk space and Telegram/Drive backup status with one-click **Open Folder**, **Ignore Path Pattern**, and **Export CSV**.
+- **Customizable Telegram Caption Templates (`CAPTION_PRESETS`, `build_telegram_caption(..., template=..., folder=...)`)**: Personalize uploaded file captions using `Standard`, `Compact`, `Detailed`, or `Minimal` presets or custom placeholders (`{filename}`, `{size}`, `{folder}`, `{category}`, `{date}`, `{time}`, `{machine_id}`, `{version}`) with full HTML escaping, live preview in Settings, and backward-compatible `caption_template` persistence.
+
+### UI Polish
+- **Segmented Sidebar Theme Switcher & Unified Capsule Meters (`draw_capsule_bar`)**: Replaced the single theme button with a sleek `🌙 Dark` / `☀️ Light` segmented pill switcher in the sidebar, dynamic system tray tooltip status sync, and unified rounded capsule progress/coverage bars across Dashboard, Backup Sources, and Statistics.
+- **Elevated `DailyTrendChart` & Stacked Destination Share Bar**: Upgraded `DailyTrendChart` with top-rounded bars and an edge-clamped floating canvas hover callout pill, plus a proportional stacked Telegram vs Google Drive share bar in Statistics across Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.7] — 2026-12-20
 
 ### Added

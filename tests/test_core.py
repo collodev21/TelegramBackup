@@ -20,12 +20,14 @@ from drive_backup import (
 )
 from telegram import InputFile
 from telegram_backup_v3 import (
+    CAPTION_PRESETS,
     IGNORE_PRESETS,
     VERSION,
     FileFilter,
     FolderWatcher,
     HistoryStore,
     StatsManager,
+    Uploader,
     annotate_history_existence,
     build_telegram_caption,
     classify_file_category,
@@ -36,6 +38,7 @@ from telegram_backup_v3 import (
     estimate_eta,
     evaluate_backup_readiness,
     export_config_file,
+    export_duplicates_csv,
     export_queue_csv,
     export_stats_csv,
     extract_history_paths,
@@ -60,6 +63,7 @@ from telegram_backup_v3 import (
     parse_rescan_interval,
     preview_backup_scan,
     remove_history_keys,
+    scan_duplicate_files,
     should_run_auto_rescan,
     sort_queue_items,
     summarize_queue_items,
@@ -742,7 +746,7 @@ def test_v56_destination_analytics_and_history_audit():
 
 
 def test_v57_pending_explorer_and_readiness_diagnostics():
-    assert VERSION == "v5.7"
+    assert VERSION.startswith("v5.")
 
     ff = FileFilter(
         exts=[".md", ".txt"],
@@ -871,9 +875,96 @@ def test_v57_pending_explorer_and_readiness_diagnostics():
         assert offline["overall"] == "Offline"
 
         report_txt = format_diagnostics_report(attention)
-        assert "TelegramBackup v5.7" in report_txt
+        assert "TelegramBackup v5." in report_txt
         assert "Overall Status: Attention" in report_txt
         assert "[WARN] Watched Folders:" in report_txt
+
+
+def test_v58_duplicate_scanner_and_caption_templates():
+    assert VERSION == "v5.8"
+
+    # 1. Custom Telegram Caption Templates + HTML escaping + unknown placeholder safety
+    std_cap = build_telegram_caption("a<b&c>.txt", 2048, machine_id="PC01", timestamp="2026-12-22 10:00:00")
+    assert "TelegramBackup v5.8" in std_cap
+    assert "a&lt;b&amp;c&gt;.txt" in std_cap
+
+    compact_cap = build_telegram_caption(
+        "C:/work/my_<report>.pdf",
+        1048576,
+        machine_id="PC01",
+        timestamp="2026-12-22 10:05:00",
+        template=CAPTION_PRESETS["Compact"],
+    )
+    assert "my_&lt;report&gt;.pdf" in compact_cap
+    assert "1.00 MB" in compact_cap
+    assert "PC01" in compact_cap
+
+    detailed_cap = build_telegram_caption(
+        "photo.png",
+        4096,
+        machine_id="PC99",
+        timestamp="2026-12-22 18:30:00",
+        template="[{folder}] {category} {date} {time} {unknown_tok}",
+        folder="Vacation <2026>",
+    )
+    assert "[Vacation &lt;2026&gt;]" in detailed_cap
+    assert "Images" in detailed_cap
+    assert "2026-12-22 18:30:00" in detailed_cap
+    assert "{unknown_tok}" in detailed_cap
+
+    # Uploader accepts optional caption_template while remaining backward compatible
+    up = Uploader("tok", "chat", {"log": lambda *_: None, "stat": lambda *_: None, "count": lambda *_: None, "skip": lambda *_: None, "speed": lambda *_: None}, caption_template=CAPTION_PRESETS["Minimal"])
+    assert up.caption_template == CAPTION_PRESETS["Minimal"]
+
+    # 2. Local Duplicate Files Scanner & CSV Export
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "watched"
+        (root / "sub").mkdir(parents=True)
+        (root / "node_modules").mkdir(parents=True)
+
+        payload_a = b"identical-content-block-" * 5000  # >100 KB tests partial + full MD5
+        payload_b = b"unique-content-block-" * 100
+        payload_same_len = (b"X" * (len(payload_a) - 1)) + b"Y"
+
+        f1 = root / "archive.bin"
+        f2 = root / "sub" / "archive_copy.bin"
+        f3 = root / "same_size_different.bin"
+        f4 = root / "unique.txt"
+        f5 = root / "empty.txt"
+        f6 = root / "node_modules" / "archive_ignored.bin"
+
+        f1.write_bytes(payload_a)
+        f2.write_bytes(payload_a)
+        f3.write_bytes(payload_same_len)
+        f4.write_bytes(payload_b)
+        f5.write_bytes(b"")
+        f6.write_bytes(payload_a)
+
+        ff = FileFilter(exts=[], smart_ignore=True, ignore_patterns=["node_modules/*"])
+        tg_paths, gd_paths = extract_history_paths({f"{f1}::abc"}, set())
+        rep = scan_duplicate_files(
+            [str(root)],
+            file_filter=ff,
+            recursive=True,
+            tg_paths=tg_paths,
+            gd_paths=gd_paths,
+        )
+        assert rep["total_groups"] == 1
+        assert rep["total_duplicate_files"] == 1
+        assert rep["total_wasted_bytes"] == len(payload_a)
+        grp = rep["groups"][0]
+        assert grp["count"] == 2
+        paths_map = {Path(e["path"]).name: e for e in grp["paths"]}
+        assert set(paths_map.keys()) == {"archive.bin", "archive_copy.bin"}
+        assert paths_map["archive.bin"]["in_tg"] is True
+        assert paths_map["archive_copy.bin"]["in_tg"] is False
+
+        csv_out = Path(tmp) / "dups.csv"
+        rows_written = export_duplicates_csv(rep, str(csv_out))
+        assert rows_written == 2
+        with open(csv_out, encoding="utf-8") as handle:
+            rows = list(csv.reader(handle))
+        assert rows[0][0] == "Group" and len(rows) == 3
 
 
 if __name__ == "__main__":
@@ -889,4 +980,5 @@ if __name__ == "__main__":
     test_v55_custom_extensions_folder_coverage_and_dest_filter()
     test_v56_destination_analytics_and_history_audit()
     test_v57_pending_explorer_and_readiness_diagnostics()
+    test_v58_duplicate_scanner_and_caption_templates()
     print("core tests passed")

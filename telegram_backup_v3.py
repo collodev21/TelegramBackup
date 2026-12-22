@@ -1,26 +1,27 @@
 """
-TelegramBackup v5.7
+TelegramBackup v5.8
 ===================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.7
+Version : 5.8
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.7 Highlights:
-  - Pending Files Explorer & Selective Queueing (collect_pending_files,
-    filter_pending_files): inspect unbacked files per folder or globally, see
-    exact Telegram/Drive destination gaps and >50 MB notes, selectively queue
-    files, or add ignore patterns directly from the explorer.
-  - Pre-Flight System Health & Readiness Diagnostics (evaluate_backup_readiness,
-    format_diagnostics_report): off-thread verification of watched folders,
-    destination credentials & live APIs, network, queue errors, and local stores
-    with one-click remediation and secret-free report export.
-  - Interactive Dashboard Header Pill Bar, Hero Context Action Strip (with live
-    Quiet Hours Override & error jump), accent-topped Stat Cards, and average
-    reference line on DailyTrendChart across Dark and Light themes.
+v5.8 Highlights:
+  - Local Duplicate Files & Wasted-Space Finder (scan_duplicate_files,
+    export_duplicates_csv, _open_duplicate_finder): off-thread two-phase
+    size + partial/full MD5 scanner with FileFilter pruning, backup-status
+    tags, safe ignore-pattern exclusion, and CSV report export.
+  - Customizable Telegram Caption Templates (CAPTION_PRESETS,
+    build_telegram_caption(..., template=..., folder=...)): Standard, Compact,
+    Detailed, and Minimal presets plus custom HTML-safe placeholders with
+    live preview in Settings.
+  - Segmented Sidebar Dark/Light Pill Switcher, dynamic tray tooltip sync,
+    unified capsule progress/coverage bars (draw_capsule_bar), top-rounded
+    DailyTrendChart bars with floating canvas callouts, and stacked
+    destination share meter in Statistics.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -96,8 +97,25 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.7"
+VERSION      = "v5.8"
 AUTHOR       = "Made by 3ala"
+
+CAPTION_PRESETS = {
+    "Standard": "",
+    "Compact": "📦 <b>{filename}</b> ({size}) • <code>{machine_id}</code>",
+    "Detailed": (
+        "📦 <b>TelegramBackup {version}</b>\n"
+        "<code>{filename}</code>\n"
+        "📁 {folder}\n"
+        "📂 {category}  •  💾 {size}\n"
+        "📅 {date} {time}  •  🖥️ <code>{machine_id}</code>"
+    ),
+    "Minimal": "<code>{filename}</code> — {size}",
+}
+CAPTION_PLACEHOLDERS = [
+    "{filename}", "{size}", "{folder}", "{category}",
+    "{date}", "{time}", "{machine_id}", "{version}",
+]
 
 IGNORE_PRESETS = {
     "Dev Artifacts": ["node_modules/*", ".git/*", "__pycache__/*", ".venv/*", "*.pyc"],
@@ -598,6 +616,9 @@ class FileFilter:
         return False, reasons.get(reason, f"Excluded ({reason})")
 
 
+_CAPTION_TOKEN_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+
 def build_telegram_caption(
     filename: str,
     size_bytes: int,
@@ -605,20 +626,43 @@ def build_telegram_caption(
     version: str = VERSION,
     author: str = AUTHOR,
     timestamp: str | None = None,
+    template: str | None = None,
+    folder: str | None = None,
 ) -> str:
     """Build an HTML-escaped Telegram caption safe for arbitrary filenames."""
     safe_ver = html.escape(str(version))
-    safe_name = html.escape(os.path.basename(str(filename)))
+    base_name = os.path.basename(str(filename))
+    safe_name = html.escape(base_name)
     safe_mid = html.escape(str(machine_id or get_machine_id()))
     safe_author = html.escape(str(author))
-    ts = html.escape(timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    return (
-        f"📦 <b>TelegramBackup {safe_ver}</b>\n"
-        f"<code>{safe_name}</code>\n"
-        f"📅 {ts}\n"
-        f"💾 {format_bytes(size_bytes)}  •  🖥️ <code>{safe_mid}</code>\n"
-        f"<i>{safe_author}</i>"
-    )
+    ts_raw = timestamp or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts = html.escape(ts_raw)
+    tpl = str(template or "").strip()
+    if not tpl:
+        return (
+            f"📦 <b>TelegramBackup {safe_ver}</b>\n"
+            f"<code>{safe_name}</code>\n"
+            f"📅 {ts}\n"
+            f"💾 {format_bytes(size_bytes)}  •  🖥️ <code>{safe_mid}</code>\n"
+            f"<i>{safe_author}</i>"
+        )
+    ts_parts = ts_raw.split(" ", 1)
+    date_part = html.escape(ts_parts[0])
+    time_part = html.escape(ts_parts[1] if len(ts_parts) > 1 else "")
+    folder_raw = folder if folder is not None else os.path.basename(os.path.dirname(str(filename)))
+    tokens = {
+        "filename": safe_name,
+        "size": html.escape(format_bytes(size_bytes)),
+        "folder": html.escape(str(folder_raw or "Root")),
+        "category": html.escape(classify_file_category(base_name)),
+        "date": date_part,
+        "time": time_part,
+        "timestamp": ts,
+        "machine_id": safe_mid,
+        "version": safe_ver,
+        "author": safe_author,
+    }
+    return _CAPTION_TOKEN_RE.sub(lambda m: tokens.get(m.group(1), m.group(0)), tpl)
 
 
 def parse_hhmm(text: str) -> tuple[int, int] | None:
@@ -1571,6 +1615,171 @@ def format_diagnostics_report(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _partial_file_hash(path: str, chunk_size: int = 65536) -> str:
+    """Compute a fast MD5 signature from head + tail chunks for pre-filtering size collisions."""
+    h = hashlib.md5()
+    sz = os.path.getsize(path)
+    with open(path, "rb") as handle:
+        h.update(handle.read(chunk_size))
+        if sz > chunk_size * 2:
+            handle.seek(max(0, sz - chunk_size))
+            h.update(handle.read(chunk_size))
+    return h.hexdigest()
+
+
+def scan_duplicate_files(
+    folders,
+    file_filter: FileFilter | None = None,
+    recursive: bool = True,
+    stop_event: threading.Event | None = None,
+    max_groups: int = 250,
+    tg_paths: set[str] | None = None,
+    gd_paths: set[str] | None = None,
+) -> dict:
+    """Find identical non-empty files across watched folders using size -> partial -> full MD5.
+
+    Never modifies or deletes any files on disk. Respects ``FileFilter`` directory
+    pruning when provided so ignored trees like ``node_modules`` or ``.git`` are skipped.
+    """
+    result = {
+        "groups": [],
+        "total_groups": 0,
+        "total_duplicate_files": 0,
+        "total_wasted_bytes": 0,
+        "scanned_files": 0,
+        "truncated": False,
+        "cancelled": False,
+    }
+    by_size: dict[int, list[str]] = {}
+    seen_paths: set[str] = set()
+    skip_dir = (lambda d: not file_filter.should_descend(d)) if file_filter is not None else None
+    tg_set = tg_paths or set()
+    gd_set = gd_paths or set()
+
+    for folder in (folders or []):
+        if stop_event and stop_event.is_set():
+            result["cancelled"] = True
+            return result
+        if not folder or not os.path.isdir(folder):
+            continue
+        for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
+            if stop_event and stop_event.is_set():
+                result["cancelled"] = True
+                return result
+            norm_p = os.path.normcase(os.path.normpath(fpath))
+            if norm_p in seen_paths:
+                continue
+            seen_paths.add(norm_p)
+            if file_filter is not None:
+                ok_path, _ = file_filter.should_include_path(fpath)
+                if not ok_path:
+                    continue
+            try:
+                sz = int(os.path.getsize(fpath))
+            except OSError:
+                continue
+            if sz <= 0:
+                continue
+            if file_filter is not None:
+                ok_file, _ = file_filter.should_include_file(fpath, size=sz)
+                if not ok_file:
+                    continue
+            result["scanned_files"] += 1
+            by_size.setdefault(sz, []).append(fpath)
+
+    groups = []
+    for sz, paths in by_size.items():
+        if len(paths) < 2:
+            continue
+        if stop_event and stop_event.is_set():
+            result["cancelled"] = True
+            break
+        partial_buckets: dict[str, list[str]] = {}
+        for p in paths:
+            try:
+                partial_buckets.setdefault(_partial_file_hash(p), []).append(p)
+            except OSError:
+                continue
+        for p_paths in partial_buckets.values():
+            if len(p_paths) < 2:
+                continue
+            full_buckets: dict[str, list[str]] = {}
+            for p in p_paths:
+                if stop_event and stop_event.is_set():
+                    result["cancelled"] = True
+                    break
+                try:
+                    full_buckets.setdefault(fhash(p), []).append(p)
+                except OSError:
+                    continue
+            for digest, dup_paths in full_buckets.items():
+                if len(dup_paths) < 2:
+                    continue
+                ordered = sorted(dup_paths, key=lambda x: os.path.normcase(x))
+                wasted = sz * (len(ordered) - 1)
+                entries = []
+                for p in ordered:
+                    norm_p = os.path.normcase(os.path.normpath(p))
+                    entries.append({
+                        "path": p,
+                        "name": os.path.basename(p),
+                        "folder": str(Path(p).parent),
+                        "in_tg": norm_p in tg_set,
+                        "in_gd": norm_p in gd_set,
+                    })
+                groups.append({
+                    "hash": digest,
+                    "size": sz,
+                    "count": len(entries),
+                    "wasted_bytes": wasted,
+                    "paths": entries,
+                })
+
+    groups.sort(key=lambda g: (-g["wasted_bytes"], -g["size"], -g["count"]))
+    result["total_groups"] = len(groups)
+    result["total_duplicate_files"] = sum(g["count"] - 1 for g in groups)
+    result["total_wasted_bytes"] = sum(g["wasted_bytes"] for g in groups)
+    limit = max(1, int(max_groups or 250))
+    if len(groups) > limit:
+        result["groups"] = groups[:limit]
+        result["truncated"] = True
+    else:
+        result["groups"] = groups
+    return result
+
+
+def export_duplicates_csv(report: dict, path: str) -> int:
+    """Export duplicate-file analysis results to CSV and return the number of rows written."""
+    rows = 0
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "Group", "MD5", "File Size Bytes", "File Size", "Copies",
+            "Wasted Bytes", "File Name", "Folder", "Full Path", "In Telegram", "In Google Drive",
+        ])
+        for g_idx, grp in enumerate(report.get("groups", []), start=1):
+            sz = int(grp.get("size", 0) or 0)
+            wasted = int(grp.get("wasted_bytes", 0) or 0)
+            copies = int(grp.get("count", 0) or 0)
+            digest = grp.get("hash", "")
+            for entry in grp.get("paths", []):
+                writer.writerow([
+                    g_idx,
+                    digest,
+                    sz,
+                    format_bytes(sz),
+                    copies,
+                    wasted,
+                    entry.get("name", ""),
+                    entry.get("folder", ""),
+                    entry.get("path", ""),
+                    "Yes" if entry.get("in_tg") else "No",
+                    "Yes" if entry.get("in_gd") else "No",
+                ])
+                rows += 1
+    return rows
+
+
 def format_bytes(value):
     value = float(value or 0)
     if value >= 1024 ** 3:
@@ -1878,7 +2087,8 @@ class StatsManager:
 
 
 class Uploader(threading.Thread):
-    def __init__(self, token, chat_id, cbs, limiter=None, cancel_event=None, history_path=HISTORY_FILE):
+    def __init__(self, token, chat_id, cbs, limiter=None, cancel_event=None, history_path=HISTORY_FILE,
+                 caption_template: str = ""):
         super().__init__(daemon=True)
         self.token, self.chat_id = token, chat_id
         self.on_log = cbs["log"]
@@ -1891,6 +2101,7 @@ class Uploader(threading.Thread):
         self.is_cancelled = cbs.get("is_cancelled", lambda path: False)
         self.limiter = limiter or BandwidthLimiter()
         self.cancel_event = cancel_event or threading.Event()
+        self.caption_template = str(caption_template or "")
         self.q = queue.Queue()
         self.history = HistoryStore(history_path, debounce_seconds=3.0)
         self.uploaded = self.history._items  # backward-compatible attribute
@@ -1992,7 +2203,12 @@ class Uploader(threading.Thread):
 
                 self._emit_item(path, "Telegram", "Uploading", 0.0, 0, "Starting Telegram upload")
                 self.on_stat(f"Uploading {os.path.basename(path)}…")
-                cap = build_telegram_caption(os.path.basename(path), sz)
+                cap = build_telegram_caption(
+                    os.path.basename(path),
+                    sz,
+                    template=self.caption_template,
+                    folder=os.path.basename(os.path.dirname(path)),
+                )
 
                 # ── Retry loop with flood-wait handling ──────────────────────
                 success = False
@@ -2277,6 +2493,34 @@ class ScrollableFrame(tk.Frame):
             pass
 
 
+def draw_capsule_bar(canvas: tk.Canvas, value: float, track_color: str, fill_color: str, width: int | None = None, height: int | None = None):
+    """Render a crisp pill-shaped progress/coverage bar on a Tk Canvas."""
+    try:
+        w = int(width if width is not None else canvas.winfo_width())
+        h = int(height if height is not None else canvas.winfo_height())
+        if w < 4 or h < 2:
+            return
+        canvas.delete("all")
+        r = h / 2
+        if w <= h:
+            canvas.create_oval(0, 0, w, h, fill=track_color, outline="")
+        else:
+            canvas.create_oval(0, 0, h, h, fill=track_color, outline="")
+            canvas.create_oval(w - h, 0, w, h, fill=track_color, outline="")
+            canvas.create_rectangle(r, 0, max(r, w - r), h, fill=track_color, outline="")
+        ratio = max(0.0, min(1.0, float(value or 0.0)))
+        fill_w = int(w * ratio)
+        if fill_w > 0:
+            if fill_w < h:
+                canvas.create_oval(0, 0, max(h, fill_w), h, fill=fill_color, outline="")
+            else:
+                canvas.create_oval(0, 0, h, h, fill=fill_color, outline="")
+                canvas.create_oval(fill_w - h, 0, fill_w, h, fill=fill_color, outline="")
+                canvas.create_rectangle(r, 0, max(r, fill_w - r), h, fill=fill_color, outline="")
+    except tk.TclError:
+        pass
+
+
 class LiveProgressBar(tk.Canvas):
     """Crisp flat rounded progress bar matching the active theme."""
 
@@ -2291,27 +2535,8 @@ class LiveProgressBar(tk.Canvas):
         self._draw()
 
     def _draw(self):
-        try:
-            w, h = self.winfo_width(), self.winfo_height()
-            if w < 4 or h < 2:
-                return
-            self.delete("all")
-            r = h / 2
-            # Rounded track background
-            self.create_oval(0, 0, h, h, fill=self.C["prog_bg"], outline="")
-            self.create_oval(w - h, 0, w, h, fill=self.C["prog_bg"], outline="")
-            self.create_rectangle(r, 0, max(r, w - r), h, fill=self.C["prog_bg"], outline="")
-            fill_w = int(w * self._value)
-            if fill_w > 0:
-                color = self.C["done"] if self._value >= 0.999 else self.C["accent"]
-                if fill_w < h:
-                    self.create_oval(0, 0, max(h, fill_w), h, fill=color, outline="")
-                else:
-                    self.create_oval(0, 0, h, h, fill=color, outline="")
-                    self.create_oval(fill_w - h, 0, fill_w, h, fill=color, outline="")
-                    self.create_rectangle(r, 0, max(r, fill_w - r), h, fill=color, outline="")
-        except tk.TclError:
-            pass
+        color = self.C["done"] if self._value >= 0.999 else self.C["accent"]
+        draw_capsule_bar(self, self._value, self.C["prog_bg"], color)
 
 
 class SpeedGraph(tk.Canvas):
@@ -2429,6 +2654,7 @@ class DailyTrendChart(tk.Canvas):
                     font=("Consolas", 7, "bold"),
                 )
 
+            hover_pill = None
             for idx, entry in enumerate(self.series):
                 val = int(entry.get("uploaded", 0) or 0)
                 is_today = idx == n - 1
@@ -2448,15 +2674,26 @@ class DailyTrendChart(tk.Canvas):
                     fill_c = C["accent_hover"] if is_today else C["accent2_hover"]
                 else:
                     fill_c = C["accent"] if (is_today and val > 0) else (C["accent2"] if val > 0 else C["border"])
-                self.create_rectangle(x0, y0, x1, base_y, fill=fill_c, outline=C["accent"] if is_hover else "", width=1 if is_hover else 0)
-                if val > 0 and (slot_w >= 26 or is_hover or is_today):
+
+                # Top-rounded bar silhouette
+                cap_r = min(5, max(0, (x1 - x0) // 2), max(0, (base_y - y0) // 2))
+                if cap_r >= 2 and val > 0:
+                    self.create_oval(x0, y0, x0 + cap_r * 2, y0 + cap_r * 2, fill=fill_c, outline="")
+                    self.create_oval(x1 - cap_r * 2, y0, x1, y0 + cap_r * 2, fill=fill_c, outline="")
+                    self.create_rectangle(x0 + cap_r, y0, x1 - cap_r, y0 + cap_r, fill=fill_c, outline="")
+                    self.create_rectangle(x0, y0 + cap_r, x1, base_y, fill=fill_c, outline="")
+                else:
+                    self.create_rectangle(x0, y0, x1, base_y, fill=fill_c, outline=C["accent"] if is_hover else "", width=1 if is_hover else 0)
+                if val > 0 and not is_hover and (slot_w >= 26 or is_today):
                     self.create_text(
                         cx,
                         max(10, y0 - 8),
                         text=f"{val:,}",
-                        fill=C["accent"] if (is_today or is_hover) else C["text"],
+                        fill=C["accent"] if is_today else C["text"],
                         font=("Consolas", 8, "bold"),
                     )
+                if is_hover:
+                    hover_pill = (cx, y0, entry)
                 if (idx % label_step == 0) or is_today or is_hover:
                     self.create_text(
                         cx,
@@ -2465,6 +2702,16 @@ class DailyTrendChart(tk.Canvas):
                         fill=C["accent"] if (is_today or is_hover) else C["sub"],
                         font=("Segoe UI", 8, "bold" if (is_today or is_hover) else "normal"),
                     )
+            if hover_pill is not None:
+                h_cx, h_y0, h_entry = hover_pill
+                pill_txt = f"{h_entry.get('label', '')}: {int(h_entry.get('uploaded', 0) or 0):,} • {format_bytes(h_entry.get('bytes', 0))}"
+                pill_w = max(84, len(pill_txt) * 6 + 14)
+                px0 = max(pad_x, min(w - pad_x - pill_w, int(h_cx - pill_w / 2)))
+                px1 = px0 + pill_w
+                py1 = max(22, min(base_y - 6, h_y0 - 4))
+                py0 = py1 - 18
+                self.create_rectangle(px0, py0, px1, py1, fill=C["card2"], outline=C["accent"], width=1)
+                self.create_text((px0 + px1) / 2, (py0 + py1) / 2, text=pill_txt, fill=C["text"], font=("Consolas", 7, "bold"))
         except tk.TclError:
             pass
 
@@ -2561,6 +2808,7 @@ class App(tk.Tk):
         self.v_token = tk.StringVar(value=cfg.get("token", ""))
         self.v_chat = tk.StringVar(value=cfg.get("chat_id", ""))
         self.v_show_token = tk.BooleanVar(value=False)
+        self.v_caption_template = tk.StringVar(value=str(cfg.get("caption_template", "")))
         self.v_telegram_enabled = tk.BooleanVar(value=cfg.get("telegram_enabled", True))
         self.v_drive_enabled = tk.BooleanVar(value=cfg.get("drive_enabled", False))
         self.v_drive_credentials = tk.StringVar(value=cfg.get("drive_credentials", ""))
@@ -2687,6 +2935,8 @@ class App(tk.Tk):
         self._toast_after_id = None
         self._last_pending_dlg = None
         self._last_diag_dlg = None
+        self._last_dup_dlg = None
+        self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
 
@@ -2786,12 +3036,17 @@ class App(tk.Tk):
         self._configure_ttk_styles()
         self.configure(bg=self.C["bg"])
 
-    def _toggle_theme(self):
-        self.theme_name.set("light" if self.theme_name.get() == "dark" else "dark")
+    def _set_theme(self, mode: str):
+        if mode not in THEMES or mode == self.theme_name.get():
+            return
+        self.theme_name.set(mode)
         self._apply_theme()
         self._save()
         self._rebuild()
-        self._show_toast(f"Switched to {self.theme_name.get().title()} theme", "info")
+        self._show_toast(f"Switched to {mode.title()} theme", "info")
+
+    def _toggle_theme(self):
+        self._set_theme("light" if self.theme_name.get() == "dark" else "dark")
 
     def _bind_shortcuts(self):
         """App-wide keyboard shortcuts active on Dashboard views."""
@@ -2927,6 +3182,7 @@ class App(tk.Tk):
                 pill.configure(fg=h_clr, highlightbackground=h_clr if health != "Healthy" else C["border"])
         except tk.TclError:
             pass
+        self._sync_tray_tooltip()
         self._refresh_dashboard_context()
 
     def _style_entry(self, entry):
@@ -3275,17 +3531,25 @@ class App(tk.Tk):
             tk.Label(card, text=lbl, font=("Segoe UI", 8), bg=C["tag"], fg=C["sub"]).pack(pady=(0, 5))
 
         is_dark = self.theme_name.get() == "dark"
-        self._big_btn(
-            self.sidebar,
-            "☀️  Light Theme" if is_dark else "🌙  Dark Theme",
-            self._toggle_theme,
-            bg=C["tag"],
-            fg=C["text"],
-            hover=C["hover"],
-            padx=10,
-            pady=8,
-            font=("Segoe UI", 9, "bold"),
-        ).pack(fill="x", padx=12, pady=(4, 14))
+        seg = tk.Frame(self.sidebar, bg=C["tag"], highlightbackground=C["border"], highlightthickness=1)
+        seg.pack(fill="x", padx=12, pady=(4, 14))
+        seg.grid_columnconfigure((0, 1), weight=1)
+        for col_idx, (mode_key, mode_lbl) in enumerate([("dark", "🌙  Dark"), ("light", "☀️  Light")]):
+            active_m = (mode_key == "dark") if is_dark else (mode_key == "light")
+            m_bg = C["accent"] if active_m else C["tag"]
+            m_fg = C["btn_fg_dark"] if active_m else C["sub"]
+            m_btn = self._big_btn(
+                seg,
+                mode_lbl,
+                lambda mk=mode_key: self._set_theme(mk),
+                bg=m_bg,
+                fg=m_fg,
+                hover=C["accent_hover"] if active_m else C["hover"],
+                padx=6,
+                pady=7,
+                font=("Segoe UI", 9, "bold" if active_m else "normal"),
+            )
+            m_btn.grid(row=0, column=col_idx, sticky="ew", padx=2, pady=2)
 
     def _sdiv(self):
         tk.Frame(self.sidebar, bg=self.C["border"], height=1).pack(fill="x", padx=12, pady=5)
@@ -4197,6 +4461,10 @@ class App(tk.Tk):
         btn_bar = tk.Frame(hdr, bg=C["bg"])
         btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
         self._big_btn(
+            btn_bar, "🧬  Find Duplicates", self._open_duplicate_finder,
+            bg=C["tag"], fg=C["purple"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+        self._big_btn(
             btn_bar, "📋  Pending Explorer", self._open_pending_explorer,
             bg=C["tag"], fg=C["accent"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
         ).pack(side="left", padx=(0, 6))
@@ -4284,15 +4552,14 @@ class App(tk.Tk):
                     cov_txt = "•  0 eligible files"
                     cov_clr = C["sub"]
                 tk.Label(meta, text=cov_txt, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=cov_clr).pack(side="left", padx=(10, 0))
-                cov_bar = tk.Canvas(info, bg=C["prog_bg"], height=5, bd=0, highlightthickness=0)
+                cov_bar = tk.Canvas(info, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
                 cov_bar.pack(fill="x", pady=(6, 0), padx=(0, 16))
                 fill_clr = C["done"] if (elig > 0 and pend == 0) else (C["accent2"] if elig > 0 else C["border"])
                 ratio = max(0.0, min(1.0, pct / 100.0)) if elig > 0 else 0.0
                 cov_bar.bind(
                     "<Configure>",
-                    lambda e, m=cov_bar, r=ratio, fc=fill_clr: (
-                        m.delete("all"),
-                        m.create_rectangle(0, 0, max(4, int(e.width * r)) if r > 0 else 0, e.height, fill=fc, outline=""),
+                    lambda e, m=cov_bar, r=ratio, fc=fill_clr, tc=C["prog_bg"]: draw_capsule_bar(
+                        m, r, tc, fc, width=e.width, height=e.height
                     ),
                 )
 
@@ -5060,9 +5327,8 @@ class App(tk.Tk):
                 meter.grid(row=1, column=0, sticky="ew", pady=(2, 2))
                 meter.bind(
                     "<Configure>",
-                    lambda e, m=meter, sh=cat_row["share"], clr=bar_color: (
-                        m.delete("all"),
-                        m.create_rectangle(0, 0, max(4, int(e.width * sh)), e.height, fill=clr, outline=""),
+                    lambda e, m=meter, sh=cat_row["share"], clr=bar_color, tc=C["prog_bg"]: draw_capsule_bar(
+                        m, sh, tc, clr, width=e.width, height=e.height
                     ),
                 )
             tk.Frame(cat_card, bg=C["card"], height=8).grid(row=len(cats[:6]) + 1, column=0)
@@ -5089,7 +5355,29 @@ class App(tk.Tk):
                 justify="left",
             ).grid(row=1, column=0, sticky="w", padx=14, pady=(8, 16))
         else:
-            for d_idx, d_row in enumerate(dest_rows, start=1):
+            # Stacked multi-destination proportion bar
+            stack_bar = tk.Canvas(dest_card, bg=C["prog_bg"], height=10, bd=0, highlightthickness=0)
+            stack_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
+
+            def _draw_dest_stack(event, sb=stack_bar, rows=dest_rows):
+                try:
+                    w, h = event.width, event.height
+                    if w < 8 or h < 2:
+                        return
+                    sb.delete("all")
+                    sb.create_rectangle(0, 0, w, h, fill=C["prog_bg"], outline="")
+                    x_cur = 0
+                    for idx_r, dr in enumerate(rows):
+                        seg_clr = C["accent"] if dr["destination"] == "Telegram" else C["accent2"]
+                        seg_w = (w - x_cur) if idx_r == len(rows) - 1 else max(4, int(round(w * float(dr.get("share", 0.0)))))
+                        if seg_w > 0:
+                            sb.create_rectangle(x_cur, 0, min(w, x_cur + seg_w), h, fill=seg_clr, outline="")
+                            x_cur += seg_w
+                except tk.TclError:
+                    pass
+
+            stack_bar.bind("<Configure>", _draw_dest_stack)
+            for d_idx, d_row in enumerate(dest_rows, start=2):
                 d_clr = C["accent"] if d_row["destination"] == "Telegram" else C["accent2"]
                 row_f = tk.Frame(dest_card, bg=C["card"])
                 row_f.grid(row=d_idx, column=0, sticky="ew", padx=14, pady=4)
@@ -5110,12 +5398,11 @@ class App(tk.Tk):
                 meter.grid(row=1, column=0, sticky="ew", pady=(3, 2))
                 meter.bind(
                     "<Configure>",
-                    lambda e, m=meter, sh=d_row["share"], clr=d_clr: (
-                        m.delete("all"),
-                        m.create_rectangle(0, 0, max(4, int(e.width * sh)) if sh > 0 else 0, e.height, fill=clr, outline=""),
+                    lambda e, m=meter, sh=d_row["share"], clr=d_clr, tc=C["prog_bg"]: draw_capsule_bar(
+                        m, sh, tc, clr, width=e.width, height=e.height
                     ),
                 )
-            tk.Frame(dest_card, bg=C["card"], height=8).grid(row=len(dest_rows) + 1, column=0)
+            tk.Frame(dest_card, bg=C["card"], height=8).grid(row=len(dest_rows) + 2, column=0)
 
         health_card = tk.Frame(dest_health, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         health_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
@@ -5229,7 +5516,60 @@ class App(tk.Tk):
         self._big_btn(tg_btns, "🔍  Test Bot Token", lambda: self._test_telegram_token(self.fb_tg_settings), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(tg_btns, "🔄  Apply & Reconnect", self._apply_and_reconnect, bg=C["tag"], fg=C["text"], padx=12, pady=6, font=("Segoe UI", 9)).pack(side="left")
         self.fb_tg_settings = self._wfb(tg, 7)
-        self.fb_tg_settings.grid_configure(padx=14, pady=(0, 8))
+        self.fb_tg_settings.grid_configure(padx=14, pady=(0, 6))
+
+        # Telegram Caption Template & Live Preview
+        cap_box = tk.Frame(tg, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+        cap_box.grid(row=8, column=0, sticky="ew", padx=14, pady=(2, 12))
+        cap_box.grid_columnconfigure(0, weight=1)
+        cap_hdr = tk.Frame(cap_box, bg=C["card2"])
+        cap_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
+        tk.Label(cap_hdr, text="CAPTION TEMPLATE (OPTIONAL)", font=("Segoe UI", 8, "bold"), bg=C["card2"], fg=C["accent"]).pack(side="left")
+        cap_presets = tk.Frame(cap_hdr, bg=C["card2"])
+        cap_presets.pack(side="right")
+        for p_name in CAPTION_PRESETS:
+            self._big_btn(
+                cap_presets,
+                p_name,
+                lambda n=p_name: self._apply_caption_preset(n),
+                bg=C["tag"],
+                fg=C["text"],
+                padx=8,
+                pady=2,
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="left", padx=(4, 0))
+        self._caption_template_entry = self._style_entry(tk.Entry(
+            cap_box, textvariable=self.v_caption_template, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat",
+        ))
+        self._caption_template_entry.grid(row=1, column=0, sticky="ew", padx=10, ipady=5)
+        tk.Label(
+            cap_box,
+            text="Placeholders: " + "  ".join(CAPTION_PLACEHOLDERS) + "  (empty = Standard)",
+            font=("Consolas", 7),
+            bg=C["card2"],
+            fg=C["sub"],
+            anchor="w",
+        ).grid(row=2, column=0, sticky="w", padx=10, pady=(4, 2))
+        self._caption_preview_var = tk.StringVar(value="")
+        self._caption_preview_lbl = tk.Label(
+            cap_box,
+            textvariable=self._caption_preview_var,
+            font=("Consolas", 8),
+            bg=C["inp"],
+            fg=C["text"],
+            justify="left",
+            anchor="w",
+            padx=8,
+            pady=6,
+        )
+        self._caption_preview_lbl.grid(row=3, column=0, sticky="ew", padx=10, pady=(2, 10))
+        if self._caption_template_trace_id:
+            try:
+                self.v_caption_template.trace_remove("write", self._caption_template_trace_id)
+            except tk.TclError:
+                pass
+        self._caption_template_trace_id = self.v_caption_template.trace_add("write", lambda *_: self._update_caption_preview())
+        self._update_caption_preview()
 
         # 2. Google Drive Connection Card
         drive = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -5352,6 +5692,7 @@ class App(tk.Tk):
         self._big_btn(cio_btns, "📤  Export Config", self._export_config_ui, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🔍  Inspect / Forget Files…", self._open_history_inspector, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(cio_btns, "🧬  Find Duplicates", self._open_duplicate_finder, bg=C["tag"], fg=C["accent2"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🩺  Health Diagnostics", self._open_health_diagnostics, bg=C["tag"], fg=C["purple"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🧹  Reset Upload History", self._reset_upload_history_ui, bg=C["tag"], fg=C["warn"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
 
@@ -5398,6 +5739,28 @@ class App(tk.Tk):
         if hasattr(self, "_settings_tok_entry") and self._settings_tok_entry.winfo_exists():
             self._settings_tok_entry.configure(show="" if self.v_show_token.get() else "•")
         self._render_page()
+
+    def _apply_caption_preset(self, preset_name: str):
+        if preset_name not in CAPTION_PRESETS:
+            return
+        self.v_caption_template.set(CAPTION_PRESETS[preset_name].replace("\n", "\\n"))
+        self._update_caption_preview()
+        self._show_toast(f"Applied '{preset_name}' caption preset — click Save Settings", "info")
+
+    def _update_caption_preview(self):
+        var = getattr(self, "_caption_preview_var", None)
+        if var is None:
+            return
+        raw_tpl = self.v_caption_template.get().replace("\\n", "\n")
+        rendered = build_telegram_caption(
+            "quarterly_report.pdf",
+            2_450_000,
+            template=raw_tpl,
+            folder="Documents",
+        )
+        # Strip HTML tags for clean plain-text preview display
+        plain = re.sub(r"</?(b|i|code|u|s|pre)>", "", rendered)
+        var.set("Preview:\n" + plain)
 
     def _apply_and_reconnect(self):
         self._apply_s()
@@ -5456,6 +5819,7 @@ class App(tk.Tk):
     def _apply_config_dict(self, cfg: dict):
         if "token" in cfg: self.v_token.set(str(cfg["token"]))
         if "chat_id" in cfg: self.v_chat.set(str(cfg["chat_id"]))
+        if "caption_template" in cfg: self.v_caption_template.set(str(cfg["caption_template"]))
         if "telegram_enabled" in cfg: self.v_telegram_enabled.set(bool(cfg["telegram_enabled"]))
         if "drive_enabled" in cfg: self.v_drive_enabled.set(bool(cfg["drive_enabled"]))
         if "drive_credentials" in cfg: self.v_drive_credentials.set(str(cfg["drive_credentials"]))
@@ -6820,6 +7184,244 @@ class App(tk.Tk):
         self._last_diag_dlg = dlg
         _run_async()
 
+    def _open_duplicate_finder(self, folders: list[str] | None = None):
+        """Scan watched folders off-thread for identical files and surface safe ignore/CSV tools."""
+        target_folders = list(folders) if folders is not None else list(self.watch_folders)
+        if not target_folders:
+            messagebox.showinfo("No folders", "Add at least one folder in Backup Sources first.")
+            return
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Duplicate Files & Wasted-Space Finder")
+        dlg.geometry("900x580")
+        dlg.minsize(700, 440)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        stop_ev = threading.Event()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (stop_ev.set(), dlg.destroy()))
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 8))
+        hdr.grid_columnconfigure(0, weight=1)
+        tk.Label(hdr, text="🧬  Duplicate Files & Storage Analyzer", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+        status_lbl = tk.Label(hdr, text="⏳  Scanning folders by size and MD5 off main thread…", font=("Segoe UI", 9), bg=C["bg"], fg=C["accent"])
+        status_lbl.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        summary_pill = tk.Label(
+            hdr,
+            text="Scanning…",
+            font=("Consolas", 9, "bold"),
+            bg=C["tag"],
+            fg=C["purple"],
+            padx=12,
+            pady=6,
+            highlightbackground=C["border"],
+            highlightthickness=1,
+        )
+        summary_pill.grid(row=0, column=1, rowspan=2, sticky="e")
+
+        bar = tk.Frame(dlg, bg=C["bg"])
+        bar.pack(fill="x", padx=20, pady=(4, 8))
+        search_var = tk.StringVar()
+        tk.Label(bar, text="Filter:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
+        s_box, _s_entry = self._make_search_box(bar, search_var, width=28)
+        s_box.pack(side="left", padx=(0, 10))
+        tk.Label(bar, text="Read-only scan — source files are never deleted", font=("Segoe UI", 8), bg=C["bg"], fg=C["sub"]).pack(side="right")
+
+        tree_frame = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tree_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        tree_frame.grid_rowconfigure(0, weight=1)
+        tree_frame.grid_columnconfigure(0, weight=1)
+        cols = ("name", "size", "wasted", "backed", "folder")
+        tree = ttk.Treeview(tree_frame, columns=cols, show="tree headings", selectmode="extended")
+        tree.heading("#0", text="Group")
+        tree.column("#0", width=92, anchor="w", stretch=False)
+        for c_id, heading, w in [
+            ("name", "File", 200),
+            ("size", "File Size", 88),
+            ("wasted", "Reclaimable", 96),
+            ("backed", "Backed Up", 110),
+            ("folder", "Folder", 270),
+        ]:
+            tree.heading(c_id, text=heading)
+            tree.column(c_id, width=w, anchor="w")
+        tree.tag_configure("group", background=C["card2"], foreground=C["accent"], font=("Segoe UI", 9, "bold"))
+        tree.tag_configure("even", background=C["bg"], foreground=C["text"])
+        tree.tag_configure("odd", background=C["odd_row"], foreground=C["text"])
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=sb.set)
+
+        dup_state = {"report": None, "by_iid": {}}
+
+        def _populate():
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            for iid in tree.get_children():
+                tree.delete(iid)
+            dup_state["by_iid"].clear()
+            rep = dup_state.get("report")
+            if not rep:
+                return
+            q = search_var.get().strip().lower()
+            shown_groups = 0
+            for g_idx, grp in enumerate(rep.get("groups", []), start=1):
+                paths = grp.get("paths", [])
+                if q:
+                    matched = [
+                        e for e in paths
+                        if q in f"{e.get('name', '')} {e.get('folder', '')} {e.get('path', '')}".lower()
+                    ]
+                    if not matched:
+                        continue
+                else:
+                    matched = paths
+                shown_groups += 1
+                sz_txt = format_bytes(grp.get("size", 0))
+                wasted_txt = format_bytes(grp.get("wasted_bytes", 0))
+                sample_name = paths[0].get("name", "") if paths else ""
+                g_iid = f"grp_{g_idx}"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=g_iid,
+                    text=f"#{g_idx} ({grp.get('count', 0)}x)",
+                    values=(sample_name, sz_txt, wasted_txt, f"MD5 {str(grp.get('hash', ''))[:8]}", f"{len(paths)} copies"),
+                    tags=("group",),
+                    open=True,
+                )
+                for p_idx, entry in enumerate(matched):
+                    c_iid = f"{g_iid}_{p_idx}"
+                    badges = []
+                    if entry.get("in_tg"):
+                        badges.append("TG")
+                    if entry.get("in_gd"):
+                        badges.append("Drive")
+                    backed_txt = " + ".join(badges) if badges else "Not yet"
+                    tree.insert(
+                        g_iid,
+                        "end",
+                        iid=c_iid,
+                        text="Copy",
+                        values=(entry.get("name", ""), sz_txt, "—", backed_txt, entry.get("folder", "")),
+                        tags=("even" if p_idx % 2 == 0 else "odd",),
+                    )
+                    dup_state["by_iid"][c_iid] = entry
+
+            tg_n = rep.get("total_groups", 0)
+            td_n = rep.get("total_duplicate_files", 0)
+            tw_txt = format_bytes(rep.get("total_wasted_bytes", 0))
+            sc_n = rep.get("scanned_files", 0)
+            summary_pill.configure(text=f"{tg_n:,} groups • {tw_txt} extra")
+            if tg_n == 0:
+                status_lbl.configure(text=f"✅  No duplicate files found across {sc_n:,} scanned eligible file(s).", fg=C["done"])
+            else:
+                trunc = " (showing top 250 groups)" if rep.get("truncated") else ""
+                status_lbl.configure(
+                    text=f"Found {tg_n:,} duplicate group(s) ({td_n:,} extra copies, {tw_txt}) in {sc_n:,} files{trunc}.",
+                    fg=C["warn"],
+                )
+
+        def _render_report(rep: dict):
+            dup_state["report"] = rep
+            _populate()
+
+        def _run_scan():
+            status_lbl.configure(text="⏳  Scanning folders by size and MD5 off main thread…", fg=C["accent"])
+            file_filter = self._build_file_filter()
+            recursive = self.v_sub.get()
+            snap_tg = set(self.uploader.history._items) if (self.uploader and hasattr(self.uploader, "history")) else load_hist(HISTORY_FILE)
+            try:
+                from drive_backup import DRIVE_HISTORY_FILE
+                snap_gd = set(self.drive_uploader.uploaded) if self.drive_uploader else load_hist(DRIVE_HISTORY_FILE)
+            except Exception:
+                snap_gd = set()
+
+            def _worker():
+                tg_paths, gd_paths = extract_history_paths(snap_tg, snap_gd)
+                rep = scan_duplicate_files(
+                    target_folders,
+                    file_filter=file_filter,
+                    recursive=recursive,
+                    stop_event=stop_ev,
+                    max_groups=250,
+                    tg_paths=tg_paths,
+                    gd_paths=gd_paths,
+                )
+                if not stop_ev.is_set() and not rep.get("cancelled"):
+                    self._post_ui(_render_report, rep)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _selected_entries() -> list[dict]:
+            return [dup_state["by_iid"][iid] for iid in tree.selection() if iid in dup_state["by_iid"]]
+
+        def _open_sel_folder():
+            sel = _selected_entries()
+            if sel:
+                open_in_explorer(sel[0]["folder"])
+
+        def _ignore_sel_patterns():
+            sel = _selected_entries()
+            if not sel:
+                messagebox.showinfo("No copy selected", "Select one or more duplicate file copy rows to add to Ignore Patterns.", parent=dlg)
+                return
+            pats = []
+            for item in sel:
+                folder_name = os.path.basename(item.get("folder", ""))
+                fname = item.get("name", "")
+                if folder_name and fname:
+                    pats.append(f"{folder_name}/{fname}")
+                elif fname:
+                    pats.append(fname)
+            merged = merge_ignore_patterns(self.v_ignore_patterns.get(), pats)
+            self.v_ignore_patterns.set(", ".join(merged))
+            self._save()
+            self._log(f"🛡️  Added {len(pats)} duplicate ignore pattern(s).", "accent2")
+            self._show_toast(f"Added {len(pats)} ignore pattern(s)", "done")
+            _run_scan()
+
+        def _export_csv():
+            rep = dup_state.get("report")
+            if not rep or not rep.get("groups"):
+                messagebox.showinfo("No duplicates", "No duplicate groups to export.", parent=dlg)
+                return
+            out_path = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Export Duplicate Files CSV",
+                defaultextension=".csv",
+                initialfile=f"telegrambackup_duplicates_{date.today().isoformat()}.csv",
+                filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            )
+            if not out_path:
+                return
+            try:
+                rows = export_duplicates_csv(rep, out_path)
+                self._show_toast(f"Exported {rows:,} duplicate rows", "done")
+            except OSError as exc:
+                messagebox.showerror("Export failed", str(exc), parent=dlg)
+
+        search_var.trace_add("write", lambda *_: _populate())
+        tree.bind("<Double-1>", lambda _e: _open_sel_folder())
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+        self._big_btn(btn_row, "📂  Open Folder", _open_sel_folder, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "🛡️  Ignore Selected", _ignore_sel_patterns, bg=C["tag"], fg=C["warn"], padx=12, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "📊  Export CSV", _export_csv, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "🔄  Rescan", _run_scan, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=12, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self._big_btn(btn_row, "Close", lambda: (stop_ev.set(), dlg.destroy()), bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        dlg._dup_state = dup_state
+        dlg._dup_tree = tree
+        dlg._dup_search_var = search_var
+        dlg._dup_render = _render_report
+        self._last_dup_dlg = dlg
+        _run_scan()
+
     # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
 
     def _start_backup(self):
@@ -6864,7 +7466,15 @@ class App(tk.Tk):
                 "is_online": self._is_network_available,
                 "is_cancelled": lambda p: p in self.cancelled_paths,
             }
-            self.uploader = Uploader(token, chat, cbs, self.limiter, self.cancel_event)
+            raw_tpl = self.v_caption_template.get().replace("\\n", "\n")
+            self.uploader = Uploader(
+                token,
+                chat,
+                cbs,
+                self.limiter,
+                self.cancel_event,
+                caption_template=raw_tpl,
+            )
             self.uploader.MAX_RETRIES = safe_int(self.v_retry_count.get(), 5, 1)
             self.uploader.DELAY = safe_float(self.v_retry_delay.get(), 1.5, 0.0)
             self.uploader.start()
@@ -7409,6 +8019,26 @@ class App(tk.Tk):
         d.ellipse([4, 4, 60, 60], fill="#00e5b0")
         return img
 
+    def _sync_tray_tooltip(self):
+        icon = getattr(self, "tray_icon", None)
+        if not icon:
+            return
+        try:
+            pending = self.v_queue.get()
+            if not self.running:
+                state = "Stopped"
+            elif self._quiet_paused:
+                state = "Quiet Hours"
+            elif self.paused:
+                state = "Paused"
+            elif self.v_health.get() == "Offline":
+                state = "Offline"
+            else:
+                state = f"Watching ({pending} pending)" if pending not in {"", "0"} else "Watching"
+            icon.title = f"{APP_NAME} {VERSION} — {state}"
+        except Exception:
+            pass
+
     def _start_tray(self):
         if not TRAY_OK or self.tray_icon:
             return
@@ -7424,6 +8054,7 @@ class App(tk.Tk):
                 pystray.MenuItem("Quit", self._tray_quit),
             )
             self.tray_icon = pystray.Icon(APP_NAME, img, f"{APP_NAME} {VERSION}", menu)
+            self._sync_tray_tooltip()
             threading.Thread(target=self.tray_icon.run, daemon=True).start()
         except Exception as e:
             print(f"Tray: {e}")
@@ -7573,6 +8204,7 @@ class App(tk.Tk):
         return {
             "token": self.v_token.get().strip(),
             "chat_id": self.v_chat.get().strip(),
+            "caption_template": self.v_caption_template.get(),
             "telegram_enabled": self.v_telegram_enabled.get(),
             "drive_enabled": self.v_drive_enabled.get(),
             "drive_credentials": self.v_drive_credentials.get().strip(),
