@@ -125,7 +125,40 @@ def _exercise_dashboard():
             app.update_idletasks()
             assert len(dupdlg._dup_tree.get_children()) == 0
             dupdlg.destroy()
+            # Exercise per-folder destination routing & Storage Footprint Analyzer dialog
+            app._cycle_folder_dest(folder_tmp)
+            assert app.folder_destinations.get(folder_tmp) == "telegram"
+            app._open_storage_analyzer([folder_tmp])
+            app.update_idletasks()
+            stdlg = getattr(app, "_last_storage_dlg", None)
+            assert stdlg is not None and stdlg.winfo_exists()
+            stdlg._storage_render({
+                "total_files": 2,
+                "total_bytes": 60 * 1024 * 1024,
+                "eligible_files": 2,
+                "eligible_bytes": 60 * 1024 * 1024,
+                "filtered_files": 0,
+                "filtered_bytes": 0,
+                "oversized_tg_files": 1,
+                "oversized_tg_bytes": 55 * 1024 * 1024,
+                "pruned_dirs": 0,
+                "by_category": [{"category": "🎬 Videos", "files": 1, "bytes": 55 * 1024 * 1024, "share": 0.9}],
+                "by_folder": [{"folder": folder_tmp, "files": 2, "bytes": 60 * 1024 * 1024, "eligible_files": 2, "eligible_bytes": 60 * 1024 * 1024, "oversized_tg_files": 1}],
+                "largest_files": [
+                    {"path": str(Path(folder_tmp) / "big_video.mp4"), "name": "big_video.mp4", "folder": folder_tmp, "size": 55 * 1024 * 1024, "category": "🎬 Videos", "oversized_tg": True},
+                    {"path": str(sample_pending), "name": "pending_doc.txt", "folder": folder_tmp, "size": 5, "category": "📄 Documents", "oversized_tg": False},
+                ],
+                "cancelled": False,
+            })
+            app.update_idletasks()
+            assert len(stdlg._storage_tree.get_children()) == 2
+            stdlg._storage_oversized_var.set(True)
+            stdlg._storage_search_var.set("big_video")
+            app.update_idletasks()
+            assert len(stdlg._storage_tree.get_children()) == 1
+            stdlg.destroy()
             app.watch_folders = []
+            app.folder_destinations.clear()
             app.folder_counts.clear()
             app.folder_coverage.clear()
         # Exercise Queue status tagging, pill counts, destination filter, empty-state overlay & sorting
@@ -165,7 +198,19 @@ def _exercise_dashboard():
         exported = app._collect_config_dict()
         assert "custom_extensions" in exported
         assert "caption_template" in exported
-        app._apply_config_dict({"theme": "dark"})  # legacy payload without custom_extensions/caption_template
+        assert "folder_destinations" in exported
+        app._apply_config_dict({"theme": "dark"})  # legacy payload without custom_extensions/caption_template/folder_destinations
+        # Exercise Command Palette (Ctrl+K) live filter & execution
+        app._open_command_palette()
+        app.update_idletasks()
+        pd = getattr(app, "_last_palette_dlg", None)
+        assert pd is not None and pd.winfo_exists()
+        pd._palette_query_var.set("Go to Statistics")
+        app.update_idletasks()
+        assert len(pd._palette_state["visible"]) >= 1
+        pd._palette_run()
+        app.update_idletasks()
+        assert app._active_tab == "stats"
         # Exercise Ctrl+F search focus helper
         app._focus_queue_search()
         assert hasattr(app, "_queue_search_entry") and app._queue_search_entry.winfo_exists()

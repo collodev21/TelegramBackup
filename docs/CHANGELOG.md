@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.9] — 2026-12-23
+
+### Added
+- **Per-Folder Destination Routing (`folder_destinations`, `resolve_folder_route`, `_cycle_folder_dest`)**: Route individual watched folders to **TG + Drive**, **Telegram Only**, or **Drive Only** directly from **Backup Sources** cards, respected across live `FolderWatcher` events, background scans, `compute_folder_coverage`, `collect_pending_files`, and `preview_backup_scan` with 100% backward-compatible config persistence.
+- **Local Storage & Large-File Footprint Analyzer (`analyze_storage_footprint`, `export_footprint_csv`, `_open_storage_analyzer`)**: Off-thread `os.scandir()` storage analyzer with `FileFilter` directory pruning that breaks down disk usage by file category and watched folder, flags `>50 MB` Drive-only files, lists the top largest eligible files with instant search/filter, one-click queueing/ignoring, and CSV export.
+
+### UI Polish
+- **Quick Command Palette (`Ctrl+K`, `filter_command_palette_entries`, `_open_command_palette`)**: Sleek keyboard-driven command palette accessible via `Ctrl+K` or the sidebar **Quick Jump** button to switch pages, launch tools, or trigger engine & theme actions in milliseconds.
+- **Dark/Light Theme & Dashboard Navigation Polish**: Added hover-responsive `Vertical`/`Horizontal.TScrollbar` and `Treeview.Heading` styling across both Dark and Light themes, plus a **Full Queue →** quick-jump link on the Dashboard Live Activity header.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.8] — 2026-12-22
 
 ### Added

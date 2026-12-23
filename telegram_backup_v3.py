@@ -1,27 +1,24 @@
 """
-TelegramBackup v5.8
+TelegramBackup v5.9
 ===================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.8
+Version : 5.9
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.8 Highlights:
-  - Local Duplicate Files & Wasted-Space Finder (scan_duplicate_files,
-    export_duplicates_csv, _open_duplicate_finder): off-thread two-phase
-    size + partial/full MD5 scanner with FileFilter pruning, backup-status
-    tags, safe ignore-pattern exclusion, and CSV report export.
-  - Customizable Telegram Caption Templates (CAPTION_PRESETS,
-    build_telegram_caption(..., template=..., folder=...)): Standard, Compact,
-    Detailed, and Minimal presets plus custom HTML-safe placeholders with
-    live preview in Settings.
-  - Segmented Sidebar Dark/Light Pill Switcher, dynamic tray tooltip sync,
-    unified capsule progress/coverage bars (draw_capsule_bar), top-rounded
-    DailyTrendChart bars with floating canvas callouts, and stacked
-    destination share meter in Statistics.
+v5.9 Highlights:
+  - Per-Folder Destination Routing (folder_destinations, resolve_folder_route):
+    route individual watched folders to TG + Drive, Telegram Only, or Drive Only
+    across live watchers, async scans, Pending Explorer, Preview Scan, and coverage.
+  - Local Storage & Large-File Footprint Analyzer (analyze_storage_footprint,
+    export_footprint_csv, _open_storage_analyzer): off-thread storage breakdown by
+    category and folder, >50 MB Drive-only detection, largest-file inspection, and CSV.
+  - Quick Command Palette (Ctrl+K, filter_command_palette_entries) with sidebar
+    trigger plus Dark/Light ttk scrollbar & heading hover polish and Dashboard
+    route/queue quick-jump upgrades.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -32,6 +29,7 @@ import csv
 import ctypes
 import fnmatch
 import hashlib
+import heapq
 import html
 import json
 import os
@@ -97,7 +95,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.8"
+VERSION      = "v5.9"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -124,6 +122,12 @@ IGNORE_PRESETS = {
 }
 
 QUICK_SPEED_PRESETS = ["Unlimited", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s"]
+FOLDER_DEST_MODES = ("both", "telegram", "drive")
+FOLDER_DEST_LABELS = {
+    "both": "TG + Drive",
+    "telegram": "Telegram Only",
+    "drive": "Drive Only",
+}
 
 DEFAULT_SMART_IGNORE_PATTERNS = [
     "~$*",
@@ -1093,6 +1097,76 @@ def extract_history_paths(tg_history=None, drive_history=None) -> tuple[set[str]
     return tg_paths, gd_paths
 
 
+def normalize_folder_dest_mode(mode: str | None) -> str:
+    """Normalize per-folder destination routing mode to 'both', 'telegram', or 'drive'."""
+    raw = str(mode or "").strip().lower()
+    if raw in {"telegram", "tg", "telegram only", "tg only"}:
+        return "telegram"
+    if raw in {"drive", "gd", "google drive", "drive only", "google drive only"}:
+        return "drive"
+    return "both"
+
+
+def format_folder_dest_label(mode: str | None) -> str:
+    """Return user-friendly label for a per-folder destination routing mode."""
+    return FOLDER_DEST_LABELS[normalize_folder_dest_mode(mode)]
+
+
+def match_folder_dest_mode(
+    path_or_folder: str,
+    folder_destinations: dict | None = None,
+    watch_folders=None,
+) -> str:
+    """Find the most specific configured destination mode for a file or watched folder."""
+    if not path_or_folder or not isinstance(folder_destinations, dict) or not folder_destinations:
+        return "both"
+    target = os.path.normcase(os.path.normpath(str(path_or_folder)))
+    best_len = -1
+    best_mode = "both"
+    for root_raw, raw_mode in folder_destinations.items():
+        if not root_raw:
+            continue
+        root_norm = os.path.normcase(os.path.normpath(str(root_raw)))
+        if target == root_norm or target.startswith(root_norm + os.sep):
+            if len(root_norm) > best_len:
+                best_len = len(root_norm)
+                best_mode = normalize_folder_dest_mode(raw_mode)
+    return best_mode
+
+
+def resolve_folder_route(
+    path_or_folder: str,
+    folder_destinations: dict | None = None,
+    watch_folders=None,
+    tg_enabled: bool = True,
+    drive_enabled: bool = False,
+) -> tuple[bool, bool]:
+    """Resolve effective (use_telegram, use_drive) booleans for a path or folder."""
+    mode = match_folder_dest_mode(path_or_folder, folder_destinations, watch_folders)
+    if mode == "telegram":
+        return bool(tg_enabled), False
+    if mode == "drive":
+        return False, bool(drive_enabled)
+    return bool(tg_enabled), bool(drive_enabled)
+
+
+def filter_command_palette_entries(entries: list[dict], query: str = "") -> list[dict]:
+    """Filter command palette actions by case-insensitive substring across title, category, and keywords."""
+    q = str(query or "").strip().lower()
+    if not q:
+        return list(entries or ())
+    tokens = q.split()
+    out = []
+    for entry in (entries or ()):
+        hay = " ".join(
+            str(entry.get(k, "") or "")
+            for k in ("title", "category", "keywords", "shortcut")
+        ).lower()
+        if all(tok in hay for tok in tokens):
+            out.append(entry)
+    return out
+
+
 def compute_folder_coverage(
     folder: str,
     file_filter: FileFilter,
@@ -1102,6 +1176,7 @@ def compute_folder_coverage(
     tg_enabled: bool = True,
     drive_enabled: bool = False,
     stop_event: threading.Event | None = None,
+    folder_destinations: dict | None = None,
 ) -> dict:
     """Compute fast non-blocking folder backup coverage using path-index lookup."""
     stats = {
@@ -1115,6 +1190,12 @@ def compute_folder_coverage(
     if not folder or not os.path.isdir(folder):
         stats["coverage_pct"] = 0.0
         return stats
+    f_tg, f_gd = resolve_folder_route(
+        folder,
+        folder_destinations,
+        tg_enabled=tg_enabled,
+        drive_enabled=drive_enabled,
+    )
     tg_set = tg_paths or set()
     gd_set = gd_paths or set()
     skip_dir = lambda d: not file_filter.should_descend(d)
@@ -1122,6 +1203,8 @@ def compute_folder_coverage(
         if stop_event and stop_event.is_set():
             break
         stats["total_files"] += 1
+        if not f_tg and not f_gd:
+            continue
         ok_path, _ = file_filter.should_include_path(fpath)
         if not ok_path:
             continue
@@ -1132,13 +1215,13 @@ def compute_folder_coverage(
         ok_file, _ = file_filter.should_include_file(fpath, size=size)
         if not ok_file or size == 0:
             continue
-        oversized_tg = bool(tg_enabled and size > MAX_SIZE)
-        if oversized_tg and not drive_enabled:
+        oversized_tg = bool(f_tg and size > MAX_SIZE)
+        if oversized_tg and not f_gd:
             continue
         stats["eligible_files"] += 1
         norm_p = os.path.normcase(os.path.normpath(fpath))
-        tg_ok = (not tg_enabled) or oversized_tg or (norm_p in tg_set)
-        gd_ok = (not drive_enabled) or (norm_p in gd_set)
+        tg_ok = (not f_tg) or oversized_tg or (norm_p in tg_set)
+        gd_ok = (not f_gd) or (norm_p in gd_set)
         if tg_ok and gd_ok:
             stats["backed_up_files"] += 1
         else:
@@ -1159,6 +1242,7 @@ def preview_backup_scan(
     drive_enabled: bool = False,
     stop_event: threading.Event | None = None,
     max_samples: int = 50,
+    folder_destinations: dict | None = None,
 ) -> dict:
     """Perform a non-destructive dry-run scan of folders and classify files."""
     summary = {
@@ -1191,6 +1275,12 @@ def preview_backup_scan(
             break
         if not folder or not os.path.isdir(folder):
             continue
+        f_tg, f_gd = resolve_folder_route(
+            folder,
+            folder_destinations,
+            tg_enabled=tg_enabled,
+            drive_enabled=drive_enabled,
+        )
         for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=_skip_dir):
             if stop_event and stop_event.is_set():
                 summary["cancelled"] = True
@@ -1217,25 +1307,27 @@ def preview_backup_scan(
             if size == 0:
                 summary["empty_files"] += 1
                 continue
+            if not f_tg and not f_gd:
+                continue
 
-            oversized_tg = bool(tg_enabled and size > MAX_SIZE)
+            oversized_tg = bool(f_tg and size > MAX_SIZE)
             if oversized_tg:
                 summary["oversized_telegram"] += 1
 
             tg_dup = False
-            if tg_enabled and not oversized_tg and tg_hist:
+            if f_tg and not oversized_tg and tg_hist:
                 try:
                     tg_dup = f"{fpath}::{fhash(fpath)}" in tg_hist
                 except OSError:
                     summary["unreadable_files"] += 1
                     continue
 
-            gd_dup = bool(drive_enabled and gd_hist and f"{fpath}::{mtime}::{size}" in gd_hist)
-            tg_needs = bool(tg_enabled and not oversized_tg and not tg_dup)
-            gd_needs = bool(drive_enabled and not gd_dup)
+            gd_dup = bool(f_gd and gd_hist and f"{fpath}::{mtime}::{size}" in gd_hist)
+            tg_needs = bool(f_tg and not oversized_tg and not tg_dup)
+            gd_needs = bool(f_gd and not gd_dup)
 
             if not tg_needs and not gd_needs:
-                if (tg_enabled and tg_dup) or (drive_enabled and gd_dup):
+                if (f_tg and tg_dup) or (f_gd and gd_dup):
                     summary["duplicate_files"] += 1
                 continue
 
@@ -1261,6 +1353,7 @@ def collect_pending_files(
     drive_enabled: bool = False,
     limit: int = 500,
     stop_event: threading.Event | None = None,
+    folder_destinations: dict | None = None,
 ) -> dict:
     """Collect unbacked eligible files across folders without reading file contents.
 
@@ -1289,6 +1382,14 @@ def collect_pending_files(
             break
         if not folder or not os.path.isdir(folder):
             continue
+        f_tg, f_gd = resolve_folder_route(
+            folder,
+            folder_destinations,
+            tg_enabled=tg_enabled,
+            drive_enabled=drive_enabled,
+        )
+        if not f_tg and not f_gd:
+            continue
         for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
             if stop_event and stop_event.is_set():
                 result["cancelled"] = True
@@ -1303,12 +1404,12 @@ def collect_pending_files(
             ok_file, _ = file_filter.should_include_file(fpath, size=size)
             if not ok_file or size == 0:
                 continue
-            oversized_tg = bool(tg_enabled and size > MAX_SIZE)
-            if oversized_tg and not drive_enabled:
+            oversized_tg = bool(f_tg and size > MAX_SIZE)
+            if oversized_tg and not f_gd:
                 continue
             norm_p = os.path.normcase(os.path.normpath(fpath))
-            missing_tg = bool(tg_enabled and not oversized_tg and norm_p not in tg_set)
-            missing_gd = bool(drive_enabled and norm_p not in gd_set)
+            missing_tg = bool(f_tg and not oversized_tg and norm_p not in tg_set)
+            missing_gd = bool(f_gd and norm_p not in gd_set)
             if not missing_tg and not missing_gd:
                 continue
 
@@ -1777,6 +1878,172 @@ def export_duplicates_csv(report: dict, path: str) -> int:
                     "Yes" if entry.get("in_gd") else "No",
                 ])
                 rows += 1
+    return rows
+
+
+def analyze_storage_footprint(
+    folders,
+    file_filter: FileFilter,
+    recursive: bool = True,
+    stop_event: threading.Event | None = None,
+    top_n: int = 25,
+) -> dict:
+    """Analyze local storage footprint by category, folder, and largest eligible files off-thread."""
+    report = {
+        "total_files": 0,
+        "total_bytes": 0,
+        "eligible_files": 0,
+        "eligible_bytes": 0,
+        "filtered_files": 0,
+        "filtered_bytes": 0,
+        "oversized_tg_files": 0,
+        "oversized_tg_bytes": 0,
+        "empty_files": 0,
+        "pruned_dirs": 0,
+        "by_category": [],
+        "by_folder": [],
+        "largest_files": [],
+        "cancelled": False,
+    }
+    cat_map: dict[str, dict] = {}
+    folder_rows: list[dict] = []
+    heap: list[tuple[int, int, dict]] = []
+    limit = max(1, int(top_n or 25))
+    seq = 0
+
+    def _skip_dir(dpath: str) -> bool:
+        if not file_filter.should_descend(dpath):
+            report["pruned_dirs"] += 1
+            return True
+        return False
+
+    for folder in (folders or []):
+        if stop_event and stop_event.is_set():
+            report["cancelled"] = True
+            break
+        if not folder or not os.path.isdir(folder):
+            continue
+        f_stat = {
+            "folder": folder,
+            "files": 0,
+            "bytes": 0,
+            "eligible_files": 0,
+            "eligible_bytes": 0,
+            "oversized_tg_files": 0,
+        }
+        for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=_skip_dir):
+            if stop_event and stop_event.is_set():
+                report["cancelled"] = True
+                break
+            report["total_files"] += 1
+            f_stat["files"] += 1
+            try:
+                size = int(os.path.getsize(fpath))
+            except OSError:
+                continue
+            report["total_bytes"] += size
+            f_stat["bytes"] += size
+            ok_path, _ = file_filter.should_include_path(fpath)
+            if not ok_path:
+                report["filtered_files"] += 1
+                report["filtered_bytes"] += size
+                continue
+            ok_file, _ = file_filter.should_include_file(fpath, size=size)
+            if not ok_file:
+                report["filtered_files"] += 1
+                report["filtered_bytes"] += size
+                continue
+            if size == 0:
+                report["empty_files"] += 1
+                continue
+            oversized = size > MAX_SIZE
+            report["eligible_files"] += 1
+            report["eligible_bytes"] += size
+            f_stat["eligible_files"] += 1
+            f_stat["eligible_bytes"] += size
+            if oversized:
+                report["oversized_tg_files"] += 1
+                report["oversized_tg_bytes"] += size
+                f_stat["oversized_tg_files"] += 1
+
+            cat = classify_file_category(fpath)
+            bucket = cat_map.setdefault(cat, {"category": cat, "files": 0, "bytes": 0})
+            bucket["files"] += 1
+            bucket["bytes"] += size
+
+            seq += 1
+            entry = {
+                "path": fpath,
+                "name": os.path.basename(fpath),
+                "folder": str(Path(fpath).parent),
+                "size": size,
+                "category": cat,
+                "oversized_tg": oversized,
+            }
+            if len(heap) < limit:
+                heapq.heappush(heap, (size, seq, entry))
+            elif size > heap[0][0]:
+                heapq.heapreplace(heap, (size, seq, entry))
+        folder_rows.append(f_stat)
+
+    denom = max(1, report["eligible_bytes"])
+    cats_sorted = sorted(cat_map.values(), key=lambda c: (-c["bytes"], -c["files"], c["category"]))
+    for c in cats_sorted:
+        c["share"] = c["bytes"] / denom
+    report["by_category"] = cats_sorted
+    report["by_folder"] = sorted(folder_rows, key=lambda r: (-r["bytes"], r["folder"]))
+    report["largest_files"] = [item[2] for item in sorted(heap, key=lambda x: (-x[0], x[1]))]
+    return report
+
+
+def export_footprint_csv(report: dict, path: str) -> int:
+    """Export storage footprint breakdown and largest files to CSV; returns rows written."""
+    rows = 0
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "Section", "Name / Category", "Files", "Size Bytes", "Size",
+            "Share %", "Telegram >50MB", "Folder", "Full Path",
+        ])
+        for cat in report.get("by_category", []):
+            writer.writerow([
+                "Category",
+                cat.get("category", ""),
+                int(cat.get("files", 0) or 0),
+                int(cat.get("bytes", 0) or 0),
+                format_bytes(cat.get("bytes", 0)),
+                f"{float(cat.get('share', 0.0)) * 100:.1f}%",
+                "",
+                "",
+                "",
+            ])
+            rows += 1
+        for frow in report.get("by_folder", []):
+            writer.writerow([
+                "Folder",
+                os.path.basename(frow.get("folder", "")) or frow.get("folder", ""),
+                int(frow.get("eligible_files", 0) or 0),
+                int(frow.get("eligible_bytes", 0) or 0),
+                format_bytes(frow.get("eligible_bytes", 0)),
+                "",
+                int(frow.get("oversized_tg_files", 0) or 0),
+                frow.get("folder", ""),
+                frow.get("folder", ""),
+            ])
+            rows += 1
+        for item in report.get("largest_files", []):
+            writer.writerow([
+                "Largest File",
+                item.get("name", ""),
+                1,
+                int(item.get("size", 0) or 0),
+                format_bytes(item.get("size", 0)),
+                "",
+                "Yes (>50MB)" if item.get("oversized_tg") else "No",
+                item.get("folder", ""),
+                item.get("path", ""),
+            ])
+            rows += 1
     return rows
 
 
@@ -2337,6 +2604,12 @@ class FolderWatcher(FileSystemEventHandler):
         file_filter: FileFilter | None = None,
         watch_modified: bool = False,
         is_paused_cb=None,
+        folder_destinations: dict | None = None,
+        folder_path: str = "",
+        tg_sink=None,
+        drive_sink=None,
+        tg_enabled: bool = True,
+        drive_enabled: bool = False,
     ):
         self.sinks = sinks
         self.exts = {e.lower() for e in (exts or [])}
@@ -2346,9 +2619,31 @@ class FolderWatcher(FileSystemEventHandler):
         self.file_filter = file_filter or FileFilter(exts=self.exts, smart_ignore=True)
         self.watch_modified = bool(watch_modified)
         self.is_paused_cb = is_paused_cb or (lambda: False)
+        self.folder_destinations = dict(folder_destinations) if isinstance(folder_destinations, dict) else None
+        self.folder_path = str(folder_path or "")
+        self.tg_sink = tg_sink
+        self.drive_sink = drive_sink
+        self.tg_enabled = bool(tg_enabled)
+        self.drive_enabled = bool(drive_enabled)
         self._pending = set()
         self._recent_mod = {}
         self._lock = threading.Lock()
+
+    def _target_sinks(self, path: str) -> list:
+        if self.folder_destinations and (self.tg_sink is not None or self.drive_sink is not None):
+            use_tg, use_gd = resolve_folder_route(
+                path or self.folder_path,
+                self.folder_destinations,
+                tg_enabled=self.tg_enabled,
+                drive_enabled=self.drive_enabled,
+            )
+            chosen = []
+            if use_tg and self.tg_sink is not None:
+                chosen.append(self.tg_sink)
+            if use_gd and self.drive_sink is not None:
+                chosen.append(self.drive_sink)
+            return chosen
+        return list(self.sinks)
 
     def _handle_path(self, path: str, label: str = "New"):
         if not path or self.is_paused_cb():
@@ -2412,7 +2707,7 @@ class FolderWatcher(FileSystemEventHandler):
                     if reason in {"min_size", "max_size"}:
                         self.log(f"⏭  Size filter skipped: {os.path.basename(p)}", "sub")
                     return
-                for sink in self.sinks:
+                for sink in self._target_sinks(p):
                     sink.enqueue(p)
         finally:
             with self._lock:
@@ -2880,6 +3175,12 @@ class App(tk.Tk):
         self.v_cats = {c: tk.BooleanVar(value=(c in saved_cats)) for c in FILE_CATS}
         self.watch_folders = list(cfg.get("watch_folders", []))
         self.paused_folders = set(cfg.get("paused_folders", []))
+        raw_fd = cfg.get("folder_destinations", {})
+        self.folder_destinations = (
+            {str(k): normalize_folder_dest_mode(v) for k, v in raw_fd.items() if k}
+            if isinstance(raw_fd, dict)
+            else {}
+        )
         self.folder_counts = {}
         self.folder_coverage = {}
         self._counting_files = False
@@ -2936,6 +3237,8 @@ class App(tk.Tk):
         self._last_pending_dlg = None
         self._last_diag_dlg = None
         self._last_dup_dlg = None
+        self._last_storage_dlg = None
+        self._last_palette_dlg = None
         self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
@@ -3006,18 +3309,29 @@ class App(tk.Tk):
             font=("Segoe UI", 9, "bold"),
         )
         style.map(
+            "Treeview.Heading",
+            background=[("active", C["hover"])],
+            foreground=[("active", C["text"])],
+        )
+        style.map(
             "Treeview",
             background=[("selected", C["active_nav"])],
             foreground=[("selected", C["accent"])],
         )
-        style.configure(
-            "Vertical.TScrollbar",
-            background=C["tag"],
-            troughcolor=C["bg"],
-            bordercolor=C["bg"],
-            arrowcolor=C["sub"],
-            relief="flat",
-        )
+        for sb_style in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+            style.configure(
+                sb_style,
+                background=C["tag"],
+                troughcolor=C["bg"],
+                bordercolor=C["bg"],
+                arrowcolor=C["sub"],
+                relief="flat",
+            )
+            style.map(
+                sb_style,
+                background=[("active", C["sub"]), ("pressed", C["accent"])],
+                arrowcolor=[("active", C["text"])],
+            )
 
     def _apply_start_minimized(self):
         if self._quitting:
@@ -3059,6 +3373,8 @@ class App(tk.Tk):
         self.bind("<Control-P>", lambda _e: self._pause_resume() if self.cur_step == 8 else None)
         self.bind("<Control-f>", lambda _e: self._focus_queue_search() if self.cur_step == 8 else None)
         self.bind("<Control-F>", lambda _e: self._focus_queue_search() if self.cur_step == 8 else None)
+        self.bind("<Control-k>", lambda _e: self._open_command_palette() if self.cur_step == 8 else None)
+        self.bind("<Control-K>", lambda _e: self._open_command_palette() if self.cur_step == 8 else None)
         self.bind("<Control-Shift-T>", lambda _e: self._toggle_theme())
         self.bind("<Control-Shift-t>", lambda _e: self._toggle_theme())
 
@@ -3531,6 +3847,19 @@ class App(tk.Tk):
             tk.Label(card, text=lbl, font=("Segoe UI", 8), bg=C["tag"], fg=C["sub"]).pack(pady=(0, 5))
 
         is_dark = self.theme_name.get() == "dark"
+        if self.cur_step == 8:
+            pal_btn = self._big_btn(
+                self.sidebar,
+                "⌘  Quick Jump     Ctrl+K",
+                self._open_command_palette,
+                bg=C["tag"],
+                fg=C["sub"],
+                hover=C["hover"],
+                padx=10,
+                pady=6,
+                font=("Segoe UI", 8, "bold"),
+            )
+            pal_btn.pack(fill="x", padx=12, pady=(2, 4))
         seg = tk.Frame(self.sidebar, bg=C["tag"], highlightbackground=C["border"], highlightthickness=1)
         seg.pack(fill="x", padx=12, pady=(4, 14))
         seg.grid_columnconfigure((0, 1), weight=1)
@@ -4444,6 +4773,7 @@ class App(tk.Tk):
         lh.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
         tk.Label(lh, text="LIVE ACTIVITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
         self._big_btn(lh, "Clear", self._clear_log, bg=C["tag"], fg=C["sub"], padx=10, pady=3, font=("Segoe UI", 8)).pack(side="right")
+        self._big_btn(lh, "📋 Full Queue →", lambda: self._switch_tab("activity"), bg=C["tag"], fg=C["accent"], padx=10, pady=3, font=("Segoe UI", 8, "bold")).pack(side="right", padx=(0, 6))
         self.log_box = scrolledtext.ScrolledText(
             lf, bg=C["bg"], fg=C["text"], font=("Consolas", 9), relief="flat", bd=0, state="disabled", wrap="word"
         )
@@ -4461,16 +4791,20 @@ class App(tk.Tk):
         btn_bar = tk.Frame(hdr, bg=C["bg"])
         btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
         self._big_btn(
+            btn_bar, "📊  Storage Map", self._open_storage_analyzer,
+            bg=C["tag"], fg=C["accent2"], hover=C["hover"], padx=11, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6))
+        self._big_btn(
             btn_bar, "🧬  Find Duplicates", self._open_duplicate_finder,
-            bg=C["tag"], fg=C["purple"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
+            bg=C["tag"], fg=C["purple"], hover=C["hover"], padx=11, pady=9, font=("Segoe UI", 9, "bold"),
         ).pack(side="left", padx=(0, 6))
         self._big_btn(
             btn_bar, "📋  Pending Explorer", self._open_pending_explorer,
-            bg=C["tag"], fg=C["accent"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
+            bg=C["tag"], fg=C["accent"], hover=C["hover"], padx=11, pady=9, font=("Segoe UI", 9, "bold"),
         ).pack(side="left", padx=(0, 6))
         self._big_btn(
             btn_bar, "🔎  Preview Scan", self._open_preview_scan,
-            bg=C["tag"], fg=C["text"], hover=C["hover"], padx=14, pady=9, font=("Segoe UI", 9, "bold"),
+            bg=C["tag"], fg=C["text"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
         ).pack(side="left", padx=(0, 6))
         self._big_btn(
             btn_bar, "➕  Add Folder", self._add_folder_dash,
@@ -4565,6 +4899,27 @@ class App(tk.Tk):
 
             actions = tk.Frame(card, bg=C["card"])
             actions.grid(row=0, column=2, sticky="e", padx=12, pady=10)
+            dest_mode = normalize_folder_dest_mode(self.folder_destinations.get(folder, "both"))
+            f_tg, f_gd = resolve_folder_route(
+                folder,
+                self.folder_destinations,
+                tg_enabled=self.v_telegram_enabled.get(),
+                drive_enabled=self.v_drive_enabled.get(),
+            )
+            dest_icon = "📡+☁️" if dest_mode == "both" else ("📡" if dest_mode == "telegram" else "☁️")
+            dest_fg = C["warn"] if (not f_tg and not f_gd) else (C["accent"] if dest_mode == "telegram" else (C["accent2"] if dest_mode == "drive" else C["text"]))
+            dest_btn = self._big_btn(
+                actions,
+                f"{dest_icon} {format_folder_dest_label(dest_mode)}",
+                lambda f=folder: self._cycle_folder_dest(f),
+                bg=C["tag"],
+                fg=dest_fg,
+                padx=9,
+                pady=6,
+                font=("Segoe UI", 8, "bold"),
+            )
+            dest_btn.pack(side="left", padx=3)
+            self._attach_tooltip(dest_btn, "Click to cycle per-folder destination: TG + Drive → Telegram Only → Drive Only")
             pend_n = int(cov.get("pending_files", 0)) if isinstance(cov, dict) else 0
             pend_lbl = f"📋 Pending ({pend_n:,})" if pend_n > 0 else "📋 Pending"
             self._big_btn(
@@ -4634,12 +4989,30 @@ class App(tk.Tk):
         if 0 <= idx < len(self.watch_folders):
             removed = self.watch_folders.pop(idx)
             self.paused_folders.discard(removed)
+            self.folder_destinations.pop(removed, None)
             self.folder_counts.pop(removed, None)
             self.folder_coverage.pop(removed, None)
             self._save()
             self._update_fc_async()
             if self._active_tab == "folders" and hasattr(self, "_folders_container") and self._folders_container.winfo_exists():
                 self._render_folder_dash(self._folders_container)
+
+    def _cycle_folder_dest(self, folder: str):
+        cur = normalize_folder_dest_mode(self.folder_destinations.get(folder, "both"))
+        nxt = FOLDER_DEST_MODES[(FOLDER_DEST_MODES.index(cur) + 1) % len(FOLDER_DEST_MODES)]
+        if nxt == "both":
+            self.folder_destinations.pop(folder, None)
+        else:
+            self.folder_destinations[folder] = nxt
+        self._save()
+        lbl = format_folder_dest_label(nxt)
+        self._log(f"🎯  Destination for '{os.path.basename(folder) or folder}' set to {lbl}", "accent2")
+        self._show_toast(f"{os.path.basename(folder) or folder}: {lbl}", "info")
+        self._update_fc_async()
+        if self._active_tab == "folders" and hasattr(self, "_folders_container") and self._folders_container.winfo_exists():
+            self._render_folder_dash(self._folders_container)
+        if self.running:
+            self._restart_backup()
 
     def _toggle_folder_pause(self, folder):
         if folder in self.paused_folders:
@@ -5693,6 +6066,7 @@ class App(tk.Tk):
         self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🔍  Inspect / Forget Files…", self._open_history_inspector, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🧬  Find Duplicates", self._open_duplicate_finder, bg=C["tag"], fg=C["accent2"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(cio_btns, "📊  Storage Map", self._open_storage_analyzer, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🩺  Health Diagnostics", self._open_health_diagnostics, bg=C["tag"], fg=C["purple"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🧹  Reset Upload History", self._reset_upload_history_ui, bg=C["tag"], fg=C["warn"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
 
@@ -5702,7 +6076,7 @@ class App(tk.Tk):
         tk.Label(sc_card, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 6))
         tk.Label(
             sc_card,
-            text="Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Toggle Theme    •    Ctrl+1–7  Pages",
+            text="Ctrl+K  Command Palette    •    Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Theme    •    Ctrl+1–7  Pages",
             font=("Consolas", 9),
             bg=C["card"],
             fg=C["text"],
@@ -5829,6 +6203,12 @@ class App(tk.Tk):
             self.watch_folders = list(cfg["watch_folders"])
         if "paused_folders" in cfg and isinstance(cfg["paused_folders"], list):
             self.paused_folders = set(cfg["paused_folders"])
+        if "folder_destinations" in cfg and isinstance(cfg["folder_destinations"], dict):
+            self.folder_destinations = {
+                str(k): normalize_folder_dest_mode(v)
+                for k, v in cfg["folder_destinations"].items()
+                if k
+            }
         if "subfolders" in cfg: self.v_sub.set(bool(cfg["subfolders"]))
         if "all_files" in cfg: self.v_all_files.set(bool(cfg["all_files"]))
         if "categories" in cfg and isinstance(cfg["categories"], list):
@@ -6831,6 +7211,7 @@ class App(tk.Tk):
                     drive_enabled=drive_enabled,
                     limit=1000,
                     stop_event=stop_ev,
+                    folder_destinations=dict(self.folder_destinations),
                 )
 
                 def _apply():
@@ -7422,6 +7803,442 @@ class App(tk.Tk):
         self._last_dup_dlg = dlg
         _run_scan()
 
+    def _open_storage_analyzer(self, folders: list[str] | None = None):
+        """Inspect local storage footprint by category, folder, and top largest files off-thread."""
+        target_folders = list(folders) if folders is not None else list(self.watch_folders)
+        if not target_folders:
+            messagebox.showinfo("No folders", "Add at least one folder in Backup Sources first.")
+            return
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Storage Footprint & Large-File Analyzer")
+        dlg.geometry("920x620")
+        dlg.minsize(720, 460)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        stop_ev = threading.Event()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (stop_ev.set(), dlg.destroy()))
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 8))
+        hdr.grid_columnconfigure(0, weight=1)
+        tk.Label(hdr, text="📊  Storage Footprint & Large-File Analyzer", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+        status_lbl = tk.Label(hdr, text="⏳  Analyzing watched folders off main thread…", font=("Segoe UI", 9), bg=C["bg"], fg=C["accent"])
+        status_lbl.grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        cards_row = tk.Frame(dlg, bg=C["bg"])
+        cards_row.pack(fill="x", padx=20, pady=(4, 10))
+        cards_row.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        metric_vars = {
+            "total": tk.StringVar(value="…"),
+            "eligible": tk.StringVar(value="…"),
+            "oversized": tk.StringVar(value="…"),
+            "filtered": tk.StringVar(value="…"),
+        }
+        for col, (k, title, clr) in enumerate([
+            ("total", "TOTAL FOOTPRINT", C["accent2"]),
+            ("eligible", "ELIGIBLE BACKUP", C["done"]),
+            ("oversized", ">50 MB (DRIVE ONLY)", C["warn"]),
+            ("filtered", "FILTERED / IGNORED", C["sub"]),
+        ]):
+            card = tk.Frame(cards_row, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 4, 0))
+            tk.Frame(card, bg=clr, height=3).pack(fill="x")
+            tk.Label(card, textvariable=metric_vars[k], font=("Consolas", 13, "bold"), bg=C["card"], fg=clr).pack(pady=(8, 2))
+            tk.Label(card, text=title, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"]).pack(pady=(0, 8))
+
+        cat_card = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        cat_card.pack(fill="x", padx=20, pady=(0, 10))
+        cat_card.grid_columnconfigure(0, weight=1)
+        tk.Label(cat_card, text="STORAGE BY CATEGORY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14, pady=(10, 4))
+        cat_rows_frame = tk.Frame(cat_card, bg=C["card"])
+        cat_rows_frame.pack(fill="x", padx=14, pady=(0, 10))
+
+        bar = tk.Frame(dlg, bg=C["bg"])
+        bar.pack(fill="x", padx=20, pady=(0, 6))
+        search_var = tk.StringVar()
+        oversized_only = tk.BooleanVar(value=False)
+        tk.Label(bar, text="Largest Files:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left", padx=(0, 8))
+        s_box, _s_entry = self._make_search_box(bar, search_var, width=26)
+        s_box.pack(side="left", padx=(0, 10))
+        tk.Checkbutton(
+            bar,
+            text="  >50 MB only",
+            variable=oversized_only,
+            command=lambda: _populate_tree(),
+            bg=C["bg"],
+            fg=C["text"],
+            activebackground=C["bg"],
+            activeforeground=C["text"],
+            selectcolor=C["tag"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left")
+        shown_var = tk.StringVar(value="")
+        tk.Label(bar, textvariable=shown_var, font=("Consolas", 8, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="right")
+
+        tree_frame = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tree_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        tree_frame.grid_rowconfigure(0, weight=1)
+        tree_frame.grid_columnconfigure(0, weight=1)
+        cols = ("name", "category", "size", "tg", "folder")
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended")
+        for c_id, heading, w in [
+            ("name", "File", 210),
+            ("category", "Category", 120),
+            ("size", "Size", 95),
+            ("tg", "Telegram Limit", 125),
+            ("folder", "Folder", 290),
+        ]:
+            tree.heading(c_id, text=heading)
+            tree.column(c_id, width=w, anchor="w")
+        tree.tag_configure("even", background=C["bg"], foreground=C["text"])
+        tree.tag_configure("odd", background=C["odd_row"], foreground=C["text"])
+        tree.tag_configure("oversized", foreground=C["warn"])
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=sb.set)
+
+        st_state = {"report": None, "by_iid": {}}
+
+        def _populate_tree():
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            tree.delete(*tree.get_children())
+            st_state["by_iid"].clear()
+            rep = st_state.get("report")
+            if not rep:
+                return
+            q = search_var.get().strip().lower()
+            only_big = bool(oversized_only.get())
+            shown = 0
+            for idx, item in enumerate(rep.get("largest_files", [])):
+                if only_big and not item.get("oversized_tg"):
+                    continue
+                if q:
+                    hay = f"{item.get('name', '')} {item.get('category', '')} {item.get('folder', '')}".lower()
+                    if q not in hay:
+                        continue
+                iid = f"sf_{idx}"
+                st_state["by_iid"][iid] = item
+                zebra = "odd" if (shown % 2) else "even"
+                tags = (zebra, "oversized") if item.get("oversized_tg") else (zebra,)
+                tg_txt = "⚠ >50 MB (Drive)" if item.get("oversized_tg") else "✓ Telegram + Drive"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(item.get("name", ""), item.get("category", ""), format_bytes(item.get("size", 0)), tg_txt, item.get("folder", "")),
+                    tags=tags,
+                )
+                shown += 1
+            shown_var.set(f"Showing {shown:,} file(s)")
+
+        def _render_report(rep: dict):
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            st_state["report"] = rep
+            metric_vars["total"].set(format_bytes(rep.get("total_bytes", 0)))
+            metric_vars["eligible"].set(f"{rep.get('eligible_files', 0):,} ({format_bytes(rep.get('eligible_bytes', 0))})")
+            metric_vars["oversized"].set(f"{rep.get('oversized_tg_files', 0):,} ({format_bytes(rep.get('oversized_tg_bytes', 0))})")
+            metric_vars["filtered"].set(f"{rep.get('filtered_files', 0):,} ({format_bytes(rep.get('filtered_bytes', 0))})")
+            pruned_txt = f"  •  Pruned dirs: {rep.get('pruned_dirs', 0):,}" if rep.get("pruned_dirs") else ""
+            status_lbl.configure(
+                text=f"✅  Scanned {rep.get('total_files', 0):,} file(s) across {len(rep.get('by_folder', []))} folder(s){pruned_txt}",
+                fg=C["done"],
+            )
+            for w in cat_rows_frame.winfo_children():
+                w.destroy()
+            cats = rep.get("by_category", [])
+            if not cats:
+                tk.Label(cat_rows_frame, text="No eligible files found in selected folders.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack(anchor="w")
+            else:
+                palette = [C["accent"], C["accent2"], C["purple"], C["done"], C["warn"]]
+                grid_f = tk.Frame(cat_rows_frame, bg=C["card"])
+                grid_f.pack(fill="x")
+                grid_f.grid_columnconfigure((0, 1), weight=1)
+                for c_idx, crow in enumerate(cats[:6]):
+                    r_i, col_i = divmod(c_idx, 2)
+                    cell = tk.Frame(grid_f, bg=C["card"])
+                    cell.grid(row=r_i, column=col_i, sticky="ew", padx=(0 if col_i == 0 else 10, 10 if col_i == 0 else 0), pady=3)
+                    cell.grid_columnconfigure(0, weight=1)
+                    lbl_r = tk.Frame(cell, bg=C["card"])
+                    lbl_r.grid(row=0, column=0, sticky="ew")
+                    tk.Label(lbl_r, text=crow["category"], font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+                    tk.Label(
+                        lbl_r,
+                        text=f"{crow['files']:,} • {format_bytes(crow['bytes'])} ({crow['share'] * 100:.0f}%)",
+                        font=("Consolas", 8),
+                        bg=C["card"],
+                        fg=C["sub"],
+                    ).pack(side="right")
+                    m = tk.Canvas(cell, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
+                    m.grid(row=1, column=0, sticky="ew", pady=(2, 2))
+                    clr = palette[c_idx % len(palette)]
+                    m.bind("<Configure>", lambda e, cv=m, sh=crow["share"], fc=clr, tc=C["prog_bg"]: draw_capsule_bar(cv, sh, tc, fc, width=e.width, height=e.height))
+            _populate_tree()
+
+        def _run_scan():
+            try:
+                if dlg.winfo_exists():
+                    status_lbl.configure(text="⏳  Analyzing watched folders off main thread…", fg=C["accent"])
+            except tk.TclError:
+                return
+            file_filter = self._build_file_filter()
+            recursive = self.v_sub.get()
+
+            def _worker():
+                rep = analyze_storage_footprint(
+                    target_folders,
+                    file_filter,
+                    recursive=recursive,
+                    stop_event=stop_ev,
+                    top_n=50,
+                )
+                if not stop_ev.is_set() and not rep.get("cancelled"):
+                    self._post_ui(_render_report, rep)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _selected_items() -> list[dict]:
+            return [st_state["by_iid"][iid] for iid in tree.selection() if iid in st_state["by_iid"]]
+
+        def _open_sel():
+            sel = _selected_items()
+            if sel:
+                open_in_explorer(sel[0]["folder"])
+
+        def _queue_sel():
+            sel = _selected_items()
+            if not sel:
+                messagebox.showinfo("No file selected", "Select one or more files from the list to queue.", parent=dlg)
+                return
+            if not self.running:
+                self._start_backup()
+                if not self.running:
+                    messagebox.showwarning("Not configured", "Configure an active destination first.", parent=dlg)
+                    return
+            queued = 0
+            for item in sel:
+                fp = item.get("path", "")
+                if fp and os.path.isfile(fp):
+                    self.cancelled_paths.discard(fp)
+                    for sink in self._sinks_for_path(fp):
+                        sink.enqueue(fp)
+                    queued += 1
+            if queued:
+                self._show_toast(f"Queued {queued:,} file(s) from Storage Analyzer", "done")
+
+        def _ignore_sel_ext():
+            sel = _selected_items()
+            if not sel:
+                messagebox.showinfo("No file selected", "Select a file row to ignore its filename pattern.", parent=dlg)
+                return
+            pats = [it["name"] for it in sel if it.get("name")]
+            merged = merge_ignore_patterns(self.v_ignore_patterns.get(), pats)
+            self.v_ignore_patterns.set(", ".join(merged))
+            self._save()
+            self._show_toast(f"Added {len(pats)} ignore pattern(s)", "done")
+            _run_scan()
+
+        def _export_csv():
+            rep = st_state.get("report")
+            if not rep:
+                return
+            out_path = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Export Storage Footprint CSV",
+                defaultextension=".csv",
+                initialfile=f"telegrambackup_storage_{date.today().isoformat()}.csv",
+                filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            )
+            if not out_path:
+                return
+            try:
+                rows = export_footprint_csv(rep, out_path)
+                self._show_toast(f"Exported {rows:,} storage rows", "done")
+            except OSError as exc:
+                messagebox.showerror("Export failed", str(exc), parent=dlg)
+
+        search_var.trace_add("write", lambda *_: _populate_tree())
+        tree.bind("<Double-1>", lambda _e: _open_sel())
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+        self._big_btn(btn_row, "📂  Open Folder", _open_sel, bg=C["tag"], fg=C["text"], padx=11, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "⚡  Queue Selected", _queue_sel, bg=C["tag"], fg=C["accent"], padx=11, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "🛡️  Ignore File Name", _ignore_sel_ext, bg=C["tag"], fg=C["warn"], padx=11, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "📊  Export CSV", _export_csv, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=11, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "🔄  Rescan", _run_scan, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=11, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self._big_btn(btn_row, "Close", lambda: (stop_ev.set(), dlg.destroy()), bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        dlg._storage_state = st_state
+        dlg._storage_tree = tree
+        dlg._storage_search_var = search_var
+        dlg._storage_oversized_var = oversized_only
+        dlg._storage_render = _render_report
+        self._last_storage_dlg = dlg
+        _run_scan()
+
+    def _get_command_palette_entries(self) -> list[dict]:
+        """Return structured actions for the Ctrl+K Quick Command Palette."""
+        theme_target = "Light" if self.theme_name.get() == "dark" else "Dark"
+        return [
+            {"title": "Go to Dashboard", "category": "Navigation", "keywords": "home overview main", "shortcut": "Ctrl+1", "cmd": lambda: self._switch_tab("main")},
+            {"title": "Go to Backup Sources", "category": "Navigation", "keywords": "folders watch coverage", "shortcut": "Ctrl+2", "cmd": lambda: self._switch_tab("folders")},
+            {"title": "Go to Destinations", "category": "Navigation", "keywords": "telegram google drive", "shortcut": "Ctrl+3", "cmd": lambda: self._switch_tab("destinations")},
+            {"title": "Go to File Filters", "category": "Navigation", "keywords": "ignore extensions size", "shortcut": "Ctrl+4", "cmd": lambda: self._switch_tab("filetypes")},
+            {"title": "Go to Activity & Queue", "category": "Navigation", "keywords": "queue log progress errors", "shortcut": "Ctrl+5", "cmd": lambda: self._switch_tab("activity")},
+            {"title": "Go to Statistics", "category": "Navigation", "keywords": "stats chart analytics trend", "shortcut": "Ctrl+6", "cmd": lambda: self._switch_tab("stats")},
+            {"title": "Go to Settings", "category": "Navigation", "keywords": "token credentials quiet hours", "shortcut": "Ctrl+7", "cmd": lambda: self._switch_tab("settings")},
+            {"title": "Stop Backup" if self.running else "Start Backup", "category": "Engine", "keywords": "run watch engine toggle", "shortcut": "", "cmd": self._stop_backup if self.running else self._start_backup},
+            {"title": "Resume Transfers" if self.paused else "Pause Transfers", "category": "Engine", "keywords": "pause resume hold", "shortcut": "Ctrl+P", "cmd": self._pause_resume},
+            {"title": "Quick Upload File…", "category": "Engine", "keywords": "send file upload manual", "shortcut": "Ctrl+U", "cmd": self._quick_upload_file},
+            {"title": "Upload Existing / Scan Now", "category": "Engine", "keywords": "scan upload all folders", "shortcut": "", "cmd": self._upload_all},
+            {"title": "Cycle Upload Speed Limit", "category": "Engine", "keywords": "bandwidth throttle mbps kbps", "shortcut": "", "cmd": self._cycle_quick_speed},
+            {"title": "Storage Footprint & Large-File Analyzer", "category": "Tools", "keywords": "disk size category 50mb", "shortcut": "", "cmd": self._open_storage_analyzer},
+            {"title": "Pending Files Explorer", "category": "Tools", "keywords": "unbacked queue missing", "shortcut": "", "cmd": self._open_pending_explorer},
+            {"title": "Duplicate Files & Wasted-Space Finder", "category": "Tools", "keywords": "md5 dedupe copies", "shortcut": "", "cmd": self._open_duplicate_finder},
+            {"title": "System Health & Readiness Diagnostics", "category": "Tools", "keywords": "doctor check connectivity", "shortcut": "", "cmd": self._open_health_diagnostics},
+            {"title": "Dry-Run Scan Preview", "category": "Tools", "keywords": "dry run test scan", "shortcut": "", "cmd": self._open_preview_scan},
+            {"title": "Inspect / Forget Backup History", "category": "Tools", "keywords": "history prune missing", "shortcut": "", "cmd": self._open_history_inspector},
+            {"title": f"Switch to {theme_target} Theme", "category": "Appearance", "keywords": "dark light mode colors", "shortcut": "Ctrl+Shift+T", "cmd": self._toggle_theme},
+            {"title": "Export Statistics CSV…", "category": "Data", "keywords": "csv report stats", "shortcut": "", "cmd": self._export_stats_csv_ui},
+            {"title": "Export Configuration JSON…", "category": "Data", "keywords": "backup settings json", "shortcut": "", "cmd": self._export_config_ui},
+        ]
+
+    def _open_command_palette(self):
+        """Open a sleek keyboard-driven Quick Command Palette (Ctrl+K)."""
+        prev = getattr(self, "_last_palette_dlg", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Command Palette")
+        dlg.geometry("560x410")
+        dlg.minsize(460, 320)
+        dlg.configure(bg=C["card"])
+        dlg.transient(self)
+        try:
+            x = self.winfo_rootx() + max(40, (self.winfo_width() - 560) // 2)
+            y = self.winfo_rooty() + 72
+            dlg.geometry(f"560x410+{x}+{y}")
+        except tk.TclError:
+            pass
+
+        outer = tk.Frame(dlg, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        outer.pack(fill="both", expand=True)
+        outer.grid_rowconfigure(1, weight=1)
+        outer.grid_columnconfigure(0, weight=1)
+
+        top = tk.Frame(outer, bg=C["card2"])
+        top.grid(row=0, column=0, sticky="ew")
+        top.grid_columnconfigure(0, weight=1)
+        query_var = tk.StringVar()
+        s_box, q_entry = self._make_search_box(top, query_var, width=40, font=("Segoe UI", 11), icon="⌘")
+        s_box.grid(row=0, column=0, sticky="ew", padx=12, pady=10)
+        tk.Label(top, text="↑↓ Navigate • Enter Run • Esc Close", font=("Segoe UI", 8), bg=C["card2"], fg=C["sub"]).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 8))
+
+        list_frame = tk.Frame(outer, bg=C["card"])
+        list_frame.grid(row=1, column=0, sticky="nsew", padx=10, pady=(6, 10))
+        list_frame.grid_rowconfigure(0, weight=1)
+        list_frame.grid_columnconfigure(0, weight=1)
+        lb = tk.Listbox(
+            list_frame,
+            bg=C["bg"],
+            fg=C["text"],
+            selectbackground=C["active_nav"],
+            selectforeground=C["accent"],
+            activestyle="none",
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=C["border"],
+            font=("Segoe UI", 10),
+        )
+        lb.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(list_frame, orient="vertical", command=lb.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        lb.configure(yscrollcommand=sb.set)
+
+        all_entries = self._get_command_palette_entries()
+        pal_state = {"visible": []}
+
+        def _populate(*_a):
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            filtered = filter_command_palette_entries(all_entries, query_var.get())
+            pal_state["visible"] = filtered
+            lb.delete(0, "end")
+            for ent in filtered:
+                sc = f"   [{ent['shortcut']}]" if ent.get("shortcut") else ""
+                lb.insert("end", f"  {ent['category']:<10} │  {ent['title']}{sc}")
+            if filtered:
+                lb.selection_clear(0, "end")
+                lb.selection_set(0)
+                lb.activate(0)
+
+        def _run_selected(_event=None):
+            sel = lb.curselection()
+            idx = sel[0] if sel else (0 if pal_state["visible"] else None)
+            if idx is None or idx >= len(pal_state["visible"]):
+                return
+            cmd = pal_state["visible"][idx].get("cmd")
+            try:
+                dlg.destroy()
+            except tk.TclError:
+                pass
+            if callable(cmd):
+                cmd()
+
+        def _move_sel(delta: int):
+            n = lb.size()
+            if n <= 0:
+                return "break"
+            sel = lb.curselection()
+            cur = sel[0] if sel else 0
+            nxt = max(0, min(n - 1, cur + delta))
+            lb.selection_clear(0, "end")
+            lb.selection_set(nxt)
+            lb.activate(nxt)
+            lb.see(nxt)
+            return "break"
+
+        query_var.trace_add("write", _populate)
+        q_entry.bind("<Down>", lambda _e: _move_sel(1))
+        q_entry.bind("<Up>", lambda _e: _move_sel(-1))
+        q_entry.bind("<Return>", _run_selected)
+        q_entry.bind("<Escape>", lambda _e: dlg.destroy())
+        lb.bind("<Double-1>", _run_selected)
+        lb.bind("<Return>", _run_selected)
+        lb.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        dlg._palette_query_var = query_var
+        dlg._palette_listbox = lb
+        dlg._palette_state = pal_state
+        dlg._palette_run = _run_selected
+        self._last_palette_dlg = dlg
+        _populate()
+        try:
+            q_entry.focus_set()
+        except tk.TclError:
+            pass
+
     # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
 
     def _start_backup(self):
@@ -7529,6 +8346,12 @@ class App(tk.Tk):
                 file_filter=file_filter,
                 watch_modified=watch_mod,
                 is_paused_cb=lambda f=folder: f in self.paused_folders,
+                folder_destinations=dict(self.folder_destinations),
+                folder_path=folder,
+                tg_sink=self.uploader,
+                drive_sink=self.drive_uploader,
+                tg_enabled=self.v_telegram_enabled.get(),
+                drive_enabled=self.v_drive_enabled.get(),
             )
             obs = Observer()
             obs.schedule(h, folder, recursive=self.v_sub.get())
@@ -7622,6 +8445,22 @@ class App(tk.Tk):
         self._stop_backup()
         self.after(300, self._start_backup)
 
+    def _sinks_for_path(self, path_or_folder: str) -> list:
+        """Return active upload sinks permitted for a folder or file path."""
+        use_tg, use_gd = resolve_folder_route(
+            path_or_folder,
+            self.folder_destinations,
+            self.watch_folders,
+            tg_enabled=self.v_telegram_enabled.get(),
+            drive_enabled=self.v_drive_enabled.get(),
+        )
+        chosen = []
+        if use_tg and self.uploader is not None:
+            chosen.append(self.uploader)
+        if use_gd and self.drive_uploader is not None:
+            chosen.append(self.drive_uploader)
+        return chosen
+
     def _quick_upload_file(self):
         paths = filedialog.askopenfilenames(title="Select file(s) for Quick Upload")
         if not paths:
@@ -7635,7 +8474,7 @@ class App(tk.Tk):
         for p in paths:
             if os.path.isfile(p):
                 self.cancelled_paths.discard(p)
-                for sink in self.sinks:
+                for sink in self._sinks_for_path(p):
                     sink.enqueue(p)
                 queued += 1
         self._log(f"⚡  Quick Upload queued {queued} file(s) to {len(self.sinks)} destination(s).", "accent")
@@ -7655,7 +8494,11 @@ class App(tk.Tk):
         self._last_auto_rescan = time.monotonic()
         file_filter = self._build_file_filter()
         recursive = self.v_sub.get()
-        sinks = list(self.sinks)
+        folder_dests = dict(self.folder_destinations)
+        tg_enabled = self.v_telegram_enabled.get()
+        drive_enabled = self.v_drive_enabled.get()
+        tg_sink = self.uploader
+        gd_sink = self.drive_uploader
         stop_ev = self._scan_stop
         if not silent_empty:
             self._log(f"🔍  Scanning {label} in background…", "accent2")
@@ -7667,19 +8510,32 @@ class App(tk.Tk):
             for folder in folders:
                 if stop_ev.is_set():
                     break
+                use_tg, use_gd = resolve_folder_route(
+                    folder,
+                    folder_dests,
+                    tg_enabled=tg_enabled,
+                    drive_enabled=drive_enabled,
+                )
+                folder_sinks = []
+                if use_tg and tg_sink is not None:
+                    folder_sinks.append(tg_sink)
+                if use_gd and gd_sink is not None:
+                    folder_sinks.append(gd_sink)
+                if not folder_sinks:
+                    continue
                 for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_ev, skip_dir_cb=skip_dir):
                     ok, _reason = file_filter.should_include_file(fpath)
                     if not ok:
                         skipped += 1
                         continue
-                    for sink in sinks:
+                    for sink in folder_sinks:
                         sink.enqueue(fpath)
                     queued += 1
                     if queued % 500 == 0:
                         self._log(f"📤  Scanning {label}… queued {queued:,} files so far", "sub")
             if queued > 0 or not silent_empty:
                 self._log(
-                    f"📤  Scan complete ({label}): queued {queued:,} file(s) to {len(sinks)} destination(s)"
+                    f"📤  Scan complete ({label}): queued {queued:,} file(s)"
                     + (f" ({skipped:,} filtered out)" if skipped else "") + ".",
                     "accent2",
                 )
@@ -7795,6 +8651,7 @@ class App(tk.Tk):
         recursive = self.v_sub.get()
         tg_enabled = self.v_telegram_enabled.get()
         drive_enabled = self.v_drive_enabled.get()
+        folder_dests = dict(self.folder_destinations)
         if self.uploader and hasattr(self.uploader, "history"):
             with self.uploader.history._lock:
                 tg_hist = set(self.uploader.history._items)
@@ -7854,6 +8711,7 @@ class App(tk.Tk):
                 tg_enabled=tg_enabled,
                 drive_enabled=drive_enabled,
                 stop_event=stop_ev,
+                folder_destinations=folder_dests,
             )
             if not stop_ev.is_set():
                 self._post_ui(_render_result, res)
@@ -7919,6 +8777,7 @@ class App(tk.Tk):
         file_filter = self._build_file_filter()
         tg_enabled = self.v_telegram_enabled.get()
         drive_enabled = self.v_drive_enabled.get()
+        folder_dests = dict(self.folder_destinations)
         if self.uploader and hasattr(self.uploader, "history"):
             with self.uploader.history._lock:
                 tg_hist_snap = set(self.uploader.history._items)
@@ -7960,6 +8819,7 @@ class App(tk.Tk):
                         tg_enabled=tg_enabled,
                         drive_enabled=drive_enabled,
                         stop_event=self._scan_stop,
+                        folder_destinations=folder_dests,
                     )
                     counts[folder] = cov["total_files"]
                     coverages[folder] = cov
@@ -8212,6 +9072,7 @@ class App(tk.Tk):
             "drive_folder_name": self.v_drive_folder_name.get().strip() or "TelegramBackup",
             "watch_folders": list(self.watch_folders),
             "paused_folders": sorted(self.paused_folders),
+            "folder_destinations": dict(self.folder_destinations),
             "subfolders": self.v_sub.get(),
             "all_files": self.v_all_files.get(),
             "categories": [c for c, v in self.v_cats.items() if v.get()],

@@ -28,6 +28,7 @@ from telegram_backup_v3 import (
     HistoryStore,
     StatsManager,
     Uploader,
+    analyze_storage_footprint,
     annotate_history_existence,
     build_telegram_caption,
     classify_file_category,
@@ -39,30 +40,36 @@ from telegram_backup_v3 import (
     evaluate_backup_readiness,
     export_config_file,
     export_duplicates_csv,
+    export_footprint_csv,
     export_queue_csv,
     export_stats_csv,
     extract_history_paths,
     extract_prunable_dir_names,
     fhash,
+    filter_command_palette_entries,
     filter_history_records,
     filter_pending_files,
     filter_queue_items,
     find_missing_history_keys,
     format_diagnostics_report,
+    format_folder_dest_label,
     format_limit,
     format_rescan_interval,
     import_config_file,
     is_in_quiet_hours,
     iter_files_scandir,
     load_history_records,
+    match_folder_dest_mode,
     matches_ignore_patterns,
     merge_ignore_patterns,
+    normalize_folder_dest_mode,
     parse_extensions,
     parse_history_record,
     parse_limit,
     parse_rescan_interval,
     preview_backup_scan,
     remove_history_keys,
+    resolve_folder_route,
     scan_duplicate_files,
     should_run_auto_rescan,
     sort_queue_items,
@@ -881,11 +888,11 @@ def test_v57_pending_explorer_and_readiness_diagnostics():
 
 
 def test_v58_duplicate_scanner_and_caption_templates():
-    assert VERSION == "v5.8"
+    assert VERSION.startswith("v5.")
 
     # 1. Custom Telegram Caption Templates + HTML escaping + unknown placeholder safety
     std_cap = build_telegram_caption("a<b&c>.txt", 2048, machine_id="PC01", timestamp="2026-12-22 10:00:00")
-    assert "TelegramBackup v5.8" in std_cap
+    assert f"TelegramBackup {VERSION}" in std_cap
     assert "a&lt;b&amp;c&gt;.txt" in std_cap
 
     compact_cap = build_telegram_caption(
@@ -967,6 +974,109 @@ def test_v58_duplicate_scanner_and_caption_templates():
         assert rows[0][0] == "Group" and len(rows) == 3
 
 
+def test_v59_folder_routing_storage_analyzer_and_palette():
+    assert VERSION == "v5.9"
+
+    # 1. Per-folder destination routing normalization & matching
+    assert normalize_folder_dest_mode("Telegram Only") == "telegram"
+    assert normalize_folder_dest_mode("gd") == "drive"
+    assert normalize_folder_dest_mode(None) == "both"
+    assert format_folder_dest_label("telegram") == "Telegram Only"
+    assert format_folder_dest_label("drive") == "Drive Only"
+    assert format_folder_dest_label("both") == "TG + Drive"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root_tg = Path(tmp) / "Photos"
+        root_gd = Path(tmp) / "Videos"
+        root_sub = root_gd / "Clips"
+        root_tg.mkdir(parents=True)
+        root_sub.mkdir(parents=True)
+
+        f_photo = root_tg / "pic.jpg"
+        f_clip = root_sub / "movie.mp4"
+        f_ignored = root_tg / "node_modules" / "skip.js"
+        (root_tg / "node_modules").mkdir()
+        f_photo.write_bytes(b"img" * 500)
+        f_clip.write_bytes(b"vid" * 2000)
+        f_ignored.write_bytes(b"js" * 100)
+
+        folder_dests = {
+            str(root_tg): "telegram",
+            str(root_gd): "drive",
+        }
+        assert match_folder_dest_mode(str(f_photo), folder_dests) == "telegram"
+        assert match_folder_dest_mode(str(f_clip), folder_dests) == "drive"
+        assert resolve_folder_route(str(f_photo), folder_dests, tg_enabled=True, drive_enabled=True) == (True, False)
+        assert resolve_folder_route(str(f_clip), folder_dests, tg_enabled=True, drive_enabled=True) == (False, True)
+        # Respects global toggle when disabled
+        assert resolve_folder_route(str(f_clip), folder_dests, tg_enabled=True, drive_enabled=False) == (False, False)
+
+        # Coverage, Pending Explorer, and Preview Scan honor folder_destinations
+        ff = FileFilter(exts=[], smart_ignore=True, ignore_patterns=["node_modules/*"])
+        tg_paths, gd_paths = extract_history_paths({f"{f_photo}::abc"}, set())
+        cov_tg = compute_folder_coverage(
+            str(root_tg), ff, recursive=True, tg_paths=tg_paths, gd_paths=gd_paths,
+            tg_enabled=True, drive_enabled=True, folder_destinations=folder_dests,
+        )
+        assert cov_tg["eligible_files"] == 1 and cov_tg["backed_up_files"] == 1 and cov_tg["pending_files"] == 0
+
+        pending = collect_pending_files(
+            [str(root_tg), str(root_gd)], ff, recursive=True,
+            tg_paths=tg_paths, gd_paths=gd_paths, tg_enabled=True, drive_enabled=True,
+            folder_destinations=folder_dests,
+        )
+        assert pending["total_pending"] == 1
+        assert pending["items"][0]["dest_label"] == "Google Drive"
+        assert pending["items"][0]["missing_tg"] is False and pending["items"][0]["missing_gd"] is True
+
+        prev = preview_backup_scan(
+            [str(root_tg), str(root_gd)], ff, recursive=True,
+            tg_history={f"{f_photo}::{fhash(str(f_photo))}"}, drive_history=set(),
+            tg_enabled=True, drive_enabled=True, folder_destinations=folder_dests,
+        )
+        assert prev["eligible_files"] == 1 and prev["duplicate_files"] == 1
+
+        # FolderWatcher routes to the matching sink only
+        tg_sink = Sink()
+        gd_sink = Sink()
+        watcher = FolderWatcher(
+            [tg_sink, gd_sink], [], lambda *_: None,
+            stability_enabled=False, file_filter=ff,
+            folder_destinations=folder_dests, folder_path=str(root_tg),
+            tg_sink=tg_sink, drive_sink=gd_sink, tg_enabled=True, drive_enabled=True,
+        )
+        watcher.on_created(type("E", (), {"is_directory": False, "src_path": str(f_photo)})())
+        assert tg_sink.event.wait(2.0)
+        assert str(f_photo) in tg_sink.items
+        assert str(f_photo) not in gd_sink.items
+
+        # 2. Local Storage & Large-File Footprint Analyzer + CSV Export
+        fp = analyze_storage_footprint([str(root_tg), str(root_gd)], ff, recursive=True, top_n=10)
+        assert fp["total_files"] == 2  # node_modules pruned
+        assert fp["pruned_dirs"] >= 1
+        assert fp["eligible_files"] == 2
+        assert fp["eligible_bytes"] == f_photo.stat().st_size + f_clip.stat().st_size
+        assert fp["largest_files"][0]["name"] == "movie.mp4"
+        assert len(fp["by_category"]) == 2
+        assert len(fp["by_folder"]) == 2
+
+        fp_csv = Path(tmp) / "footprint.csv"
+        written = export_footprint_csv(fp, str(fp_csv))
+        assert written == 6  # 2 categories + 2 folders + 2 largest files
+        with open(fp_csv, encoding="utf-8") as handle:
+            rows = list(csv.reader(handle))
+        assert rows[0][0] == "Section" and len(rows) == 7
+
+    # 3. Command Palette entry filtering
+    sample_cmds = [
+        {"title": "Storage Footprint Analyzer", "category": "Tools", "keywords": "disk size", "shortcut": ""},
+        {"title": "Go to Settings", "category": "Navigation", "keywords": "config", "shortcut": "Ctrl+7"},
+    ]
+    assert len(filter_command_palette_entries(sample_cmds, "")) == 2
+    assert len(filter_command_palette_entries(sample_cmds, "tools disk")) == 1
+    assert filter_command_palette_entries(sample_cmds, "ctrl+7")[0]["title"] == "Go to Settings"
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -981,4 +1091,5 @@ if __name__ == "__main__":
     test_v56_destination_analytics_and_history_audit()
     test_v57_pending_explorer_and_readiness_diagnostics()
     test_v58_duplicate_scanner_and_caption_templates()
+    test_v59_folder_routing_storage_analyzer_and_palette()
     print("core tests passed")
