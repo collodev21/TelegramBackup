@@ -32,6 +32,7 @@ def _exercise_dashboard():
         app._switch_tab("main")
         app.update_idletasks()
         assert hasattr(app, "_dash_status_card") and app._dash_status_card.winfo_exists()
+        assert hasattr(app, "_dash_tools_bar") and app._dash_tools_bar.winfo_exists()
         app._cycle_quick_speed()
         assert app.v_limit_label.get() == "512 KB/s"
         # Exercise File Filters Quick Ignore Presets + Custom Extensions + Live Filter Rule Tester
@@ -157,6 +158,41 @@ def _exercise_dashboard():
             app.update_idletasks()
             assert len(stdlg._storage_tree.get_children()) == 1
             stdlg.destroy()
+            # Exercise Modified-Since-Backup Detector dialog & filtering
+            app._open_modified_detector([folder_tmp])
+            app.update_idletasks()
+            mdlg = getattr(app, "_last_modified_dlg", None)
+            assert mdlg is not None and mdlg.winfo_exists()
+            mdlg._mod_render({
+                "items": [{
+                    "path": str(sample_pending),
+                    "name": "pending_doc.txt",
+                    "folder": folder_tmp,
+                    "size": 512,
+                    "mtime": 1700000000.0,
+                    "modified_at": "2026-12-24 10:00",
+                    "category": "📄 Documents",
+                    "changed_tg": True,
+                    "changed_gd": False,
+                    "oversized_tg": False,
+                    "dest_label": "Telegram",
+                }],
+                "total_modified": 1,
+                "total_bytes": 512,
+                "checked_tracked": 4,
+                "truncated": False,
+                "cancelled": False,
+            })
+            app.update_idletasks()
+            assert len(mdlg._mod_tree.get_children()) == 1
+            mdlg._mod_dest_var.set("Google Drive")
+            app.update_idletasks()
+            assert len(mdlg._mod_tree.get_children()) == 0
+            mdlg._mod_dest_var.set("All")
+            mdlg._mod_search_var.set("pending_doc")
+            app.update_idletasks()
+            assert len(mdlg._mod_tree.get_children()) == 1
+            mdlg.destroy()
             app.watch_folders = []
             app.folder_destinations.clear()
             app.folder_counts.clear()
@@ -199,7 +235,11 @@ def _exercise_dashboard():
         assert "custom_extensions" in exported
         assert "caption_template" in exported
         assert "folder_destinations" in exported
-        app._apply_config_dict({"theme": "dark"})  # legacy payload without custom_extensions/caption_template/folder_destinations
+        assert "scheduled_scan_enabled" in exported
+        assert "scheduled_scan_time" in exported
+        assert "scheduled_scan_weekdays_only" in exported
+        app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
+        assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
         # Exercise Command Palette (Ctrl+K) live filter & execution
         app._open_command_palette()
         app.update_idletasks()
@@ -264,8 +304,8 @@ def _exercise_dashboard():
         app.update_idletasks()
         assert ddlg._diag_report is not None and ddlg._diag_report["score"] == 100
         ddlg.destroy()
-        # Exercise Toast notification lifecycle
-        app._show_toast("Verification toast", "done", duration_ms=100)
+        # Exercise Toast notification lifecycle (including optional action button)
+        app._show_toast("Verification toast", "done", duration_ms=100, action_label="View Queue →", action_cmd=lambda: None)
         app.update_idletasks()
         assert app._toast_frame is not None and app._toast_frame.winfo_exists()
         app._dismiss_toast()

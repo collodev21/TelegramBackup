@@ -1,24 +1,25 @@
 """
-TelegramBackup v5.9
-===================
+TelegramBackup v5.10
+====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.9
+Version : 5.10
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.9 Highlights:
-  - Per-Folder Destination Routing (folder_destinations, resolve_folder_route):
-    route individual watched folders to TG + Drive, Telegram Only, or Drive Only
-    across live watchers, async scans, Pending Explorer, Preview Scan, and coverage.
-  - Local Storage & Large-File Footprint Analyzer (analyze_storage_footprint,
-    export_footprint_csv, _open_storage_analyzer): off-thread storage breakdown by
-    category and folder, >50 MB Drive-only detection, largest-file inspection, and CSV.
-  - Quick Command Palette (Ctrl+K, filter_command_palette_entries) with sidebar
-    trigger plus Dark/Light ttk scrollbar & heading hover polish and Dashboard
-    route/queue quick-jump upgrades.
+v5.10 Highlights:
+  - Modified-Since-Backup Change Detector (detect_modified_files,
+    export_modified_csv, _open_modified_detector): off-thread detector that
+    compares tracked files on disk against recorded Telegram MD5 & Drive
+    mtime/size history to catch edited files even when watch_modified is OFF,
+    with selective re-backup queueing, ignore rules, and CSV export.
+  - Daily Scheduled Auto-Scan (scheduled_scan_enabled, scheduled_scan_time,
+    scheduled_scan_weekdays_only, should_run_scheduled_scan): run an automatic
+    backup scan once per day (or weekdays only) at a configured HH:MM time.
+  - Modern Dashboard Quick Tools Strip, Live Speed Telemetry Footer, Actionable
+    Toast Notifications & Ctrl+M shortcut across Dark and Light themes.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -95,7 +96,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.9"
+VERSION      = "v5.10"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -1079,6 +1080,66 @@ def should_run_auto_rescan(
     return (now - float(last_scan_ts or 0.0)) >= mins * 60.0
 
 
+def should_run_scheduled_scan(
+    running: bool,
+    paused: bool,
+    quiet_paused: bool,
+    enabled: bool,
+    hhmm: str,
+    last_run_date: str | None = None,
+    now_dt: datetime | None = None,
+    weekdays_only: bool = False,
+) -> bool:
+    """Return True when the daily scheduled auto-scan should fire for today."""
+    if not running or paused or quiet_paused or not enabled:
+        return False
+    parsed = parse_hhmm(hhmm)
+    if parsed is None:
+        return False
+    cur = now_dt or datetime.now()
+    if weekdays_only and cur.weekday() >= 5:
+        return False
+    today_iso = cur.date().isoformat()
+    if last_run_date == today_iso:
+        return False
+    cur_m = cur.hour * 60 + cur.minute
+    target_m = parsed[0] * 60 + parsed[1]
+    return cur_m >= target_m
+
+
+def extract_latest_history_index(
+    tg_history=None,
+    drive_history=None,
+) -> tuple[dict[str, set[str]], dict[str, set[tuple[float, int]]]]:
+    """Build per-path hash/version indices from Telegram and Drive history keys without disk I/O."""
+    tg_hashes: dict[str, set[str]] = {}
+    gd_versions: dict[str, set[tuple[float, int]]] = {}
+    for raw_key in (tg_history or ()):
+        s = str(raw_key or "")
+        if "::" not in s:
+            continue
+        path, hval = s.rsplit("::", 1)
+        if path and hval:
+            norm = os.path.normcase(os.path.normpath(path))
+            tg_hashes.setdefault(norm, set()).add(hval)
+    for raw_key in (drive_history or ()):
+        s = str(raw_key or "")
+        parts = s.rsplit("::", 2)
+        if len(parts) != 3:
+            continue
+        path, m_raw, sz_raw = parts
+        if not path:
+            continue
+        try:
+            m_val = float(m_raw)
+            sz_val = int(sz_raw)
+        except (TypeError, ValueError):
+            continue
+        norm = os.path.normcase(os.path.normpath(path))
+        gd_versions.setdefault(norm, set()).add((m_val, sz_val))
+    return tg_hashes, gd_versions
+
+
 def extract_history_paths(tg_history=None, drive_history=None) -> tuple[set[str], set[str]]:
     """Extract normalized backed-up file paths from Telegram and Drive history keys without disk I/O."""
     tg_paths: set[str] = set()
@@ -1881,6 +1942,159 @@ def export_duplicates_csv(report: dict, path: str) -> int:
     return rows
 
 
+def detect_modified_files(
+    folders,
+    file_filter: FileFilter,
+    recursive: bool = True,
+    tg_history: set | None = None,
+    drive_history: set | None = None,
+    tg_enabled: bool = True,
+    drive_enabled: bool = False,
+    limit: int = 500,
+    stop_event: threading.Event | None = None,
+    folder_destinations: dict | None = None,
+) -> dict:
+    """Detect previously backed-up eligible files whose disk content changed since backup."""
+    report = {
+        "items": [],
+        "total_modified": 0,
+        "total_bytes": 0,
+        "checked_tracked": 0,
+        "truncated": False,
+        "cancelled": False,
+    }
+    if not tg_enabled and not drive_enabled:
+        return report
+    tg_hashes, gd_versions = extract_latest_history_index(tg_history, drive_history)
+    if not tg_hashes and not gd_versions:
+        return report
+    max_items = max(1, int(limit or 500))
+    skip_dir = lambda d: not file_filter.should_descend(d)
+
+    for folder in (folders or []):
+        if stop_event and stop_event.is_set():
+            report["cancelled"] = True
+            break
+        if not folder or not os.path.isdir(folder):
+            continue
+        f_tg, f_gd = resolve_folder_route(
+            folder,
+            folder_destinations,
+            tg_enabled=tg_enabled,
+            drive_enabled=drive_enabled,
+        )
+        if not f_tg and not f_gd:
+            continue
+        for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
+            if stop_event and stop_event.is_set():
+                report["cancelled"] = True
+                break
+            ok_path, _ = file_filter.should_include_path(fpath)
+            if not ok_path:
+                continue
+            try:
+                st = os.stat(fpath)
+                size = int(st.st_size)
+                mtime = float(st.st_mtime)
+            except OSError:
+                continue
+            ok_file, _ = file_filter.should_include_file(fpath, size=size)
+            if not ok_file or size == 0:
+                continue
+            oversized_tg = bool(f_tg and size > MAX_SIZE)
+            if oversized_tg and not f_gd:
+                continue
+            norm_p = os.path.normcase(os.path.normpath(fpath))
+            tracked_tg = bool(f_tg and not oversized_tg and norm_p in tg_hashes)
+            tracked_gd = bool(f_gd and norm_p in gd_versions)
+            if not tracked_tg and not tracked_gd:
+                continue
+            report["checked_tracked"] += 1
+
+            changed_tg = False
+            if tracked_tg:
+                try:
+                    cur_hash = fhash(fpath)
+                except OSError:
+                    continue
+                changed_tg = cur_hash not in tg_hashes[norm_p]
+
+            changed_gd = False
+            if tracked_gd:
+                changed_gd = not any(
+                    abs(rec_m - mtime) < 1e-6 and rec_sz == size
+                    for rec_m, rec_sz in gd_versions[norm_p]
+                )
+
+            if not changed_tg and not changed_gd:
+                continue
+
+            report["total_modified"] += 1
+            report["total_bytes"] += size
+            if len(report["items"]) < max_items:
+                if changed_tg and changed_gd:
+                    dest_label = "TG + Drive"
+                elif changed_tg:
+                    dest_label = "Telegram"
+                else:
+                    dest_label = "Google Drive"
+                report["items"].append({
+                    "path": fpath,
+                    "name": os.path.basename(fpath),
+                    "folder": str(Path(fpath).parent),
+                    "size": size,
+                    "mtime": mtime,
+                    "modified_at": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
+                    "category": classify_file_category(fpath),
+                    "changed_tg": changed_tg,
+                    "changed_gd": changed_gd,
+                    "oversized_tg": oversized_tg,
+                    "dest_label": dest_label,
+                })
+            else:
+                report["truncated"] = True
+    return report
+
+
+def filter_modified_files(items: list[dict], query: str = "", dest_filter: str = "All") -> list[dict]:
+    """Filter modified-since-backup file records by search query and destination."""
+    q = str(query or "").strip().lower()
+    df = str(dest_filter or "All").strip()
+    out = []
+    for item in (items or ()):
+        if df == "Telegram" and not item.get("changed_tg"):
+            continue
+        if df == "Google Drive" and not item.get("changed_gd"):
+            continue
+        if q:
+            hay = f"{item.get('name', '')} {item.get('folder', '')} {item.get('path', '')} {item.get('category', '')}".lower()
+            if q not in hay:
+                continue
+        out.append(item)
+    return out
+
+
+def export_modified_csv(report: dict, path: str) -> int:
+    """Export modified-since-backup file records to CSV; returns rows written."""
+    rows = 0
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["File", "Size Bytes", "Size", "Modified At", "Category", "Needs Re-Backup", "Folder", "Full Path"])
+        for item in report.get("items", []):
+            writer.writerow([
+                item.get("name", ""),
+                int(item.get("size", 0) or 0),
+                format_bytes(item.get("size", 0)),
+                item.get("modified_at", ""),
+                item.get("category", ""),
+                item.get("dest_label", ""),
+                item.get("folder", ""),
+                item.get("path", ""),
+            ])
+            rows += 1
+    return rows
+
+
 def analyze_storage_footprint(
     folders,
     file_filter: FileFilter,
@@ -2040,6 +2254,159 @@ def export_footprint_csv(report: dict, path: str) -> int:
                 format_bytes(item.get("size", 0)),
                 "",
                 "Yes (>50MB)" if item.get("oversized_tg") else "No",
+                item.get("folder", ""),
+                item.get("path", ""),
+            ])
+            rows += 1
+    return rows
+
+
+def detect_modified_files(
+    folders,
+    file_filter: FileFilter,
+    recursive: bool = True,
+    tg_history: set | None = None,
+    drive_history: set | None = None,
+    tg_enabled: bool = True,
+    drive_enabled: bool = False,
+    limit: int = 500,
+    stop_event: threading.Event | None = None,
+    folder_destinations: dict | None = None,
+) -> dict:
+    """Detect previously backed-up eligible files whose disk content changed since backup."""
+    report = {
+        "items": [],
+        "total_modified": 0,
+        "total_bytes": 0,
+        "checked_tracked": 0,
+        "truncated": False,
+        "cancelled": False,
+    }
+    if not tg_enabled and not drive_enabled:
+        return report
+    tg_hashes, gd_versions = extract_latest_history_index(tg_history, drive_history)
+    if not tg_hashes and not gd_versions:
+        return report
+    max_items = max(1, int(limit or 500))
+    skip_dir = lambda d: not file_filter.should_descend(d)
+
+    for folder in (folders or []):
+        if stop_event and stop_event.is_set():
+            report["cancelled"] = True
+            break
+        if not folder or not os.path.isdir(folder):
+            continue
+        f_tg, f_gd = resolve_folder_route(
+            folder,
+            folder_destinations,
+            tg_enabled=tg_enabled,
+            drive_enabled=drive_enabled,
+        )
+        if not f_tg and not f_gd:
+            continue
+        for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
+            if stop_event and stop_event.is_set():
+                report["cancelled"] = True
+                break
+            ok_path, _ = file_filter.should_include_path(fpath)
+            if not ok_path:
+                continue
+            try:
+                st = os.stat(fpath)
+                size = int(st.st_size)
+                mtime = float(st.st_mtime)
+            except OSError:
+                continue
+            ok_file, _ = file_filter.should_include_file(fpath, size=size)
+            if not ok_file or size == 0:
+                continue
+            oversized_tg = bool(f_tg and size > MAX_SIZE)
+            if oversized_tg and not f_gd:
+                continue
+            norm_p = os.path.normcase(os.path.normpath(fpath))
+            tracked_tg = bool(f_tg and not oversized_tg and norm_p in tg_hashes)
+            tracked_gd = bool(f_gd and norm_p in gd_versions)
+            if not tracked_tg and not tracked_gd:
+                continue
+            report["checked_tracked"] += 1
+
+            changed_tg = False
+            if tracked_tg:
+                try:
+                    cur_hash = fhash(fpath)
+                except OSError:
+                    continue
+                changed_tg = cur_hash not in tg_hashes[norm_p]
+
+            changed_gd = False
+            if tracked_gd:
+                changed_gd = not any(
+                    abs(rec_m - mtime) < 1e-6 and rec_sz == size
+                    for rec_m, rec_sz in gd_versions[norm_p]
+                )
+
+            if not changed_tg and not changed_gd:
+                continue
+
+            report["total_modified"] += 1
+            report["total_bytes"] += size
+            if len(report["items"]) < max_items:
+                if changed_tg and changed_gd:
+                    dest_label = "TG + Drive"
+                elif changed_tg:
+                    dest_label = "Telegram"
+                else:
+                    dest_label = "Google Drive"
+                report["items"].append({
+                    "path": fpath,
+                    "name": os.path.basename(fpath),
+                    "folder": str(Path(fpath).parent),
+                    "size": size,
+                    "mtime": mtime,
+                    "modified_at": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
+                    "category": classify_file_category(fpath),
+                    "changed_tg": changed_tg,
+                    "changed_gd": changed_gd,
+                    "oversized_tg": oversized_tg,
+                    "dest_label": dest_label,
+                })
+            else:
+                report["truncated"] = True
+    return report
+
+
+def filter_modified_files(items: list[dict], query: str = "", dest_filter: str = "All") -> list[dict]:
+    """Filter modified-since-backup file records by search query and destination."""
+    q = str(query or "").strip().lower()
+    df = str(dest_filter or "All").strip()
+    out = []
+    for item in (items or ()):
+        if df == "Telegram" and not item.get("changed_tg"):
+            continue
+        if df == "Google Drive" and not item.get("changed_gd"):
+            continue
+        if q:
+            hay = f"{item.get('name', '')} {item.get('folder', '')} {item.get('path', '')} {item.get('category', '')}".lower()
+            if q not in hay:
+                continue
+        out.append(item)
+    return out
+
+
+def export_modified_csv(report: dict, path: str) -> int:
+    """Export modified-since-backup file records to CSV; returns rows written."""
+    rows = 0
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["File", "Size Bytes", "Size", "Modified At", "Category", "Needs Re-Backup", "Folder", "Full Path"])
+        for item in report.get("items", []):
+            writer.writerow([
+                item.get("name", ""),
+                int(item.get("size", 0) or 0),
+                format_bytes(item.get("size", 0)),
+                item.get("modified_at", ""),
+                item.get("category", ""),
+                item.get("dest_label", ""),
                 item.get("folder", ""),
                 item.get("path", ""),
             ])
@@ -3143,6 +3510,9 @@ class App(tk.Tk):
             value=format_rescan_interval(parse_rescan_interval(cfg.get("auto_rescan_minutes", 0)))
         )
         self.v_scan_on_startup = tk.BooleanVar(value=cfg.get("scan_on_startup", False))
+        self.v_sched_scan_enabled = tk.BooleanVar(value=cfg.get("scheduled_scan_enabled", False))
+        self.v_sched_scan_time = tk.StringVar(value=str(cfg.get("scheduled_scan_time", "21:00")))
+        self.v_sched_scan_weekdays = tk.BooleanVar(value=cfg.get("scheduled_scan_weekdays_only", False))
 
         # Live UI StringVars
         self.v_status = tk.StringVar(value="⏹  Stopped")
@@ -3229,6 +3599,7 @@ class App(tk.Tk):
         self._filter_test_trace_id = None
         self._custom_exts_trace_id = None
         self._last_auto_rescan = time.monotonic()
+        self._last_scheduled_scan_date = None
         self._current_item_size = 0
         self._last_bps = 0.0
         self._stats_days = 7
@@ -3238,6 +3609,7 @@ class App(tk.Tk):
         self._last_diag_dlg = None
         self._last_dup_dlg = None
         self._last_storage_dlg = None
+        self._last_modified_dlg = None
         self._last_palette_dlg = None
         self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
@@ -3375,6 +3747,8 @@ class App(tk.Tk):
         self.bind("<Control-F>", lambda _e: self._focus_queue_search() if self.cur_step == 8 else None)
         self.bind("<Control-k>", lambda _e: self._open_command_palette() if self.cur_step == 8 else None)
         self.bind("<Control-K>", lambda _e: self._open_command_palette() if self.cur_step == 8 else None)
+        self.bind("<Control-m>", lambda _e: self._open_modified_detector() if self.cur_step == 8 else None)
+        self.bind("<Control-M>", lambda _e: self._open_modified_detector() if self.cur_step == 8 else None)
         self.bind("<Control-Shift-T>", lambda _e: self._toggle_theme())
         self.bind("<Control-Shift-t>", lambda _e: self._toggle_theme())
 
@@ -3598,7 +3972,14 @@ class App(tk.Tk):
             except tk.TclError:
                 pass
 
-    def _show_toast(self, message: str, kind: str = "info", duration_ms: int = 2800):
+    def _show_toast(
+        self,
+        message: str,
+        kind: str = "info",
+        duration_ms: int = 2800,
+        action_label: str | None = None,
+        action_cmd=None,
+    ):
         """Show a sleek, non-intrusive floating toast pill inside the content pane."""
         try:
             content = getattr(self, "content", None)
@@ -3630,6 +4011,21 @@ class App(tk.Tk):
                 padx=10,
                 pady=8,
             ).pack(side="left")
+            if action_label and callable(action_cmd):
+                act_lbl = tk.Label(
+                    toast,
+                    text=action_label,
+                    font=("Segoe UI", 8, "bold"),
+                    bg=C["tag"],
+                    fg=accent_c,
+                    padx=8,
+                    pady=3,
+                    cursor="hand2",
+                )
+                act_lbl.pack(side="left", padx=(0, 4))
+                act_lbl.bind("<Button-1>", lambda _e: (self._dismiss_toast(), action_cmd()))
+                act_lbl.bind("<Enter>", lambda _e: act_lbl.configure(bg=self.C["hover"]))
+                act_lbl.bind("<Leave>", lambda _e: act_lbl.configure(bg=self.C["tag"]))
             close_lbl = tk.Label(
                 toast,
                 text="✕",
@@ -4712,9 +5108,9 @@ class App(tk.Tk):
             font=("Segoe UI", 8, "bold"),
         ).pack(side="left", expand=True, fill="x", padx=(4, 0))
 
-        # Active Policy Strip: one-click speed limit cycler + Quiet Hours / Auto-Rescan pills
+        # Active Policy Strip: one-click speed limit cycler + Quiet Hours / Auto-Rescan / Daily Schedule pills
         pol_bar = tk.Frame(left_col, bg=C["card"])
-        pol_bar.pack(fill="x", padx=12, pady=(0, 10))
+        pol_bar.pack(fill="x", padx=12, pady=(0, 6))
         cur_lim_txt = format_limit(self._current_limit())
         self._dash_speed_btn = self._big_btn(
             pol_bar,
@@ -4735,7 +5131,7 @@ class App(tk.Tk):
             lambda: self._switch_tab("settings"),
             bg=C["tag"],
             fg=C["purple"] if self.v_quiet_enabled.get() else C["sub"],
-            padx=8,
+            padx=7,
             pady=4,
             font=("Segoe UI", 8),
         )
@@ -4748,10 +5144,48 @@ class App(tk.Tk):
             lambda: self._switch_tab("settings"),
             bg=C["tag"],
             fg=C["accent2"] if rescan_mins > 0 else C["sub"],
-            padx=8,
+            padx=7,
             pady=4,
             font=("Segoe UI", 8),
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 4))
+        sched_on = self.v_sched_scan_enabled.get() and parse_hhmm(self.v_sched_scan_time.get()) is not None
+        sched_txt = f"🗓️ {self.v_sched_scan_time.get().strip()}" if sched_on else "🗓️ Daily: Off"
+        sched_btn = self._big_btn(
+            pol_bar,
+            sched_txt,
+            lambda: self._switch_tab("settings"),
+            bg=C["tag"],
+            fg=C["done"] if sched_on else C["sub"],
+            padx=7,
+            pady=4,
+            font=("Segoe UI", 8, "bold" if sched_on else "normal"),
+        )
+        sched_btn.pack(side="left")
+        self._attach_tooltip(sched_btn, "Daily scheduled auto-scan time — click to configure in Settings")
+
+        # Dashboard Quick Tools Strip (instant access to core analyzers & Command Palette)
+        tools_bar = tk.Frame(left_col, bg=C["card"])
+        tools_bar.pack(fill="x", padx=12, pady=(0, 10))
+        self._dash_tools_bar = tools_bar
+        for t_lbl, t_cmd, t_fg, t_tip in [
+            ("📋 Pending", self._open_pending_explorer, C["accent"], "Inspect unbacked pending files"),
+            ("🔄 Modified", self._open_modified_detector, C["warn"], "Detect tracked files modified since backup (Ctrl+M)"),
+            ("🧬 Dupes", self._open_duplicate_finder, C["purple"], "Find local duplicate files"),
+            ("📊 Storage", self._open_storage_analyzer, C["accent2"], "Analyze disk footprint & >50 MB files"),
+        ]:
+            tb = self._big_btn(
+                tools_bar,
+                t_lbl,
+                t_cmd,
+                bg=C["card2"],
+                fg=t_fg,
+                hover=C["hover"],
+                padx=7,
+                pady=4,
+                font=("Segoe UI", 8, "bold"),
+            )
+            tb.pack(side="left", expand=True, fill="x", padx=(0 if t_lbl.startswith("📋") else 3, 0))
+            self._attach_tooltip(tb, t_tip)
 
         gc = tk.Frame(mid, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         gc.grid(row=0, column=1, sticky="nsew")
@@ -4760,9 +5194,18 @@ class App(tk.Tk):
         tk.Label(gh, text="UPLOAD SPEED", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
         tk.Label(gh, textvariable=self.v_speed, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).pack(side="right")
         self.graph = SpeedGraph(gc, C, height=88)
-        self.graph.pack(fill="both", expand=True, padx=10, pady=(2, 10))
+        self.graph.pack(fill="both", expand=True, padx=10, pady=(2, 4))
         for v in self.speed_hist:
             self.graph.push(v)
+        g_foot = tk.Frame(gc, bg=C["card2"])
+        g_foot.pack(fill="x", padx=10, pady=(0, 10))
+        tk.Label(g_foot, text="AVG:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(8, 2), pady=4)
+        tk.Label(g_foot, textvariable=self.v_avg_speed, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["text"]).pack(side="left", padx=(0, 12), pady=4)
+        tk.Label(g_foot, text="PEAK:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(0, 2), pady=4)
+        tk.Label(g_foot, textvariable=self.v_peak_speed, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["accent2"]).pack(side="left", padx=(0, 12), pady=4)
+        tk.Label(g_foot, text="TODAY:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(0, 2), pady=4)
+        tk.Label(g_foot, textvariable=self.v_today_data, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["purple"]).pack(side="left", pady=4)
+        tk.Label(g_foot, text=f"Limit: {cur_lim_txt}", font=("Consolas", 8), bg=C["card2"], fg=C["sub"]).pack(side="right", padx=(0, 8), pady=4)
 
         # Live Activity Log
         lf = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -4792,16 +5235,20 @@ class App(tk.Tk):
         btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
         self._big_btn(
             btn_bar, "📊  Storage Map", self._open_storage_analyzer,
-            bg=C["tag"], fg=C["accent2"], hover=C["hover"], padx=11, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 6))
+            bg=C["tag"], fg=C["accent2"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 5))
         self._big_btn(
-            btn_bar, "🧬  Find Duplicates", self._open_duplicate_finder,
-            bg=C["tag"], fg=C["purple"], hover=C["hover"], padx=11, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 6))
+            btn_bar, "🔄  Modified", self._open_modified_detector,
+            bg=C["tag"], fg=C["warn"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 5))
         self._big_btn(
-            btn_bar, "📋  Pending Explorer", self._open_pending_explorer,
-            bg=C["tag"], fg=C["accent"], hover=C["hover"], padx=11, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 6))
+            btn_bar, "🧬  Duplicates", self._open_duplicate_finder,
+            bg=C["tag"], fg=C["purple"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 5))
+        self._big_btn(
+            btn_bar, "📋  Pending", self._open_pending_explorer,
+            bg=C["tag"], fg=C["accent"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 5))
         self._big_btn(
             btn_bar, "🔎  Preview Scan", self._open_preview_scan,
             bg=C["tag"], fg=C["text"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
@@ -6032,7 +6479,36 @@ class App(tk.Tk):
             activebackground=C["card"],
             font=("Segoe UI", 9),
             cursor="hand2",
-        ).grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        ).grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
+        sched_row = tk.Frame(backup, bg=C["card"])
+        sched_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        tk.Checkbutton(
+            sched_row,
+            text="  🗓️  Daily scheduled auto-scan at (HH:MM):",
+            variable=self.v_sched_scan_enabled,
+            command=self._apply_s,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+        self._style_entry(tk.Entry(
+            sched_row, textvariable=self.v_sched_scan_time, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=7,
+        )).pack(side="left", padx=(8, 12), ipady=4)
+        tk.Checkbutton(
+            sched_row,
+            text="  Weekdays only (Mon–Fri)",
+            variable=self.v_sched_scan_weekdays,
+            command=self._apply_s,
+            bg=C["card"],
+            fg=C["sub"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left")
 
         # 6. System Options
         opts = [
@@ -6065,6 +6541,7 @@ class App(tk.Tk):
         self._big_btn(cio_btns, "📤  Export Config", self._export_config_ui, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🔍  Inspect / Forget Files…", self._open_history_inspector, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(cio_btns, "🔄  Modified Files", self._open_modified_detector, bg=C["tag"], fg=C["warn"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🧬  Find Duplicates", self._open_duplicate_finder, bg=C["tag"], fg=C["accent2"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "📊  Storage Map", self._open_storage_analyzer, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(cio_btns, "🩺  Health Diagnostics", self._open_health_diagnostics, bg=C["tag"], fg=C["purple"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
@@ -6076,7 +6553,7 @@ class App(tk.Tk):
         tk.Label(sc_card, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 6))
         tk.Label(
             sc_card,
-            text="Ctrl+K  Command Palette    •    Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Theme    •    Ctrl+1–7  Pages",
+            text="Ctrl+K  Command Palette    •    Ctrl+M  Modified Files    •    Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Theme    •    Ctrl+1–7  Pages",
             font=("Consolas", 9),
             bg=C["card"],
             fg=C["text"],
@@ -6248,6 +6725,12 @@ class App(tk.Tk):
             self.v_auto_rescan_label.set(format_rescan_interval(parse_rescan_interval(cfg["auto_rescan_minutes"])))
         if "scan_on_startup" in cfg:
             self.v_scan_on_startup.set(bool(cfg["scan_on_startup"]))
+        if "scheduled_scan_enabled" in cfg:
+            self.v_sched_scan_enabled.set(bool(cfg["scheduled_scan_enabled"]))
+        if "scheduled_scan_time" in cfg:
+            self.v_sched_scan_time.set(str(cfg["scheduled_scan_time"]))
+        if "scheduled_scan_weekdays_only" in cfg:
+            self.v_sched_scan_weekdays.set(bool(cfg["scheduled_scan_weekdays_only"]))
 
     # ── Backup engine & filtering helpers ─────────────────────────────────────
 
@@ -8087,6 +8570,260 @@ class App(tk.Tk):
         self._last_storage_dlg = dlg
         _run_scan()
 
+    def _open_modified_detector(self, folders: list[str] | None = None):
+        """Scan tracked files off-thread to detect edits since their last backup."""
+        target_folders = list(folders) if folders is not None else list(self.watch_folders)
+        if not target_folders:
+            messagebox.showinfo("No folders", "Add at least one folder in Backup Sources first.")
+            return
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Modified Since Last Backup")
+        dlg.geometry("900x560")
+        dlg.minsize(700, 420)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        stop_ev = threading.Event()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (stop_ev.set(), dlg.destroy()))
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 8))
+        hdr.grid_columnconfigure(0, weight=1)
+        tk.Label(hdr, text="🔄  Modified-Since-Backup Detector", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+        status_lbl = tk.Label(hdr, text="⏳  Comparing tracked files on disk against backup history…", font=("Segoe UI", 9), bg=C["bg"], fg=C["accent"])
+        status_lbl.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        summary_pill = tk.Label(
+            hdr,
+            text="Scanning…",
+            font=("Consolas", 9, "bold"),
+            bg=C["tag"],
+            fg=C["warn"],
+            padx=12,
+            pady=6,
+            highlightbackground=C["border"],
+            highlightthickness=1,
+        )
+        summary_pill.grid(row=0, column=1, rowspan=2, sticky="e")
+
+        bar = tk.Frame(dlg, bg=C["bg"])
+        bar.pack(fill="x", padx=20, pady=(4, 8))
+        search_var = tk.StringVar()
+        dest_var = tk.StringVar(value="All")
+        tk.Label(bar, text="Search:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
+        s_box, _s_entry = self._make_search_box(bar, search_var, width=26)
+        s_box.pack(side="left", padx=(0, 8))
+        dest_om = tk.OptionMenu(bar, dest_var, "All", "Telegram", "Google Drive")
+        self._style_option_menu(dest_om)
+        dest_om.pack(side="left", padx=(0, 10))
+        tk.Label(bar, text="Catches edited files even when Watch Modified is OFF", font=("Segoe UI", 8), bg=C["bg"], fg=C["sub"]).pack(side="right")
+
+        tree_frame = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tree_frame.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        tree_frame.grid_rowconfigure(0, weight=1)
+        tree_frame.grid_columnconfigure(0, weight=1)
+        cols = ("name", "size", "modified", "dest", "category", "folder")
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended")
+        for c_id, heading, w in [
+            ("name", "File", 190),
+            ("size", "Size", 84),
+            ("modified", "Last Modified", 122),
+            ("dest", "Out of Sync", 104),
+            ("category", "Category", 112),
+            ("folder", "Folder", 230),
+        ]:
+            tree.heading(c_id, text=heading)
+            tree.column(c_id, width=w, anchor="w")
+        tree.tag_configure("even", background=C["bg"], foreground=C["text"])
+        tree.tag_configure("odd", background=C["odd_row"], foreground=C["text"])
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=sb.set)
+
+        mod_state = {"report": None, "filtered": [], "by_iid": {}}
+
+        def _populate():
+            try:
+                if not dlg.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            for iid in tree.get_children():
+                tree.delete(iid)
+            mod_state["by_iid"].clear()
+            rep = mod_state.get("report")
+            if not rep:
+                mod_state["filtered"] = []
+                return
+            filtered = filter_modified_files(rep.get("items", []), search_var.get(), dest_var.get())
+            mod_state["filtered"] = filtered
+            for idx, item in enumerate(filtered):
+                iid = f"mod_{idx}"
+                tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(
+                        item.get("name", ""),
+                        format_bytes(item.get("size", 0)),
+                        item.get("modified_at", ""),
+                        item.get("dest_label", ""),
+                        item.get("category", ""),
+                        item.get("folder", ""),
+                    ),
+                    tags=("even" if idx % 2 == 0 else "odd",),
+                )
+                mod_state["by_iid"][iid] = item
+
+            tot_m = rep.get("total_modified", 0)
+            tot_b = format_bytes(rep.get("total_bytes", 0))
+            checked_n = rep.get("checked_tracked", 0)
+            summary_pill.configure(text=f"{tot_m:,} modified • {tot_b}")
+            if tot_m == 0:
+                status_lbl.configure(
+                    text=f"✅  All {checked_n:,} tracked eligible file(s) match their latest backup.",
+                    fg=C["done"],
+                )
+            else:
+                trunc = " (showing first 500)" if rep.get("truncated") else ""
+                status_lbl.configure(
+                    text=f"Found {tot_m:,} modified file(s) ({tot_b}) across {checked_n:,} tracked files{trunc} — showing {len(filtered):,}.",
+                    fg=C["warn"],
+                )
+
+        def _render_report(rep: dict):
+            mod_state["report"] = rep
+            _populate()
+
+        def _run_scan():
+            status_lbl.configure(text="⏳  Comparing tracked files on disk against backup history…", fg=C["accent"])
+            file_filter = self._build_file_filter()
+            recursive = self.v_sub.get()
+            tg_enabled = self.v_telegram_enabled.get()
+            drive_enabled = self.v_drive_enabled.get()
+            folder_dests = dict(self.folder_destinations)
+            snap_tg = set(self.uploader.history._items) if (self.uploader and hasattr(self.uploader, "history")) else load_hist(HISTORY_FILE)
+            try:
+                from drive_backup import DRIVE_HISTORY_FILE
+                snap_gd = set(self.drive_uploader.uploaded) if self.drive_uploader else load_hist(DRIVE_HISTORY_FILE)
+            except Exception:
+                snap_gd = set()
+
+            def _worker():
+                rep = detect_modified_files(
+                    target_folders,
+                    file_filter=file_filter,
+                    recursive=recursive,
+                    tg_history=snap_tg,
+                    drive_history=snap_gd,
+                    tg_enabled=tg_enabled,
+                    drive_enabled=drive_enabled,
+                    limit=500,
+                    stop_event=stop_ev,
+                    folder_destinations=folder_dests,
+                )
+                if not stop_ev.is_set() and not rep.get("cancelled"):
+                    self._post_ui(_render_report, rep)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _enqueue_records(recs: list[dict]):
+            if not recs:
+                messagebox.showinfo("Nothing to queue", "Select one or more modified files first.", parent=dlg)
+                return
+            if not self.running:
+                messagebox.showinfo("Backup stopped", "Start backup first to queue modified files for re-upload.", parent=dlg)
+                return
+            queued_ops = 0
+            for rec in recs:
+                fpath = rec.get("path", "")
+                if not fpath or not os.path.isfile(fpath):
+                    continue
+                self.cancelled_paths.discard(fpath)
+                if rec.get("changed_tg") and self.uploader:
+                    self.uploader.enqueue(fpath)
+                    queued_ops += 1
+                if rec.get("changed_gd") and self.drive_uploader:
+                    self.drive_uploader.enqueue(fpath)
+                    queued_ops += 1
+            if queued_ops:
+                self._log(f"🔄  Modified Detector queued {len(recs):,} edited file(s) ({queued_ops:,} transfer(s)).", "accent")
+                self._show_toast(
+                    f"Queued {len(recs):,} modified file(s)",
+                    "done",
+                    action_label="View Queue →",
+                    action_cmd=lambda: self._switch_tab("activity"),
+                )
+
+        def _queue_sel():
+            recs = [mod_state["by_iid"][i] for i in tree.selection() if i in mod_state["by_iid"]]
+            _enqueue_records(recs)
+
+        def _queue_all():
+            _enqueue_records(list(mod_state.get("filtered") or ()))
+
+        def _open_sel():
+            sel = tree.selection()
+            if sel and sel[0] in mod_state["by_iid"]:
+                open_in_explorer(mod_state["by_iid"][sel[0]]["folder"])
+
+        def _ignore_sel():
+            sel = tree.selection()
+            if not sel or sel[0] not in mod_state["by_iid"]:
+                messagebox.showinfo("No selection", "Select a modified file to add an ignore pattern.", parent=dlg)
+                return
+            rec = mod_state["by_iid"][sel[0]]
+            folder_name = os.path.basename(rec.get("folder", ""))
+            pat = f"{folder_name}/{rec['name']}" if folder_name else rec["name"]
+            merged = merge_ignore_patterns(self.v_ignore_patterns.get(), [pat])
+            self.v_ignore_patterns.set(", ".join(merged))
+            self._save()
+            self._update_filter_test()
+            self._show_toast(f"Added ignore pattern {pat}", "warn")
+            _run_scan()
+
+        def _export_csv():
+            rep = mod_state.get("report")
+            if not rep or not rep.get("items"):
+                messagebox.showinfo("No modified files", "No modified files to export.", parent=dlg)
+                return
+            out_path = filedialog.asksaveasfilename(
+                parent=dlg,
+                title="Export Modified Files CSV",
+                defaultextension=".csv",
+                initialfile=f"telegrambackup_modified_{date.today().isoformat()}.csv",
+                filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            )
+            if not out_path:
+                return
+            try:
+                rows = export_modified_csv(rep, out_path)
+                self._show_toast(f"Exported {rows:,} modified file(s)", "done")
+            except OSError as exc:
+                messagebox.showerror("Export failed", str(exc), parent=dlg)
+
+        search_var.trace_add("write", lambda *_: _populate())
+        dest_var.trace_add("write", lambda *_: _populate())
+        tree.bind("<Double-1>", lambda _e: _open_sel())
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+        self._big_btn(btn_row, "📤  Queue Selected", _queue_sel, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=12, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "📤  Queue All Shown", _queue_all, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "🛡️  Ignore File", _ignore_sel, bg=C["tag"], fg=C["warn"], padx=10, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "📂  Open Folder", _open_sel, bg=C["tag"], fg=C["text"], padx=10, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "📊  Export CSV", _export_csv, bg=C["tag"], fg=C["accent2"], padx=10, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(btn_row, "🔄  Rescan", _run_scan, bg=C["tag"], fg=C["text"], padx=10, pady=8, font=("Segoe UI", 9)).pack(side="left")
+        self._big_btn(btn_row, "Close", lambda: (stop_ev.set(), dlg.destroy()), bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        dlg._mod_state = mod_state
+        dlg._mod_tree = tree
+        dlg._mod_search_var = search_var
+        dlg._mod_dest_var = dest_var
+        dlg._mod_render = _render_report
+        self._last_modified_dlg = dlg
+        _run_scan()
+
     def _get_command_palette_entries(self) -> list[dict]:
         """Return structured actions for the Ctrl+K Quick Command Palette."""
         theme_target = "Light" if self.theme_name.get() == "dark" else "Dark"
@@ -8104,6 +8841,7 @@ class App(tk.Tk):
             {"title": "Upload Existing / Scan Now", "category": "Engine", "keywords": "scan upload all folders", "shortcut": "", "cmd": self._upload_all},
             {"title": "Cycle Upload Speed Limit", "category": "Engine", "keywords": "bandwidth throttle mbps kbps", "shortcut": "", "cmd": self._cycle_quick_speed},
             {"title": "Storage Footprint & Large-File Analyzer", "category": "Tools", "keywords": "disk size category 50mb", "shortcut": "", "cmd": self._open_storage_analyzer},
+            {"title": "Detect Modified Since Backup", "category": "Tools", "keywords": "changed edited drift reupload hash", "shortcut": "Ctrl+M", "cmd": self._open_modified_detector},
             {"title": "Pending Files Explorer", "category": "Tools", "keywords": "unbacked queue missing", "shortcut": "", "cmd": self._open_pending_explorer},
             {"title": "Duplicate Files & Wasted-Space Finder", "category": "Tools", "keywords": "md5 dedupe copies", "shortcut": "", "cmd": self._open_duplicate_finder},
             {"title": "System Health & Readiness Diagnostics", "category": "Tools", "keywords": "doctor check connectivity", "shortcut": "", "cmd": self._open_health_diagnostics},
@@ -8545,14 +9283,30 @@ class App(tk.Tk):
     def _auto_rescan_tick(self):
         try:
             mins = parse_rescan_interval(self.v_auto_rescan_label.get())
-            if should_run_auto_rescan(
+            active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
+            if should_run_scheduled_scan(
+                self.running,
+                self.paused,
+                self._quiet_paused,
+                self.v_sched_scan_enabled.get(),
+                self.v_sched_scan_time.get(),
+                self._last_scheduled_scan_date,
+                weekdays_only=self.v_sched_scan_weekdays.get(),
+            ):
+                self._last_scheduled_scan_date = date.today().isoformat()
+                if active_folders and self.sinks:
+                    self._scan_folders_async(
+                        active_folders,
+                        label=f"daily schedule ({self.v_sched_scan_time.get().strip()})",
+                        silent_empty=True,
+                    )
+            elif should_run_auto_rescan(
                 self.running,
                 self.paused,
                 self._quiet_paused,
                 mins,
                 self._last_auto_rescan,
             ):
-                active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
                 if active_folders and self.sinks:
                     self._scan_folders_async(
                         active_folders,
@@ -9103,6 +9857,9 @@ class App(tk.Tk):
             "quiet_hours_end": self.v_quiet_end.get().strip() or "07:00",
             "auto_rescan_minutes": parse_rescan_interval(self.v_auto_rescan_label.get()),
             "scan_on_startup": self.v_scan_on_startup.get(),
+            "scheduled_scan_enabled": self.v_sched_scan_enabled.get(),
+            "scheduled_scan_time": self.v_sched_scan_time.get().strip() or "21:00",
+            "scheduled_scan_weekdays_only": self.v_sched_scan_weekdays.get(),
         }
 
     def _save(self):

@@ -36,18 +36,22 @@ from telegram_backup_v3 import (
     collect_pending_files,
     compute_folder_coverage,
     count_files,
+    detect_modified_files,
     estimate_eta,
     evaluate_backup_readiness,
     export_config_file,
     export_duplicates_csv,
     export_footprint_csv,
+    export_modified_csv,
     export_queue_csv,
     export_stats_csv,
     extract_history_paths,
+    extract_latest_history_index,
     extract_prunable_dir_names,
     fhash,
     filter_command_palette_entries,
     filter_history_records,
+    filter_modified_files,
     filter_pending_files,
     filter_queue_items,
     find_missing_history_keys,
@@ -72,6 +76,7 @@ from telegram_backup_v3 import (
     resolve_folder_route,
     scan_duplicate_files,
     should_run_auto_rescan,
+    should_run_scheduled_scan,
     sort_queue_items,
     summarize_queue_items,
 )
@@ -975,7 +980,7 @@ def test_v58_duplicate_scanner_and_caption_templates():
 
 
 def test_v59_folder_routing_storage_analyzer_and_palette():
-    assert VERSION == "v5.9"
+    assert VERSION.startswith("v5.")
 
     # 1. Per-folder destination routing normalization & matching
     assert normalize_folder_dest_mode("Telegram Only") == "telegram"
@@ -1077,6 +1082,106 @@ def test_v59_folder_routing_storage_analyzer_and_palette():
     assert filter_command_palette_entries(sample_cmds, "ctrl+7")[0]["title"] == "Go to Settings"
 
 
+def test_v510_modified_detector_and_daily_schedule():
+    assert VERSION == "v5.10"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root_both = Path(tmp) / "Docs"
+        root_tg = Path(tmp) / "Notes"
+        pruned = root_both / "node_modules"
+        root_both.mkdir(parents=True)
+        root_tg.mkdir(parents=True)
+        pruned.mkdir(parents=True)
+
+        f_unchanged = root_both / "stable.txt"
+        f_edited = root_both / "report.txt"
+        f_new = root_both / "brand_new.txt"
+        f_tg_edited = root_tg / "memo.md"
+        f_ignored = pruned / "pkg.js"
+
+        f_unchanged.write_text("same-content", encoding="utf-8")
+        f_edited.write_text("old-content", encoding="utf-8")
+        f_tg_edited.write_text("memo-v1", encoding="utf-8")
+        f_ignored.write_text("ignored-v1", encoding="utf-8")
+
+        st_unchanged = f_unchanged.stat()
+        st_edited = f_edited.stat()
+
+        tg_hist = {
+            f"{f_unchanged}::{fhash(str(f_unchanged))}",
+            f"{f_edited}::{fhash(str(f_edited))}",
+            f"{f_tg_edited}::{fhash(str(f_tg_edited))}",
+            f"{f_ignored}::{fhash(str(f_ignored))}",
+            "malformed_without_sep",
+        }
+        gd_hist = {
+            f"{f_unchanged}::{st_unchanged.st_mtime}::{st_unchanged.st_size}",
+            f"{f_edited}::{st_edited.st_mtime}::{st_edited.st_size}",
+            f"{f_tg_edited}::{f_tg_edited.stat().st_mtime}::{f_tg_edited.stat().st_size}",
+            "bad::entry",
+        }
+
+        tg_idx, gd_idx = extract_latest_history_index(tg_hist, gd_hist)
+        assert len(tg_idx) == 4 and len(gd_idx) == 3
+
+        # Now edit f_edited, f_tg_edited, f_ignored on disk, and create untracked f_new
+        f_edited.write_text("new-updated-content-longer", encoding="utf-8")
+        os.utime(f_edited, (st_edited.st_atime, st_edited.st_mtime + 10.0))
+        f_tg_edited.write_text("memo-v2-edited", encoding="utf-8")
+        f_ignored.write_text("ignored-v2", encoding="utf-8")
+        f_new.write_text("never-backed-up", encoding="utf-8")
+
+        ff = FileFilter(exts=[], smart_ignore=True, ignore_patterns=["node_modules/*"])
+        folder_dests = {str(root_tg): "telegram"}
+        rep = detect_modified_files(
+            [str(root_both), str(root_tg)],
+            file_filter=ff,
+            recursive=True,
+            tg_history=tg_hist,
+            drive_history=gd_hist,
+            tg_enabled=True,
+            drive_enabled=True,
+            folder_destinations=folder_dests,
+        )
+        assert rep["cancelled"] is False
+        assert rep["checked_tracked"] == 3  # unchanged, edited, tg_edited (node_modules pruned, f_new untracked)
+        assert rep["total_modified"] == 2
+        by_name = {item["name"]: item for item in rep["items"]}
+        assert "stable.txt" not in by_name
+        assert "brand_new.txt" not in by_name
+        assert "pkg.js" not in by_name
+        assert by_name["report.txt"]["dest_label"] == "TG + Drive"
+        assert by_name["report.txt"]["changed_tg"] is True and by_name["report.txt"]["changed_gd"] is True
+        assert by_name["memo.md"]["dest_label"] == "Telegram"
+        assert by_name["memo.md"]["changed_tg"] is True and by_name["memo.md"]["changed_gd"] is False
+
+        assert len(filter_modified_files(rep["items"], "", "Google Drive")) == 1
+        assert len(filter_modified_files(rep["items"], "memo", "Telegram")) == 1
+        assert len(filter_modified_files(rep["items"], "no_match", "All")) == 0
+
+        csv_out = Path(tmp) / "modified.csv"
+        written = export_modified_csv(rep, str(csv_out))
+        assert written == 2
+        with open(csv_out, encoding="utf-8") as handle:
+            rows = list(csv.reader(handle))
+        assert rows[0][0] == "File" and len(rows) == 3
+
+    # Daily scheduled auto-scan logic
+    mon_evening = datetime(2026, 12, 21, 21, 5)   # Monday
+    mon_morning = datetime(2026, 12, 21, 9, 0)
+    sat_evening = datetime(2026, 12, 26, 21, 5)   # Saturday
+    assert should_run_scheduled_scan(False, False, False, True, "21:00", None, mon_evening) is False
+    assert should_run_scheduled_scan(True, True, False, True, "21:00", None, mon_evening) is False
+    assert should_run_scheduled_scan(True, False, True, True, "21:00", None, mon_evening) is False
+    assert should_run_scheduled_scan(True, False, False, False, "21:00", None, mon_evening) is False
+    assert should_run_scheduled_scan(True, False, False, True, "bad", None, mon_evening) is False
+    assert should_run_scheduled_scan(True, False, False, True, "21:00", None, mon_morning) is False
+    assert should_run_scheduled_scan(True, False, False, True, "21:00", None, mon_evening) is True
+    assert should_run_scheduled_scan(True, False, False, True, "21:00", "2026-12-21", mon_evening) is False
+    assert should_run_scheduled_scan(True, False, False, True, "21:00", None, sat_evening, weekdays_only=True) is False
+    assert should_run_scheduled_scan(True, False, False, True, "21:00", None, sat_evening, weekdays_only=False) is True
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -1092,4 +1197,5 @@ if __name__ == "__main__":
     test_v57_pending_explorer_and_readiness_diagnostics()
     test_v58_duplicate_scanner_and_caption_templates()
     test_v59_folder_routing_storage_analyzer_and_palette()
+    test_v510_modified_detector_and_daily_schedule()
     print("core tests passed")

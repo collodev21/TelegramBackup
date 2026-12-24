@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v5.9-00e5b0?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.10-00e5b0?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -49,6 +49,7 @@
 | 🩺 **Pending Explorer & Health Diagnostics** | Per-folder & global Pending Files Explorer with destination-gap badges and selective queueing/ignoring, pre-flight System Health & Readiness diagnostics, interactive header pill bar, Quiet Hours live override, and trend-average chart overlay |
 | 🧬 **Duplicate Finder & Caption Templates** | Fast off-thread two-phase local Duplicate Files & wasted-space finder with safe ignore/CSV export, customizable Telegram caption templates (`Standard`, `Compact`, `Detailed`, `Minimal`, or custom placeholders) with live preview, segmented theme switcher, and stacked destination chart polish |
 | 🧭 **Per-Folder Routing, Storage Map & Command Palette** | Per-folder destination routing (`TG + Drive`, `Telegram Only`, `Drive Only`) across live watchers, scans, and coverage meters; off-thread Storage Footprint & Large-File Analyzer (`>50 MB` detection, category breakdown, CSV export); and `Ctrl+K` Quick Command Palette with Dark/Light scrollbar & header polish |
+| 🔄 **Modified Files Detector & Daily Schedule** | Off-thread Modified-Since-Backup change detector (`Ctrl+M`) comparing tracked files against Telegram MD5 & Drive `mtime`/`size` history with selective re-backup & CSV export; Daily Scheduled Auto-Scan (`HH:MM` + Mon–Fri option); Dashboard Quick Tools & Speed Telemetry footer; and actionable Toast notifications |
 | 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---

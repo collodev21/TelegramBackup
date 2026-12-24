@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.10] — 2026-12-24
+
+### Added
+- **Modified-Since-Backup Change Detector (`extract_latest_history_index`, `detect_modified_files`, `filter_modified_files`, `export_modified_csv`, `_open_modified_detector`)**: Off-thread scanner (`Ctrl+M`) that compares tracked eligible files on disk against recorded Telegram MD5 and Google Drive `mtime`/`size` history (respecting `FileFilter` directory pruning and per-folder routing) to catch edited files even when `watch_modified` is disabled, with search/destination filtering, selective re-backup queueing, pattern ignore, and CSV export.
+- **Daily Scheduled Auto-Scan (`scheduled_scan_enabled`, `scheduled_scan_time`, `scheduled_scan_weekdays_only`, `should_run_scheduled_scan`)**: Configure a daily 24-hour `HH:MM` automatic backup scan (with optional Mon–Fri weekdays-only mode) in **Settings → Reliability** alongside Quiet Hours and periodic auto-rescan.
+
+### UI Polish
+- **Dashboard Quick Tools Strip, Daily Schedule Pill & Live Speed Telemetry Footer**: Added one-click Dashboard tool buttons (`Pending`, `Modified`, `Dupes`, `Storage`), a live `Daily` schedule pill in the Policy Strip, and an inline `AVG / PEAK / TODAY / Limit` telemetry footer on the Upload Speed card across Dark and Light themes.
+- **Actionable Toast Notifications & Shortcut Integration**: Extended `_show_toast` with optional inline action buttons (e.g., `View Queue →`), added `Ctrl+M` shortcut + Command Palette integration, and refined Backup Sources header spacing.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.9] — 2026-12-23
 
 ### Added
