@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from bandwidth import BandwidthLimiter, ThrottledReader
+from bandwidth import BandwidthLimiter, PriorityPathQueue, ThrottledReader, normalize_priority_mode
 from drive_backup import (
     MIN_DRIVE_CHUNK,
     UNLIMITED_DRIVE_CHUNK,
@@ -40,6 +40,8 @@ from telegram_backup_v3 import (
     estimate_eta,
     evaluate_backup_readiness,
     export_config_file,
+    export_backup_report_html,
+    export_backup_report_md,
     export_duplicates_csv,
     export_footprint_csv,
     export_modified_csv,
@@ -54,11 +56,14 @@ from telegram_backup_v3 import (
     filter_modified_files,
     filter_pending_files,
     filter_queue_items,
+    filter_recent_transfers,
     find_missing_history_keys,
     format_diagnostics_report,
     format_folder_dest_label,
     format_limit,
+    format_queue_priority,
     format_rescan_interval,
+    generate_backup_audit_report,
     import_config_file,
     is_in_quiet_hours,
     iter_files_scandir,
@@ -70,6 +75,7 @@ from telegram_backup_v3 import (
     parse_extensions,
     parse_history_record,
     parse_limit,
+    parse_queue_priority,
     parse_rescan_interval,
     preview_backup_scan,
     remove_history_keys,
@@ -1083,7 +1089,7 @@ def test_v59_folder_routing_storage_analyzer_and_palette():
 
 
 def test_v510_modified_detector_and_daily_schedule():
-    assert VERSION == "v5.10"
+    assert VERSION.startswith("v5.")
 
     with tempfile.TemporaryDirectory() as tmp:
         root_both = Path(tmp) / "Docs"
@@ -1182,6 +1188,127 @@ def test_v510_modified_detector_and_daily_schedule():
     assert should_run_scheduled_scan(True, False, False, True, "21:00", None, sat_evening, weekdays_only=False) is True
 
 
+def test_v511_priority_queue_recent_transfers_and_audit_report():
+    assert VERSION == "v5.11"
+    assert normalize_priority_mode("Smallest Files First") == "smallest"
+    assert normalize_priority_mode("LARGEST") == "largest"
+    assert normalize_priority_mode("unknown") == "fifo"
+    assert format_queue_priority("smallest") == "Smallest Files First"
+    assert parse_queue_priority("Largest Files First") == "largest"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        small_f = Path(tmp) / "tiny.txt"
+        mid_f = Path(tmp) / "mid.bin"
+        big_f = Path(tmp) / "big.zip"
+        urgent_f = Path(tmp) / "urgent.pdf"
+        small_f.write_bytes(b"a" * 10)
+        mid_f.write_bytes(b"b" * 500)
+        big_f.write_bytes(b"c" * 5000)
+        urgent_f.write_bytes(b"d" * 2000)
+
+        # 1. PriorityPathQueue FIFO + urgent jump + Smallest + Largest + live set_mode + promote
+        pq = PriorityPathQueue(mode="fifo")
+        pq.put(str(big_f))
+        pq.put(str(small_f))
+        pq.put(str(urgent_f), priority=True)
+        assert pq.get(timeout=0.5) == str(urgent_f)
+        assert pq.get(timeout=0.5) == str(big_f)
+        assert pq.get(timeout=0.5) == str(small_f)
+        assert pq.empty()
+
+        pq_small = PriorityPathQueue(mode="smallest")
+        pq_small.put(str(big_f))
+        pq_small.put(str(small_f))
+        pq_small.put(str(mid_f))
+        assert pq_small.promote(str(big_f)) is True
+        assert pq_small.promote(str(Path(tmp) / "missing.txt")) is False
+        assert pq_small.get(timeout=0.5) == str(big_f)  # promoted urgent item goes first
+        assert pq_small.get(timeout=0.5) == str(small_f)
+        assert pq_small.get(timeout=0.5) == str(mid_f)
+
+        pq_dyn = PriorityPathQueue(mode="smallest")
+        pq_dyn.put(str(small_f))
+        pq_dyn.put(str(big_f))
+        pq_dyn.put(str(mid_f))
+        assert pq_dyn.set_mode("largest") == "largest"
+        assert pq_dyn.get(timeout=0.5) == str(big_f)
+        assert pq_dyn.get(timeout=0.5) == str(mid_f)
+        assert pq_dyn.get(timeout=0.5) == str(small_f)
+
+        # 2. Uploader & DriveUploader priority integration
+        events = []
+        cbs = {
+            "log": lambda *_: None,
+            "stat": lambda *_: None,
+            "count": lambda *_: None,
+            "skip": lambda *_: None,
+            "speed": lambda *_: None,
+            "item": lambda p, d, s, pr, r, det="": events.append((p, d, s, det)),
+        }
+        up = Uploader("tok", "chat", cbs, history_path=str(Path(tmp) / "tg_hist.json"), priority_mode="smallest")
+        up.enqueue(str(big_f))
+        up.enqueue(str(small_f))
+        up.enqueue(str(urgent_f), priority=True)
+        assert up.q.get(timeout=0.5) == str(urgent_f)
+        assert up.q.get(timeout=0.5) == str(small_f)
+        assert up.q.get(timeout=0.5) == str(big_f)
+
+        du = DriveUploader(object(), "", {**cbs, "success": lambda *_: None},
+                           history_path=str(Path(tmp) / "gd_hist.json"), priority_mode="largest")
+        du.enqueue(str(small_f))
+        du.enqueue(str(big_f))
+        assert du.promote(str(small_f)) is True
+        assert du.queue.get(timeout=0.5) == str(small_f)
+        assert du.queue.get(timeout=0.5) == str(big_f)
+
+        # 3. Persistent recent_transfers in StatsManager + legacy compatibility
+        legacy_stats_path = Path(tmp) / "legacy_stats.json"
+        legacy_stats_path.write_text(json.dumps({
+            "date": date.today().isoformat(),
+            "today": {"uploaded": 2, "bytes": 1024},
+            "all_time": {"uploaded": 10, "bytes": 4096},
+        }), encoding="utf-8")
+        sm_legacy = StatsManager(str(legacy_stats_path))
+        assert sm_legacy.recent_transfers_list() == []
+        sm_legacy.record_upload(512, filename="notes.md", destination="Telegram", file_path=str(small_f))
+        sm_legacy.record_upload(4096, filename="archive.zip", destination="Google Drive", file_path=str(big_f))
+        sm_legacy.flush()
+
+        sm_reloaded = StatsManager(str(legacy_stats_path))
+        recent = sm_reloaded.recent_transfers_list()
+        assert len(recent) == 2
+        assert recent[0]["name"] == "big.zip" and recent[0]["destination"] == "Google Drive"
+        assert recent[1]["name"] == "tiny.txt" and recent[1]["destination"] == "Telegram"
+        assert len(filter_recent_transfers(recent, "big", "All")) == 1
+        assert len(filter_recent_transfers(recent, "", "Telegram")) == 1
+
+        # 4. Audit report generation + HTML & Markdown export (secret-free)
+        report = generate_backup_audit_report(
+            sm_reloaded.snapshot(),
+            [tmp],
+            folder_coverage={tmp: {"eligible_files": 4, "backed_up_files": 2, "pending_files": 2, "coverage_pct": 50.0}},
+            folder_destinations={tmp: "both"},
+            tg_enabled=True,
+            drive_enabled=True,
+            queue_summary={"pending": 1, "errors": 0},
+            health="Healthy",
+            version=VERSION,
+            machine_id="TESTMACHINE",
+        )
+        assert report["summary"]["all_time_uploaded"] == 12
+        assert report["summary"]["watched_folders"] == 1
+        assert len(report["recent_transfers"]) == 2
+
+        html_out = Path(tmp) / "audit.html"
+        md_out = Path(tmp) / "audit.md"
+        assert export_backup_report_html(report, str(html_out)) == 2
+        assert export_backup_report_md(report, str(md_out)) == 2
+        html_txt = html_out.read_text(encoding="utf-8")
+        md_txt = md_out.read_text(encoding="utf-8")
+        assert "TelegramBackup v5.11" in html_txt and "big.zip" in html_txt
+        assert "# TelegramBackup v5.11" in md_txt and "50.0%" in md_txt
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -1198,4 +1325,5 @@ if __name__ == "__main__":
     test_v58_duplicate_scanner_and_caption_templates()
     test_v59_folder_routing_storage_analyzer_and_palette()
     test_v510_modified_detector_and_daily_schedule()
+    test_v511_priority_queue_recent_transfers_and_audit_report()
     print("core tests passed")

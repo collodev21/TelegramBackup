@@ -10,10 +10,129 @@ instantaneous transfer speed callbacks as bytes stream out to Telegram.
 
 from __future__ import annotations
 
+import heapq
 import os
+import queue
 import threading
 import time
 from typing import Callable, Optional
+
+
+PRIORITY_MODES = ("fifo", "smallest", "largest")
+
+
+def normalize_priority_mode(mode: Optional[str]) -> str:
+    """Normalize an upload queue priority mode string to a supported value."""
+    val = str(mode or "").strip().lower()
+    if val in ("smallest", "small", "size_asc", "smallest files first"):
+        return "smallest"
+    if val in ("largest", "large", "size_desc", "largest files first"):
+        return "largest"
+    return "fifo"
+
+
+class PriorityPathQueue:
+    """Thread-safe upload path queue supporting FIFO, Smallest-First, Largest-First, and urgent priority."""
+
+    def __init__(self, mode: str = "fifo") -> None:
+        self._condition = threading.Condition()
+        self._mode = normalize_priority_mode(mode)
+        self._seq = 0
+        self._heap: list[tuple[int, int, int, str, int]] = []
+
+    @property
+    def mode(self) -> str:
+        with self._condition:
+            return self._mode
+
+    def _sort_key_locked(self, priority: bool, size: int, seq: int) -> tuple[int, int, int]:
+        tier = 0 if priority else 1
+        if priority or self._mode == "fifo":
+            return (tier, seq, seq)
+        if self._mode == "smallest":
+            return (tier, size, seq)
+        return (tier, -size, seq)
+
+    def _rebuild_locked(self) -> None:
+        entries = [(prio, sz, seq, path) for (_tier, _ord, seq, path, sz), prio in (
+            (item, item[0] == 0) for item in self._heap
+        )]
+        self._heap = []
+        for prio, sz, seq, path in entries:
+            tier, ord_key, seq_val = self._sort_key_locked(prio, sz, seq)
+            heapq.heappush(self._heap, (tier, ord_key, seq_val, path, sz))
+
+    def set_mode(self, mode: str) -> str:
+        new_mode = normalize_priority_mode(mode)
+        with self._condition:
+            if new_mode != self._mode:
+                self._mode = new_mode
+                self._rebuild_locked()
+            return self._mode
+
+    def put(self, path: str, priority: bool = False, size: Optional[int] = None) -> None:
+        if size is None:
+            try:
+                sz = max(0, int(os.path.getsize(path)))
+            except OSError:
+                sz = 0
+        else:
+            sz = max(0, int(size or 0))
+        with self._condition:
+            self._seq += 1
+            seq = self._seq
+            tier, ord_key, seq_val = self._sort_key_locked(bool(priority), sz, seq)
+            heapq.heappush(self._heap, (tier, ord_key, seq_val, path, sz))
+            self._condition.notify()
+
+    def promote(self, path: str) -> bool:
+        """Promote any waiting entry matching ``path`` to urgent priority."""
+        target = os.path.normcase(os.path.normpath(str(path or "")))
+        with self._condition:
+            changed = False
+            rebuilt = []
+            for tier, _ord, seq, item_path, sz in self._heap:
+                norm_item = os.path.normcase(os.path.normpath(str(item_path or "")))
+                if item_path == path or (target and norm_item == target):
+                    prio = True
+                    changed = True
+                else:
+                    prio = tier == 0
+                t, o, s = self._sort_key_locked(prio, sz, seq)
+                rebuilt.append((t, o, s, item_path, sz))
+            if changed:
+                heapq.heapify(rebuilt)
+                self._heap = rebuilt
+                self._condition.notify_all()
+            return changed
+
+    def get(self, block: bool = True, timeout: Optional[float] = None) -> str:
+        with self._condition:
+            if not block:
+                if not self._heap:
+                    raise queue.Empty
+            elif timeout is None:
+                while not self._heap:
+                    self._condition.wait()
+            else:
+                if timeout < 0:
+                    raise ValueError("'timeout' must be a non-negative number")
+                endtime = time.monotonic() + timeout
+                while not self._heap:
+                    remaining = endtime - time.monotonic()
+                    if remaining <= 0.0:
+                        raise queue.Empty
+                    self._condition.wait(remaining)
+            _tier, _ord, _seq, path, _sz = heapq.heappop(self._heap)
+            return path
+
+    def qsize(self) -> int:
+        with self._condition:
+            return len(self._heap)
+
+    def empty(self) -> bool:
+        with self._condition:
+            return not self._heap
 
 
 class BandwidthLimiter:
@@ -262,7 +381,13 @@ class ThrottledReader:
         self.close()
 
 
-__all__ = ["BandwidthLimiter", "ThrottledReader"]
+__all__ = [
+    "BandwidthLimiter",
+    "PRIORITY_MODES",
+    "PriorityPathQueue",
+    "ThrottledReader",
+    "normalize_priority_mode",
+]
 
 
 if __name__ == "__main__":

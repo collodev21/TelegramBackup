@@ -1,25 +1,27 @@
 """
-TelegramBackup v5.10
+TelegramBackup v5.11
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.10
+Version : 5.11
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.10 Highlights:
-  - Modified-Since-Backup Change Detector (detect_modified_files,
-    export_modified_csv, _open_modified_detector): off-thread detector that
-    compares tracked files on disk against recorded Telegram MD5 & Drive
-    mtime/size history to catch edited files even when watch_modified is OFF,
-    with selective re-backup queueing, ignore rules, and CSV export.
-  - Daily Scheduled Auto-Scan (scheduled_scan_enabled, scheduled_scan_time,
-    scheduled_scan_weekdays_only, should_run_scheduled_scan): run an automatic
-    backup scan once per day (or weekdays only) at a configured HH:MM time.
-  - Modern Dashboard Quick Tools Strip, Live Speed Telemetry Footer, Actionable
-    Toast Notifications & Ctrl+M shortcut across Dark and Light themes.
+v5.11 Highlights:
+  - Smart Upload Queue Priority (PriorityPathQueue, queue_priority): choose
+    FIFO (Detection Order), Smallest Files First, or Largest Files First in
+    Settings / Dashboard Policy Strip, plus automatic priority boost for Quick
+    Upload and right-click "Prioritize Next" in Activity & Queue.
+  - Persistent Recent Transfers & Backup Audit Report (recent_transfers,
+    generate_backup_audit_report, export_backup_report_html,
+    export_backup_report_md, _open_backup_report): persist the latest 200
+    completed transfers across restarts inside .tgbackup_v4_stats.json, inspect
+    them in Statistics or via Ctrl+R, and export self-contained HTML or Markdown
+    backup audit reports off the Tk main thread.
+  - Interactive SpeedGraph Hover Inspection & Live Sidebar Destination/Priority
+    Status Pills across Dark and Light themes.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -49,7 +51,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from bandwidth import BandwidthLimiter, ThrottledReader
+from bandwidth import BandwidthLimiter, PriorityPathQueue, ThrottledReader, normalize_priority_mode
 from telegram import Bot, InputFile
 from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
@@ -96,7 +98,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.10"
+VERSION      = "v5.11"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -1029,6 +1031,26 @@ AUTO_RESCAN_CHOICES = [
     ("1 hour", 60),
     ("6 hours", 360),
 ]
+
+QUEUE_PRIORITY_CHOICES = [
+    ("FIFO (Detection Order)", "fifo"),
+    ("Smallest Files First", "smallest"),
+    ("Largest Files First", "largest"),
+]
+
+
+def format_queue_priority(mode: str | None) -> str:
+    """Format an upload queue priority key as a user-facing label."""
+    norm = normalize_priority_mode(mode)
+    for label, key in QUEUE_PRIORITY_CHOICES:
+        if key == norm:
+            return label
+    return "FIFO (Detection Order)"
+
+
+def parse_queue_priority(value: str | None) -> str:
+    """Parse a queue priority label or key into 'fifo', 'smallest', or 'largest'."""
+    return normalize_priority_mode(value)
 
 
 def format_rescan_interval(minutes: int) -> str:
@@ -2261,157 +2283,245 @@ def export_footprint_csv(report: dict, path: str) -> int:
     return rows
 
 
-def detect_modified_files(
-    folders,
-    file_filter: FileFilter,
-    recursive: bool = True,
-    tg_history: set | None = None,
-    drive_history: set | None = None,
-    tg_enabled: bool = True,
-    drive_enabled: bool = False,
-    limit: int = 500,
-    stop_event: threading.Event | None = None,
-    folder_destinations: dict | None = None,
-) -> dict:
-    """Detect previously backed-up eligible files whose disk content changed since backup."""
-    report = {
-        "items": [],
-        "total_modified": 0,
-        "total_bytes": 0,
-        "checked_tracked": 0,
-        "truncated": False,
-        "cancelled": False,
-    }
-    if not tg_enabled and not drive_enabled:
-        return report
-    tg_hashes, gd_versions = extract_latest_history_index(tg_history, drive_history)
-    if not tg_hashes and not gd_versions:
-        return report
-    max_items = max(1, int(limit or 500))
-    skip_dir = lambda d: not file_filter.should_descend(d)
-
-    for folder in (folders or []):
-        if stop_event and stop_event.is_set():
-            report["cancelled"] = True
-            break
-        if not folder or not os.path.isdir(folder):
-            continue
-        f_tg, f_gd = resolve_folder_route(
-            folder,
-            folder_destinations,
-            tg_enabled=tg_enabled,
-            drive_enabled=drive_enabled,
-        )
-        if not f_tg and not f_gd:
-            continue
-        for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
-            if stop_event and stop_event.is_set():
-                report["cancelled"] = True
-                break
-            ok_path, _ = file_filter.should_include_path(fpath)
-            if not ok_path:
-                continue
-            try:
-                st = os.stat(fpath)
-                size = int(st.st_size)
-                mtime = float(st.st_mtime)
-            except OSError:
-                continue
-            ok_file, _ = file_filter.should_include_file(fpath, size=size)
-            if not ok_file or size == 0:
-                continue
-            oversized_tg = bool(f_tg and size > MAX_SIZE)
-            if oversized_tg and not f_gd:
-                continue
-            norm_p = os.path.normcase(os.path.normpath(fpath))
-            tracked_tg = bool(f_tg and not oversized_tg and norm_p in tg_hashes)
-            tracked_gd = bool(f_gd and norm_p in gd_versions)
-            if not tracked_tg and not tracked_gd:
-                continue
-            report["checked_tracked"] += 1
-
-            changed_tg = False
-            if tracked_tg:
-                try:
-                    cur_hash = fhash(fpath)
-                except OSError:
-                    continue
-                changed_tg = cur_hash not in tg_hashes[norm_p]
-
-            changed_gd = False
-            if tracked_gd:
-                changed_gd = not any(
-                    abs(rec_m - mtime) < 1e-6 and rec_sz == size
-                    for rec_m, rec_sz in gd_versions[norm_p]
-                )
-
-            if not changed_tg and not changed_gd:
-                continue
-
-            report["total_modified"] += 1
-            report["total_bytes"] += size
-            if len(report["items"]) < max_items:
-                if changed_tg and changed_gd:
-                    dest_label = "TG + Drive"
-                elif changed_tg:
-                    dest_label = "Telegram"
-                else:
-                    dest_label = "Google Drive"
-                report["items"].append({
-                    "path": fpath,
-                    "name": os.path.basename(fpath),
-                    "folder": str(Path(fpath).parent),
-                    "size": size,
-                    "mtime": mtime,
-                    "modified_at": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"),
-                    "category": classify_file_category(fpath),
-                    "changed_tg": changed_tg,
-                    "changed_gd": changed_gd,
-                    "oversized_tg": oversized_tg,
-                    "dest_label": dest_label,
-                })
-            else:
-                report["truncated"] = True
-    return report
-
-
-def filter_modified_files(items: list[dict], query: str = "", dest_filter: str = "All") -> list[dict]:
-    """Filter modified-since-backup file records by search query and destination."""
+def filter_recent_transfers(records: list[dict], query: str = "", dest_filter: str = "All") -> list[dict]:
+    """Filter persisted recent transfer records by search query and destination."""
     q = str(query or "").strip().lower()
     df = str(dest_filter or "All").strip()
     out = []
-    for item in (items or ()):
-        if df == "Telegram" and not item.get("changed_tg"):
+    for rec in (records or ()):
+        if not isinstance(rec, dict):
             continue
-        if df == "Google Drive" and not item.get("changed_gd"):
+        dest = str(rec.get("destination", "") or "")
+        if df not in ("", "All", "All Destinations") and dest != df:
             continue
         if q:
-            hay = f"{item.get('name', '')} {item.get('folder', '')} {item.get('path', '')} {item.get('category', '')}".lower()
+            hay = f"{rec.get('name', '')} {rec.get('path', '')} {dest} {rec.get('category', '')}".lower()
             if q not in hay:
                 continue
-        out.append(item)
+        out.append(rec)
     return out
 
 
-def export_modified_csv(report: dict, path: str) -> int:
-    """Export modified-since-backup file records to CSV; returns rows written."""
-    rows = 0
-    with open(path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["File", "Size Bytes", "Size", "Modified At", "Category", "Needs Re-Backup", "Folder", "Full Path"])
-        for item in report.get("items", []):
-            writer.writerow([
-                item.get("name", ""),
-                int(item.get("size", 0) or 0),
-                format_bytes(item.get("size", 0)),
-                item.get("modified_at", ""),
-                item.get("category", ""),
-                item.get("dest_label", ""),
-                item.get("folder", ""),
-                item.get("path", ""),
-            ])
-            rows += 1
-    return rows
+def generate_backup_audit_report(
+    stats_snapshot: dict | None,
+    watch_folders: list[str] | None,
+    folder_coverage: dict | None = None,
+    folder_destinations: dict | None = None,
+    tg_enabled: bool = True,
+    drive_enabled: bool = False,
+    queue_summary: dict | None = None,
+    health: str = "Healthy",
+    version: str = VERSION,
+    machine_id: str | None = None,
+) -> dict:
+    """Build a secret-free structured audit report summarizing backup status, coverage, and transfers."""
+    snap = stats_snapshot if isinstance(stats_snapshot, dict) else {}
+    data = snap.get("data", {}) if isinstance(snap.get("data"), dict) else {}
+    all_time = data.get("all_time", {}) if isinstance(data.get("all_time"), dict) else {}
+    today = data.get("today", {}) if isinstance(data.get("today"), dict) else {}
+    cov_map = folder_coverage if isinstance(folder_coverage, dict) else {}
+    dest_map = folder_destinations if isinstance(folder_destinations, dict) else {}
+    q_sum = queue_summary if isinstance(queue_summary, dict) else {}
+
+    all_up = int(all_time.get("uploaded", 0) or 0)
+    all_err = int(all_time.get("errors", 0) or 0)
+    all_bytes = int(all_time.get("bytes", 0) or 0)
+    success_rate = round((all_up / max(1, all_up + all_err)) * 100.0, 1) if (all_up + all_err) > 0 else 100.0
+
+    folders_out = []
+    for folder in (watch_folders or ()):
+        c = cov_map.get(folder) if isinstance(cov_map.get(folder), dict) else {}
+        mode = normalize_folder_dest_mode(dest_map.get(folder, "both"))
+        folders_out.append({
+            "folder": str(folder),
+            "exists": os.path.isdir(folder) if folder else False,
+            "route": format_folder_dest_label(mode),
+            "eligible_files": int(c.get("eligible_files", 0) or 0),
+            "backed_up_files": int(c.get("backed_up_files", 0) or 0),
+            "pending_files": int(c.get("pending_files", 0) or 0),
+            "coverage_pct": round(float(c.get("coverage_pct", 0.0) or 0.0), 1),
+        })
+
+    by_dest = []
+    raw_dest = data.get("by_destination", {})
+    if isinstance(raw_dest, dict):
+        for d_name, d_info in sorted(raw_dest.items()):
+            if not isinstance(d_info, dict):
+                continue
+            by_dest.append({
+                "destination": str(d_name),
+                "uploaded": int(d_info.get("uploaded", 0) or 0),
+                "bytes": int(d_info.get("bytes", 0) or 0),
+                "errors": int(d_info.get("errors", 0) or 0),
+            })
+
+    by_cat = []
+    raw_cat = data.get("by_category", {})
+    if isinstance(raw_cat, dict):
+        for c_name, c_info in raw_cat.items():
+            if not isinstance(c_info, dict):
+                continue
+            by_cat.append({
+                "category": str(c_name),
+                "uploaded": int(c_info.get("uploaded", 0) or 0),
+                "bytes": int(c_info.get("bytes", 0) or 0),
+            })
+        by_cat.sort(key=lambda r: (r["bytes"], r["uploaded"]), reverse=True)
+
+    raw_recent = data.get("recent_transfers", [])
+    recent = [dict(r) for r in reversed(raw_recent) if isinstance(r, dict)][:200]
+
+    return {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "version": str(version or VERSION),
+        "machine_id": str(machine_id or get_machine_id()),
+        "health": str(health or "Healthy"),
+        "destinations_active": [
+            name for name, on in (("Telegram", tg_enabled), ("Google Drive", drive_enabled)) if on
+        ],
+        "summary": {
+            "today_uploaded": int(today.get("uploaded", 0) or 0),
+            "today_bytes": int(today.get("bytes", 0) or 0),
+            "all_time_uploaded": all_up,
+            "all_time_bytes": all_bytes,
+            "all_time_errors": all_err,
+            "all_time_skipped": int(all_time.get("skipped", 0) or 0),
+            "success_rate_pct": success_rate,
+            "queue_pending": int(q_sum.get("pending", 0) or 0),
+            "queue_errors": int(q_sum.get("errors", 0) or 0),
+            "watched_folders": len(folders_out),
+        },
+        "folders": folders_out,
+        "by_destination": by_dest,
+        "by_category": by_cat,
+        "recent_transfers": recent,
+    }
+
+
+def export_backup_report_md(report: dict, path: str) -> int:
+    """Export a secret-free Markdown backup audit report; returns recent transfer rows written."""
+    s = report.get("summary", {})
+    lines = [
+        f"# TelegramBackup {report.get('version', VERSION)} — Backup Audit Report",
+        "",
+        f"- **Generated:** {report.get('generated_at', '')}",
+        f"- **Machine ID:** `{report.get('machine_id', '')}`",
+        f"- **Health:** {report.get('health', 'Healthy')}",
+        f"- **Active Destinations:** {', '.join(report.get('destinations_active', [])) or 'None'}",
+        "",
+        "## Summary",
+        "",
+        "| Metric | Value |",
+        "|---|---|",
+        f"| Today Uploaded | {s.get('today_uploaded', 0):,} ({format_bytes(s.get('today_bytes', 0))}) |",
+        f"| All-Time Uploaded | {s.get('all_time_uploaded', 0):,} ({format_bytes(s.get('all_time_bytes', 0))}) |",
+        f"| Success Rate | {s.get('success_rate_pct', 100.0):.1f}% |",
+        f"| All-Time Errors / Skipped | {s.get('all_time_errors', 0):,} / {s.get('all_time_skipped', 0):,} |",
+        f"| Watched Folders | {s.get('watched_folders', 0):,} |",
+        "",
+        "## Watched Folders",
+        "",
+        "| Folder | Status | Route | Backed Up / Eligible | Coverage |",
+        "|---|---|---|---|---|",
+    ]
+    for f in report.get("folders", []):
+        st = "Active" if f.get("exists") else "Missing"
+        lines.append(
+            f"| `{f.get('folder', '')}` | {st} | {f.get('route', '')} | "
+            f"{f.get('backed_up_files', 0):,} / {f.get('eligible_files', 0):,} | {f.get('coverage_pct', 0.0):.1f}% |"
+        )
+    if not report.get("folders"):
+        lines.append("| _None configured_ | — | — | — | — |")
+
+    lines.extend(["", "## Recent Transfers", "", "| Timestamp | File | Size | Destination | Category |", "|---|---|---|---|---|"])
+    recent = report.get("recent_transfers", [])
+    for rec in recent:
+        lines.append(
+            f"| {rec.get('timestamp', '')} | `{rec.get('name', '')}` | "
+            f"{format_bytes(rec.get('size', 0))} | {rec.get('destination', '')} | {rec.get('category', '')} |"
+        )
+    if not recent:
+        lines.append("| — | _No recent transfers recorded yet_ | — | — | — |")
+
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return len(recent)
+
+
+def export_backup_report_html(report: dict, path: str) -> int:
+    """Export a self-contained HTML backup audit report; returns recent transfer rows written."""
+    s = report.get("summary", {})
+    esc = html.escape
+    folder_rows = "\n".join(
+        f"<tr><td><code>{esc(str(f.get('folder', '')))}</code></td>"
+        f"<td>{'Active' if f.get('exists') else 'Missing'}</td>"
+        f"<td>{esc(str(f.get('route', '')))}</td>"
+        f"<td>{int(f.get('backed_up_files', 0)):,} / {int(f.get('eligible_files', 0)):,}</td>"
+        f"<td><div class='bar'><span style='width:{min(100.0, max(0.0, float(f.get('coverage_pct', 0.0)))):.1f}%'></span></div> "
+        f"{float(f.get('coverage_pct', 0.0)):.1f}%</td></tr>"
+        for f in report.get("folders", [])
+    ) or "<tr><td colspan='5'>No watched folders configured</td></tr>"
+
+    recent = report.get("recent_transfers", [])
+    recent_rows = "\n".join(
+        f"<tr><td>{esc(str(r.get('timestamp', '')))}</td>"
+        f"<td><strong>{esc(str(r.get('name', '')))}</strong><br><small>{esc(str(r.get('path', '')))}</small></td>"
+        f"<td>{esc(format_bytes(r.get('size', 0)))}</td>"
+        f"<td>{esc(str(r.get('destination', '')))}</td>"
+        f"<td>{esc(str(r.get('category', '')))}</td></tr>"
+        for r in recent
+    ) or "<tr><td colspan='5'>No recent transfers recorded yet</td></tr>"
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TelegramBackup {esc(str(report.get('version', VERSION)))} — Audit Report</title>
+<style>
+  body {{ font-family: 'Segoe UI', system-ui, sans-serif; background: #080c14; color: #eef4fc; margin: 0; padding: 28px; }}
+  .wrap {{ max-width: 1080px; margin: 0 auto; }}
+  h1 {{ margin: 0 0 6px; color: #00e5b0; font-size: 24px; }}
+  .meta {{ color: #7a95b5; font-size: 13px; margin-bottom: 20px; }}
+  .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 22px; }}
+  .kpi {{ background: #121a29; border: 1px solid #22324a; border-radius: 8px; padding: 14px; }}
+  .kpi .v {{ font-family: Consolas, monospace; font-size: 22px; font-weight: 700; color: #00e5b0; }}
+  .kpi .l {{ font-size: 11px; color: #7a95b5; text-transform: uppercase; margin-top: 4px; }}
+  h2 {{ font-size: 15px; color: #2596ff; margin: 22px 0 8px; text-transform: uppercase; letter-spacing: .5px; }}
+  table {{ width: 100%; border-collapse: collapse; background: #121a29; border: 1px solid #22324a; border-radius: 8px; overflow: hidden; }}
+  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid #1b283d; font-size: 13px; }}
+  th {{ background: #162033; color: #7a95b5; font-size: 11px; text-transform: uppercase; }}
+  small {{ color: #7a95b5; font-size: 11px; }}
+  .bar {{ display: inline-block; width: 90px; height: 8px; background: #1a2639; border-radius: 99px; overflow: hidden; vertical-align: middle; margin-right: 6px; }}
+  .bar > span {{ display: block; height: 100%; background: #00e5b0; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>TelegramBackup {esc(str(report.get('version', VERSION)))} — Audit Report</h1>
+  <div class="meta">Generated: {esc(str(report.get('generated_at', '')))} &bull; Machine ID: <code>{esc(str(report.get('machine_id', '')))}</code> &bull; Health: <strong>{esc(str(report.get('health', 'Healthy')))}</strong> &bull; Destinations: {esc(', '.join(report.get('destinations_active', [])) or 'None')}</div>
+  <div class="grid">
+    <div class="kpi"><div class="v">{int(s.get('all_time_uploaded', 0)):,}</div><div class="l">All-Time Uploaded</div></div>
+    <div class="kpi"><div class="v">{esc(format_bytes(s.get('all_time_bytes', 0)))}</div><div class="l">Total Data Backed Up</div></div>
+    <div class="kpi"><div class="v">{float(s.get('success_rate_pct', 100.0)):.1f}%</div><div class="l">Success Rate</div></div>
+    <div class="kpi"><div class="v">{int(s.get('today_uploaded', 0)):,}</div><div class="l">Uploaded Today ({esc(format_bytes(s.get('today_bytes', 0)))})</div></div>
+  </div>
+  <h2>Watched Folders</h2>
+  <table><thead><tr><th>Folder</th><th>Status</th><th>Route</th><th>Files</th><th>Coverage</th></tr></thead><tbody>{folder_rows}</tbody></table>
+  <h2>Recent Transfers ({len(recent):,})</h2>
+  <table><thead><tr><th>Timestamp</th><th>File</th><th>Size</th><th>Destination</th><th>Category</th></tr></thead><tbody>{recent_rows}</tbody></table>
+</div>
+</body>
+</html>
+"""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(doc)
+    return len(recent)
 
 
 def format_bytes(value):
@@ -2488,6 +2598,7 @@ class StatsManager:
     """Small, rate-limited atomic JSON store for daily, session, and all-time stats."""
 
     HISTORY_DAYS_LIMIT = 30
+    RECENT_TRANSFERS_LIMIT = 200
 
     def __init__(self, path=STATS_FILE):
         self.path = path
@@ -2500,6 +2611,7 @@ class StatsManager:
             "daily_history": {},
             "by_category": {},
             "by_destination": {},
+            "recent_transfers": [],
         }
         try:
             with open(path, encoding="utf-8") as handle:
@@ -2514,6 +2626,8 @@ class StatsManager:
             self.data["by_category"] = {}
         if not isinstance(self.data.get("by_destination"), dict):
             self.data["by_destination"] = {}
+        if not isinstance(self.data.get("recent_transfers"), list):
+            self.data["recent_transfers"] = []
         if self.data.get("date") != date.today().isoformat():
             prev_date = self.data.get("date")
             prev_today = self.data.get("today")
@@ -2544,7 +2658,7 @@ class StatsManager:
             for old_key in sorted(dh.keys())[:-self.HISTORY_DAYS_LIMIT]:
                 dh.pop(old_key, None)
 
-    def record_upload(self, size=0, filename: str | None = None, destination: str | None = None):
+    def record_upload(self, size=0, filename: str | None = None, destination: str | None = None, file_path: str | None = None):
         with self.lock:
             self._rollover_day_locked()
             sz = int(size or 0)
@@ -2567,6 +2681,20 @@ class StatsManager:
                 sb = s_dests.setdefault(dest_name, {"uploaded": 0, "bytes": 0, "errors": 0})
                 sb["uploaded"] = int(sb.get("uploaded", 0) or 0) + 1
                 sb["bytes"] = int(sb.get("bytes", 0) or 0) + sz
+            if filename or file_path:
+                raw_target = str(file_path or filename or "")
+                disp_name = os.path.basename(raw_target) or raw_target
+                rt = self.data.setdefault("recent_transfers", [])
+                rt.append({
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "name": disp_name,
+                    "path": raw_target,
+                    "size": sz,
+                    "destination": dest_name or "Telegram",
+                    "category": classify_file_category(disp_name),
+                })
+                if len(rt) > self.RECENT_TRANSFERS_LIMIT:
+                    del rt[:-self.RECENT_TRANSFERS_LIMIT]
             self._sync_daily_history_locked()
             self.session["uploaded"] += 1
             self.session["bytes"] += sz
@@ -2712,6 +2840,15 @@ class StatsManager:
         except OSError:
             pass
 
+    def recent_transfers_list(self, limit: int = 200) -> list[dict]:
+        """Return persisted recent completed transfers ordered newest-first."""
+        lim = max(1, int(limit or 200))
+        with self.lock:
+            rt = self.data.get("recent_transfers", [])
+            if not isinstance(rt, list):
+                return []
+            return [dict(r) for r in reversed(rt) if isinstance(r, dict)][:lim]
+
     def snapshot(self):
         with self.lock:
             return json.loads(json.dumps({"data": self.data, "session": self.session}))
@@ -2722,7 +2859,7 @@ class StatsManager:
 
 class Uploader(threading.Thread):
     def __init__(self, token, chat_id, cbs, limiter=None, cancel_event=None, history_path=HISTORY_FILE,
-                 caption_template: str = ""):
+                 caption_template: str = "", priority_mode: str = "fifo"):
         super().__init__(daemon=True)
         self.token, self.chat_id = token, chat_id
         self.on_log = cbs["log"]
@@ -2736,7 +2873,7 @@ class Uploader(threading.Thread):
         self.limiter = limiter or BandwidthLimiter()
         self.cancel_event = cancel_event or threading.Event()
         self.caption_template = str(caption_template or "")
-        self.q = queue.Queue()
+        self.q = PriorityPathQueue(mode=priority_mode)
         self.history = HistoryStore(history_path, debounce_seconds=3.0)
         self.uploaded = self.history._items  # backward-compatible attribute
         self.active = True
@@ -2749,9 +2886,16 @@ class Uploader(threading.Thread):
         except TypeError:
             self.on_item(path, destination, status, progress, retries)
 
-    def enqueue(self, path):
-        self._emit_item(path, "Telegram", "Waiting", 0.0, 0, "Queued for Telegram")
-        self.q.put(path)
+    def set_priority_mode(self, mode: str) -> str:
+        return self.q.set_mode(mode)
+
+    def promote(self, path: str) -> bool:
+        return self.q.promote(path)
+
+    def enqueue(self, path, priority: bool = False):
+        detail = "Prioritized for Telegram" if priority else "Queued for Telegram"
+        self._emit_item(path, "Telegram", "Waiting", 0.0, 0, detail)
+        self.q.put(path, priority=priority)
 
     def stop(self):
         self.active = False
@@ -3208,11 +3352,35 @@ class SpeedGraph(tk.Canvas):
         super().__init__(parent, bg=C["graph_bg"], bd=0, highlightthickness=0, **kw)
         self.C = C
         self.pts = deque([0.0] * self.N, maxlen=self.N)
+        self._hover_idx: int | None = None
         self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
 
     def push(self, v):
         self.pts.append(float(v or 0.0))
         self._draw()
+
+    def _on_motion(self, event):
+        try:
+            w = self.winfo_width()
+            if w < 10:
+                return
+            idx = max(0, min(self.N - 1, int(round((event.x / max(1, w - 1)) * (self.N - 1)))))
+            if idx != self._hover_idx:
+                self._hover_idx = idx
+                self._draw()
+        except tk.TclError:
+            pass
+
+    def _on_leave(self, _event=None):
+        if self._hover_idx is not None:
+            self._hover_idx = None
+            self._draw()
+
+    @staticmethod
+    def _fmt_rate(bps: float) -> str:
+        return f"{bps / 1024:.1f} KB/s" if bps < 1048576 else f"{bps / 1048576:.2f} MB/s"
 
     def _draw(self):
         C = self.C
@@ -3226,14 +3394,28 @@ class SpeedGraph(tk.Canvas):
         pts = list(self.pts)
         mx = max(max(pts), 1.0)
         xs = [int(w * i / (self.N - 1)) for i in range(self.N)]
-        ys = [int(h - (v / mx) * (h - 6)) for v in pts]
+        ys = [int(h - (v / mx) * (h - 8) - 2) for v in pts]
         poly = [0, h] + [x for pair in zip(xs, ys) for x in pair] + [w, h]
         self.create_polygon(poly, fill=C["graph_fi"], outline="")
         for i in range(len(xs) - 1):
             self.create_line(xs[i], ys[i], xs[i + 1], ys[i + 1], fill=C["graph_ln"], width=2, smooth=True)
         pk = max(pts)
-        lbl = f"{pk / 1024:.1f} KB/s" if pk < 1048576 else f"{pk / 1048576:.2f} MB/s"
-        self.create_text(w - 8, 6, text=f"Peak {lbl}", anchor="ne", fill=C["graph_ln"], font=("Consolas", 8, "bold"))
+        if pk > 0:
+            self.create_text(6, 6, text=self._fmt_rate(pk), anchor="nw", fill=C["sub"], font=("Consolas", 7))
+            self.create_text(6, int(h * 0.5) - 2, text=self._fmt_rate(pk * 0.5), anchor="sw", fill=C["sub"], font=("Consolas", 7))
+        self.create_text(w - 8, 6, text=f"Peak {self._fmt_rate(pk)}", anchor="ne", fill=C["graph_ln"], font=("Consolas", 8, "bold"))
+
+        if self._hover_idx is not None and 0 <= self._hover_idx < len(pts):
+            hx, hy = xs[self._hover_idx], ys[self._hover_idx]
+            val = pts[self._hover_idx]
+            self.create_line(hx, 2, hx, h - 2, fill=C["accent2"], dash=(3, 3))
+            self.create_oval(hx - 4, hy - 4, hx + 4, hy + 4, fill=C["accent"], outline=C["card"], width=1.5)
+            tip = f"{self._fmt_rate(val)}"
+            tw = max(72, len(tip) * 7 + 12)
+            px0 = max(6, min(w - tw - 6, hx - tw // 2))
+            py0 = max(4, min(h - 22, hy - 22))
+            self.create_rectangle(px0, py0, px0 + tw, py0 + 18, fill=C["card2"], outline=C["accent"], width=1)
+            self.create_text(px0 + tw / 2, py0 + 9, text=tip, fill=C["text"], font=("Consolas", 7, "bold"))
 
 
 class DailyTrendChart(tk.Canvas):
@@ -3513,6 +3695,7 @@ class App(tk.Tk):
         self.v_sched_scan_enabled = tk.BooleanVar(value=cfg.get("scheduled_scan_enabled", False))
         self.v_sched_scan_time = tk.StringVar(value=str(cfg.get("scheduled_scan_time", "21:00")))
         self.v_sched_scan_weekdays = tk.BooleanVar(value=cfg.get("scheduled_scan_weekdays_only", False))
+        self.v_queue_priority_label = tk.StringVar(value=format_queue_priority(cfg.get("queue_priority", "fifo")))
 
         # Live UI StringVars
         self.v_status = tk.StringVar(value="⏹  Stopped")
@@ -3568,7 +3751,6 @@ class App(tk.Tk):
         self.paused = False
         self._quiet_paused = False
         self._quiet_override = False
-        self._quiet_override = False
         self.limiter = BandwidthLimiter(parse_limit(self.v_bandwidth.get()))
         self.cancel_event = threading.Event()
         self.network_last = None
@@ -3611,6 +3793,7 @@ class App(tk.Tk):
         self._last_storage_dlg = None
         self._last_modified_dlg = None
         self._last_palette_dlg = None
+        self._last_report_dlg = None
         self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
@@ -3749,6 +3932,8 @@ class App(tk.Tk):
         self.bind("<Control-K>", lambda _e: self._open_command_palette() if self.cur_step == 8 else None)
         self.bind("<Control-m>", lambda _e: self._open_modified_detector() if self.cur_step == 8 else None)
         self.bind("<Control-M>", lambda _e: self._open_modified_detector() if self.cur_step == 8 else None)
+        self.bind("<Control-r>", lambda _e: self._open_backup_report() if self.cur_step == 8 else None)
+        self.bind("<Control-R>", lambda _e: self._open_backup_report() if self.cur_step == 8 else None)
         self.bind("<Control-Shift-T>", lambda _e: self._toggle_theme())
         self.bind("<Control-Shift-t>", lambda _e: self._toggle_theme())
 
@@ -4241,6 +4426,34 @@ class App(tk.Tk):
             card.pack(side="left", expand=True, fill="x", padx=3)
             tk.Label(card, textvariable=var, font=("Consolas", 12, "bold"), bg=C["tag"], fg=clr).pack(pady=(5, 0))
             tk.Label(card, text=lbl, font=("Segoe UI", 8), bg=C["tag"], fg=C["sub"]).pack(pady=(0, 5))
+
+        if self.cur_step == 8:
+            # Live destination & priority status strip in sidebar footer
+            dest_strip = tk.Frame(self.sidebar, bg=C["sidebar"])
+            dest_strip.pack(fill="x", padx=12, pady=(0, 5))
+            tg_on = self.v_telegram_enabled.get()
+            gd_on = self.v_drive_enabled.get()
+            prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
+            prio_short = {"fifo": "FIFO", "smallest": "Small 1st", "largest": "Large 1st"}.get(prio_mode, "FIFO")
+            for p_txt, p_fg, p_cmd in [
+                ("📡 TG" if tg_on else "📡 Off", C["accent"] if tg_on else C["sub"], lambda: self._switch_tab("destinations")),
+                ("☁️ Drive" if gd_on else "☁️ Off", C["accent2"] if gd_on else C["sub"], lambda: self._switch_tab("destinations")),
+                (f"📶 {prio_short}", C["purple"], self._cycle_queue_priority),
+            ]:
+                pill = tk.Label(
+                    dest_strip,
+                    text=p_txt,
+                    font=("Segoe UI", 7, "bold"),
+                    bg=C["tag"],
+                    fg=p_fg,
+                    padx=6,
+                    pady=2,
+                    cursor="hand2",
+                )
+                pill.pack(side="left", expand=True, fill="x", padx=2)
+                pill.bind("<Button-1>", lambda _e, fn=p_cmd: fn())
+                pill.bind("<Enter>", lambda _e, w=pill: w.configure(bg=self.C["hover"]))
+                pill.bind("<Leave>", lambda _e, w=pill: w.configure(bg=self.C["tag"]))
 
         is_dark = self.theme_name.get() == "dark"
         if self.cur_step == 8:
@@ -5160,8 +5373,22 @@ class App(tk.Tk):
             pady=4,
             font=("Segoe UI", 8, "bold" if sched_on else "normal"),
         )
-        sched_btn.pack(side="left")
+        sched_btn.pack(side="left", padx=(0, 4))
         self._attach_tooltip(sched_btn, "Daily scheduled auto-scan time — click to configure in Settings")
+        prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
+        prio_tag = {"fifo": "📶 FIFO", "smallest": "📶 Smallest", "largest": "📶 Largest"}.get(prio_mode, "📶 FIFO")
+        self._dash_prio_btn = self._big_btn(
+            pol_bar,
+            prio_tag,
+            self._cycle_queue_priority,
+            bg=C["tag"],
+            fg=C["purple"] if prio_mode != "fifo" else C["sub"],
+            padx=7,
+            pady=4,
+            font=("Segoe UI", 8, "bold" if prio_mode != "fifo" else "normal"),
+        )
+        self._dash_prio_btn.pack(side="left")
+        self._attach_tooltip(self._dash_prio_btn, "Click to cycle upload queue order: FIFO → Smallest First → Largest First")
 
         # Dashboard Quick Tools Strip (instant access to core analyzers & Command Palette)
         tools_bar = tk.Frame(left_col, bg=C["card"])
@@ -6008,10 +6235,16 @@ class App(tk.Tk):
         C = self.C
         outer.grid_rowconfigure(1, weight=1)
         hdr = self._page_header(outer, "Statistics", "Daily, session, 7-day trend, and file-category breakdown", row=0)
+        s_btns = tk.Frame(hdr, bg=C["bg"])
+        s_btns.grid(row=0, column=1, rowspan=2, sticky="e")
         self._big_btn(
-            hdr, "📊  Export CSV", self._export_stats_csv_ui,
+            s_btns, "📄  Audit Report", self._open_backup_report,
+            bg=C["tag"], fg=C["accent2"], hover=C["hover"], padx=14, pady=9, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        self._big_btn(
+            s_btns, "📊  Export CSV", self._export_stats_csv_ui,
             bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=9, font=("Segoe UI", 10, "bold"),
-        ).grid(row=0, column=1, rowspan=2, sticky="e")
+        ).pack(side="left")
 
         sf = ScrollableFrame(outer, bg=C["bg"])
         sf.grid(row=1, column=0, sticky="nsew")
@@ -6264,8 +6497,49 @@ class App(tk.Tk):
             font=("Segoe UI", 8, "bold"),
         ).pack(side="left")
 
+        # Recent Backed-Up Files (persisted across restarts)
+        recent_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        recent_card.grid(row=5, column=0, sticky="ew", pady=(0, 8))
+        recent_card.grid_columnconfigure(0, weight=1)
+        rc_hdr = tk.Frame(recent_card, bg=C["card"])
+        rc_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
+        tk.Label(rc_hdr, text="RECENT BACKED-UP FILES (PERSISTENT)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        self._big_btn(
+            rc_hdr,
+            "📄  Full Timeline & Report →",
+            self._open_backup_report,
+            bg=C["tag"],
+            fg=C["accent2"],
+            padx=10,
+            pady=3,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
+        recent_rows = self.stats.recent_transfers_list(8)
+        if not recent_rows:
+            tk.Label(
+                recent_card,
+                text="Completed Telegram and Google Drive uploads are remembered here across restarts.",
+                font=("Segoe UI", 9),
+                bg=C["card"],
+                fg=C["sub"],
+                anchor="w",
+            ).grid(row=1, column=0, sticky="w", padx=14, pady=(4, 14))
+        else:
+            for r_idx, rec in enumerate(recent_rows, start=1):
+                r_bg = C["card2"] if (r_idx % 2) else C["card"]
+                rf = tk.Frame(recent_card, bg=r_bg)
+                rf.grid(row=r_idx, column=0, sticky="ew", padx=14, pady=1)
+                dest = str(rec.get("destination", "Telegram"))
+                d_icon = "📡" if dest == "Telegram" else "☁️"
+                d_clr = C["accent"] if dest == "Telegram" else C["accent2"]
+                tk.Label(rf, text=f"{d_icon} {dest}", font=("Segoe UI", 8, "bold"), bg=r_bg, fg=d_clr, width=14, anchor="w", padx=6, pady=4).pack(side="left")
+                tk.Label(rf, text=str(rec.get("name", "")), font=("Segoe UI", 9, "bold"), bg=r_bg, fg=C["text"], anchor="w").pack(side="left", fill="x", expand=True)
+                tk.Label(rf, text=format_bytes(rec.get("size", 0)), font=("Consolas", 8), bg=r_bg, fg=C["sub"], padx=10).pack(side="right")
+                tk.Label(rf, text=str(rec.get("timestamp", "")), font=("Consolas", 8), bg=r_bg, fg=C["sub"], padx=6).pack(side="right")
+            tk.Frame(recent_card, bg=C["card"], height=8).grid(row=len(recent_rows) + 1, column=0)
+
         foot = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        foot.grid(row=5, column=0, sticky="ew", pady=(2, 12))
+        foot.grid(row=6, column=0, sticky="ew", pady=(2, 12))
         tk.Label(
             foot,
             text=f"Session started: {session.get('start_time', '—')}    •    Average speed: {self.v_avg_speed.get()}    •    Peak speed: {self.v_peak_speed.get()}",
@@ -6481,7 +6755,7 @@ class App(tk.Tk):
             cursor="hand2",
         ).grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
         sched_row = tk.Frame(backup, bg=C["card"])
-        sched_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        sched_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         tk.Checkbutton(
             sched_row,
             text="  🗓️  Daily scheduled auto-scan at (HH:MM):",
@@ -6509,6 +6783,14 @@ class App(tk.Tk):
             font=("Segoe UI", 9),
             cursor="hand2",
         ).pack(side="left")
+        prio_row = tk.Frame(backup, bg=C["card"])
+        prio_row.grid(row=7, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        tk.Label(prio_row, text="Upload queue order:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        prio_choices = [lbl for lbl, _ in QUEUE_PRIORITY_CHOICES]
+        prio_menu = tk.OptionMenu(prio_row, self.v_queue_priority_label, *prio_choices, command=lambda _v: self._apply_s())
+        self._style_option_menu(prio_menu)
+        prio_menu.pack(side="left", padx=(10, 8))
+        tk.Label(prio_row, text="Quick Upload & Prioritize Next always jump to the front", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
         # 6. System Options
         opts = [
@@ -6553,7 +6835,7 @@ class App(tk.Tk):
         tk.Label(sc_card, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 6))
         tk.Label(
             sc_card,
-            text="Ctrl+K  Command Palette    •    Ctrl+M  Modified Files    •    Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Theme    •    Ctrl+1–7  Pages",
+            text="Ctrl+K  Command Palette    •    Ctrl+M  Modified Files    •    Ctrl+R  Audit Report    •    Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Theme    •    Ctrl+1–7  Pages",
             font=("Consolas", 9),
             bg=C["card"],
             fg=C["text"],
@@ -6623,6 +6905,11 @@ class App(tk.Tk):
     def _apply_s(self):
         set_autostart(self.v_autostart.get(), minimized=self.v_start_minimized.get())
         self.limiter.set_limit(self._current_limit())
+        prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
+        if self.uploader and hasattr(self.uploader, "set_priority_mode"):
+            self.uploader.set_priority_mode(prio_mode)
+        if self.drive_uploader and hasattr(self.drive_uploader, "set_priority_mode"):
+            self.drive_uploader.set_priority_mode(prio_mode)
         self._save()
         self._check_quiet_hours_now()
         self._log("⚙️  Settings saved.", "sub")
@@ -6731,6 +7018,8 @@ class App(tk.Tk):
             self.v_sched_scan_time.set(str(cfg["scheduled_scan_time"]))
         if "scheduled_scan_weekdays_only" in cfg:
             self.v_sched_scan_weekdays.set(bool(cfg["scheduled_scan_weekdays_only"]))
+        if "queue_priority" in cfg:
+            self.v_queue_priority_label.set(format_queue_priority(cfg["queue_priority"]))
 
     # ── Backup engine & filtering helpers ─────────────────────────────────────
 
@@ -6790,6 +7079,33 @@ class App(tk.Tk):
                 )
         except tk.TclError:
             pass
+
+    def _cycle_queue_priority(self):
+        modes = [m for _lbl, m in QUEUE_PRIORITY_CHOICES]
+        cur = parse_queue_priority(self.v_queue_priority_label.get())
+        nxt = modes[(modes.index(cur) + 1) % len(modes)]
+        nxt_lbl = format_queue_priority(nxt)
+        self.v_queue_priority_label.set(nxt_lbl)
+        if self.uploader and hasattr(self.uploader, "set_priority_mode"):
+            self.uploader.set_priority_mode(nxt)
+        if self.drive_uploader and hasattr(self.drive_uploader, "set_priority_mode"):
+            self.drive_uploader.set_priority_mode(nxt)
+        self._save()
+        prio_tag = {"fifo": "📶 FIFO", "smallest": "📶 Smallest", "largest": "📶 Largest"}.get(nxt, "📶 FIFO")
+        btn = getattr(self, "_dash_prio_btn", None)
+        try:
+            if btn and btn.winfo_exists():
+                btn.configure(
+                    text=prio_tag,
+                    fg=self.C["purple"] if nxt != "fifo" else self.C["sub"],
+                    font=("Segoe UI", 8, "bold" if nxt != "fifo" else "normal"),
+                )
+        except tk.TclError:
+            pass
+        self._log(f"📶  Upload queue order set to {nxt_lbl}.", "accent2")
+        self._show_toast(f"Queue order: {nxt_lbl}", "info")
+        if self.cur_step == 8:
+            self._build_sidebar()
 
     def _sync_limiter_pause(self):
         effective = bool(self.paused or self._quiet_paused)
@@ -6980,7 +7296,7 @@ class App(tk.Tk):
             self.v_eta.set(estimate_eta(rem, self._last_bps))
         elif status == "Completed":
             if old.get("status") != "Completed":
-                self.stats.record_upload(item["size"], filename=path, destination=destination)
+                self.stats.record_upload(item["size"], filename=path, destination=destination, file_path=path)
             if self.v_current.get() == os.path.basename(path):
                 self._update_progress_bars(1.0)
                 self.v_eta.set("")
@@ -7110,6 +7426,7 @@ class App(tk.Tk):
             bd=0,
         )
         menu.add_command(label="📂  Open Containing Folder", command=self._open_selected_queue_folder)
+        menu.add_command(label="⚡  Prioritize Next", command=self._prioritize_selected)
         menu.add_command(label="🔄  Retry Selected Failed", command=self._retry_selected)
         menu.add_command(label="🔁  Forget & Re-Upload", command=self._forget_and_reupload_selected)
         menu.add_command(label="📋  Copy File Path", command=self._copy_selected_queue_path)
@@ -7131,6 +7448,28 @@ class App(tk.Tk):
         folder = item.get("source") or str(Path(item.get("path", "")).parent)
         if not open_in_explorer(folder):
             messagebox.showwarning("Folder not found", f"Could not open:\n{folder}")
+
+    def _prioritize_selected(self):
+        tree = getattr(self, "queue_tree", None)
+        if not tree or not tree.selection():
+            return
+        promoted = 0
+        for key in tree.selection():
+            item = self.queue_items.get(key)
+            if not item or item.get("status") not in {"Waiting", "Paused", "Retrying"}:
+                continue
+            path = item.get("path", "")
+            dest = item.get("destination", "Telegram")
+            sink = self.uploader if dest == "Telegram" else self.drive_uploader
+            if sink and hasattr(sink, "promote") and sink.promote(path):
+                item["detail"] = f"Prioritized next ({dest})"
+                promoted += 1
+        if promoted:
+            self._repopulate_queue()
+            self._log(f"⚡  Prioritized {promoted} queued item(s) to upload next.", "accent")
+            self._show_toast(f"Prioritized {promoted} item(s) next", "done")
+        else:
+            self._show_toast("Select Waiting/Paused items to prioritize", "info")
 
     def _copy_selected_queue_path(self):
         tree = getattr(self, "queue_tree", None)
@@ -7256,7 +7595,7 @@ class App(tk.Tk):
                     self.cancelled_paths.discard(path)
                     sink = self.uploader if dest == "Telegram" else self.drive_uploader
                     if sink:
-                        sink.enqueue(path)
+                        sink.enqueue(path, priority=True)
                         requeued += 1
                 if requeued:
                     self._log(f"🔁  Forgot history and re-queued {requeued} item(s).", "accent2")
@@ -8824,6 +9163,176 @@ class App(tk.Tk):
         self._last_modified_dlg = dlg
         _run_scan()
 
+    def _open_backup_report(self):
+        """Open the Persistent Recent Transfers & Backup Audit Report dialog (Ctrl+R)."""
+        prev = getattr(self, "_last_report_dlg", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Backup Audit Report & Recent Transfers")
+        dlg.geometry("920x610")
+        dlg.minsize(780, 480)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+
+        snap = self.stats.snapshot()
+        q_sum = summarize_queue_items(self.queue_items)
+        report = generate_backup_audit_report(
+            snap,
+            self.watch_folders,
+            folder_coverage=self.folder_coverage,
+            folder_destinations=self.folder_destinations,
+            tg_enabled=self.v_telegram_enabled.get(),
+            drive_enabled=self.v_drive_enabled.get(),
+            queue_summary=q_sum,
+            health=self.v_health.get(),
+            version=VERSION,
+        )
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 8))
+        tk.Label(hdr, text="📄  Backup Audit Report & Recent Transfers", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
+        tk.Label(hdr, text=f"Generated {report['generated_at']}  •  PC {report['machine_id']}", font=("Consolas", 8), bg=C["bg"], fg=C["sub"]).pack(side="right")
+
+        kpi_row = tk.Frame(dlg, bg=C["bg"])
+        kpi_row.pack(fill="x", padx=20, pady=(0, 10))
+        kpi_row.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        s = report["summary"]
+        for col, (k_lbl, k_val, k_clr) in enumerate([
+            ("ALL-TIME UPLOADED", f"{s['all_time_uploaded']:,}", C["done"]),
+            ("TOTAL DATA", format_bytes(s["all_time_bytes"]), C["accent"]),
+            ("SUCCESS RATE", f"{s['success_rate_pct']:.1f}%", C["done"] if s["success_rate_pct"] >= 95 else C["warn"]),
+            ("RECENT LOGGED", f"{len(report['recent_transfers']):,}", C["accent2"]),
+        ]):
+            card = tk.Frame(kpi_row, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0))
+            tk.Label(card, text=k_val, font=("Consolas", 14, "bold"), bg=C["card"], fg=k_clr).pack(pady=(8, 2))
+            tk.Label(card, text=k_lbl, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"]).pack(pady=(0, 8))
+
+        fbar = tk.Frame(dlg, bg=C["bg"])
+        fbar.pack(fill="x", padx=20, pady=(0, 8))
+        tk.Label(fbar, text="Filter:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
+        search_var = tk.StringVar()
+        s_box, _s_entry = self._make_search_box(fbar, search_var, width=28)
+        s_box.pack(side="left", padx=(0, 8))
+        dest_var = tk.StringVar(value="All")
+        dest_menu = tk.OptionMenu(fbar, dest_var, "All", "Telegram", "Google Drive")
+        self._style_option_menu(dest_menu)
+        dest_menu.pack(side="left")
+        shown_var = tk.StringVar(value="")
+        tk.Label(fbar, textvariable=shown_var, font=("Consolas", 8), bg=C["bg"], fg=C["sub"]).pack(side="right")
+
+        tf = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tf.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        tf.grid_rowconfigure(0, weight=1)
+        tf.grid_columnconfigure(0, weight=1)
+        cols = ("time", "file", "size", "dest", "category", "path")
+        tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse")
+        for col, title, w in [
+            ("time", "Timestamp", 136),
+            ("file", "File", 190),
+            ("size", "Size", 84),
+            ("dest", "Destination", 104),
+            ("category", "Category", 118),
+            ("path", "Path", 230),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=w, anchor="w")
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=sb.set)
+        tree.tag_configure("odd", background=C["odd_row"])
+        tree.tag_configure("even", background=C["bg"])
+
+        rec_state = {"items": list(report["recent_transfers"]), "visible": []}
+
+        def _populate(*_a):
+            try:
+                if not tree.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            tree.delete(*tree.get_children())
+            visible = filter_recent_transfers(rec_state["items"], search_var.get(), dest_var.get())
+            rec_state["visible"] = visible
+            shown_var.set(f"Showing {len(visible):,} / {len(rec_state['items']):,}")
+            for idx, r in enumerate(visible):
+                tag = "odd" if (idx % 2) else "even"
+                tree.insert("", "end", iid=str(idx), values=(
+                    r.get("timestamp", ""),
+                    r.get("name", ""),
+                    format_bytes(r.get("size", 0)),
+                    r.get("destination", ""),
+                    r.get("category", ""),
+                    r.get("path", ""),
+                ), tags=(tag,))
+
+        def _open_sel():
+            sel = tree.selection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            if 0 <= idx < len(rec_state["visible"]):
+                p = rec_state["visible"][idx].get("path", "")
+                folder = str(Path(p).parent) if p else ""
+                if not folder or not open_in_explorer(folder):
+                    messagebox.showwarning("Folder not found", f"Could not open:\n{folder or p}", parent=dlg)
+
+        def _export_report(kind: str):
+            ext = ".html" if kind == "html" else ".md"
+            ft = [("HTML Report", "*.html")] if kind == "html" else [("Markdown Report", "*.md")]
+            out_path = filedialog.asksaveasfilename(
+                parent=dlg,
+                title=f"Export Backup Audit Report ({kind.upper()})",
+                defaultextension=ext,
+                initialfile=f"telegrambackup_report_{date.today().isoformat()}{ext}",
+                filetypes=ft + [("All files", "*.*")],
+            )
+            if not out_path:
+                return
+
+            def _write_worker():
+                try:
+                    if kind == "html":
+                        rows = export_backup_report_html(report, out_path)
+                    else:
+                        rows = export_backup_report_md(report, out_path)
+                    self._post_ui(
+                        lambda: (
+                            self._log(f"📄  Exported {kind.upper()} audit report ({rows:,} transfers) to {os.path.basename(out_path)}", "done"),
+                            self._show_toast(f"{kind.upper()} audit report exported", "done"),
+                        )
+                    )
+                except OSError as exc:
+                    self._post_ui(lambda e=str(exc): messagebox.showerror("Export failed", e, parent=dlg))
+
+            threading.Thread(target=_write_worker, daemon=True).start()
+
+        search_var.trace_add("write", _populate)
+        dest_var.trace_add("write", _populate)
+        tree.bind("<Double-1>", lambda _e: _open_sel())
+
+        btn_row = tk.Frame(dlg, bg=C["bg"])
+        btn_row.pack(fill="x", padx=20, pady=(0, 16))
+        self._big_btn(btn_row, "🌐  Export HTML Report", lambda: _export_report("html"), bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(btn_row, "📝  Export Markdown", lambda: _export_report("md"), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
+        self._big_btn(btn_row, "📂  Open Folder", _open_sel, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left")
+        self._big_btn(btn_row, "Close", dlg.destroy, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        dlg._report_data = report
+        dlg._report_tree = tree
+        dlg._report_search_var = search_var
+        dlg._report_dest_var = dest_var
+        dlg._report_populate = _populate
+        self._last_report_dlg = dlg
+        _populate()
+
     def _get_command_palette_entries(self) -> list[dict]:
         """Return structured actions for the Ctrl+K Quick Command Palette."""
         theme_target = "Light" if self.theme_name.get() == "dark" else "Dark"
@@ -8840,6 +9349,8 @@ class App(tk.Tk):
             {"title": "Quick Upload File…", "category": "Engine", "keywords": "send file upload manual", "shortcut": "Ctrl+U", "cmd": self._quick_upload_file},
             {"title": "Upload Existing / Scan Now", "category": "Engine", "keywords": "scan upload all folders", "shortcut": "", "cmd": self._upload_all},
             {"title": "Cycle Upload Speed Limit", "category": "Engine", "keywords": "bandwidth throttle mbps kbps", "shortcut": "", "cmd": self._cycle_quick_speed},
+            {"title": "Cycle Upload Queue Priority", "category": "Engine", "keywords": "priority order fifo smallest largest", "shortcut": "", "cmd": self._cycle_queue_priority},
+            {"title": "Backup Audit Report & Recent Transfers", "category": "Tools", "keywords": "report html markdown timeline history", "shortcut": "Ctrl+R", "cmd": self._open_backup_report},
             {"title": "Storage Footprint & Large-File Analyzer", "category": "Tools", "keywords": "disk size category 50mb", "shortcut": "", "cmd": self._open_storage_analyzer},
             {"title": "Detect Modified Since Backup", "category": "Tools", "keywords": "changed edited drift reupload hash", "shortcut": "Ctrl+M", "cmd": self._open_modified_detector},
             {"title": "Pending Files Explorer", "category": "Tools", "keywords": "unbacked queue missing", "shortcut": "", "cmd": self._open_pending_explorer},
@@ -9008,6 +9519,7 @@ class App(tk.Tk):
             return
 
         sinks = []
+        prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
         if self.v_telegram_enabled.get():
             token = self.v_token.get().strip()
             chat = self.v_chat.get().strip()
@@ -9029,6 +9541,7 @@ class App(tk.Tk):
                 self.limiter,
                 self.cancel_event,
                 caption_template=raw_tpl,
+                priority_mode=prio_mode,
             )
             self.uploader.MAX_RETRIES = safe_int(self.v_retry_count.get(), 5, 1)
             self.uploader.DELAY = safe_float(self.v_retry_delay.get(), 1.5, 0.0)
@@ -9056,6 +9569,7 @@ class App(tk.Tk):
                     drive_cbs,
                     self.limiter,
                     self.cancel_event,
+                    priority_mode=prio_mode,
                 )
                 self.drive_uploader.max_retries = safe_int(self.v_retry_count.get(), 4, 1)
                 self.drive_uploader.start()
@@ -9213,7 +9727,10 @@ class App(tk.Tk):
             if os.path.isfile(p):
                 self.cancelled_paths.discard(p)
                 for sink in self._sinks_for_path(p):
-                    sink.enqueue(p)
+                    try:
+                        sink.enqueue(p, priority=True)
+                    except TypeError:
+                        sink.enqueue(p)
                 queued += 1
         self._log(f"⚡  Quick Upload queued {queued} file(s) to {len(self.sinks)} destination(s).", "accent")
 
@@ -9860,6 +10377,7 @@ class App(tk.Tk):
             "scheduled_scan_enabled": self.v_sched_scan_enabled.get(),
             "scheduled_scan_time": self.v_sched_scan_time.get().strip() or "21:00",
             "scheduled_scan_weekdays_only": self.v_sched_scan_weekdays.get(),
+            "queue_priority": parse_queue_priority(self.v_queue_priority_label.get()),
         }
 
     def _save(self):

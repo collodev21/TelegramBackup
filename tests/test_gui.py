@@ -230,6 +230,18 @@ def _exercise_dashboard():
         app.update_idletasks()
         assert len(app.queue_tree.get_children()) == 3
         assert not app._queue_empty_overlay.place_info()
+        # Exercise Prioritize Next action on a Waiting queue item
+        app._queue_item_ui("C:/tmp/wait.txt", "Telegram", "Waiting", 0.0, 0, "Queued for Telegram")
+        app.update_idletasks()
+        promoted_paths = []
+        app.uploader = type("MockSink", (), {"promote": lambda _self, p: (promoted_paths.append(p) or True)})()
+        app.queue_tree.selection_set("Telegram::C:/tmp/wait.txt")
+        app._prioritize_selected()
+        assert "C:/tmp/wait.txt" in promoted_paths
+        app.uploader = None
+        app.queue_items.pop("Telegram::C:/tmp/wait.txt", None)
+        app._repopulate_queue()
+        app.update_idletasks()
         # Config round-trip & backward compatibility check
         exported = app._collect_config_dict()
         assert "custom_extensions" in exported
@@ -238,8 +250,10 @@ def _exercise_dashboard():
         assert "scheduled_scan_enabled" in exported
         assert "scheduled_scan_time" in exported
         assert "scheduled_scan_weekdays_only" in exported
+        assert "queue_priority" in exported
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
         assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Backup Audit Report & Recent Transfers" for e in app._get_command_palette_entries())
         # Exercise Command Palette (Ctrl+K) live filter & execution
         app._open_command_palette()
         app.update_idletasks()
@@ -280,6 +294,34 @@ def _exercise_dashboard():
         app._switch_tab("main")
         app.update_idletasks()
         assert hasattr(app, "_dash_health_pill") and app._dash_health_pill.winfo_exists()
+        assert hasattr(app, "_dash_prio_btn") and app._dash_prio_btn.winfo_exists()
+        app._cycle_queue_priority()
+        assert app.v_queue_priority_label.get() == "Smallest Files First"
+        app._cycle_queue_priority()
+        assert app.v_queue_priority_label.get() == "Largest Files First"
+        app._cycle_queue_priority()
+        assert app.v_queue_priority_label.get() == "FIFO (Detection Order)"
+        app.graph.push(2048.0)
+        app.graph._on_motion(type("E", (), {"x": 20})())
+        app.graph._on_leave()
+        # Exercise Persistent Recent Transfers & Backup Audit Report dialog (Ctrl+R)
+        app.stats.record_upload(1024, filename="report_sample.pdf", destination="Telegram", file_path="C:/tmp/report_sample.pdf")
+        app._switch_tab("stats")
+        app.update_idletasks()
+        app._open_backup_report()
+        app.update_idletasks()
+        rdlg = getattr(app, "_last_report_dlg", None)
+        assert rdlg is not None and rdlg.winfo_exists()
+        assert len(rdlg._report_tree.get_children()) >= 1
+        rdlg._report_search_var.set("report_sample")
+        app.update_idletasks()
+        assert len(rdlg._report_tree.get_children()) >= 1
+        rdlg._report_dest_var.set("Google Drive")
+        app.update_idletasks()
+        assert len(rdlg._report_tree.get_children()) == 0
+        rdlg.destroy()
+        app._switch_tab("main")
+        app.update_idletasks()
         app.running = True
         app._quiet_paused = True
         app._refresh_status_colors()

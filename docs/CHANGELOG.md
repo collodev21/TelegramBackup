@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.11] — 2026-12-25
+
+### Added
+- **Smart Upload Queue Priority (`PriorityPathQueue`, `queue_priority`, `format_queue_priority`, `parse_queue_priority`)**: Choose **FIFO (Detection Order)**, **Smallest Files First**, or **Largest Files First** across both Telegram (`Uploader`) and Google Drive (`DriveUploader`) in **Settings → Reliability** or the Dashboard Policy Strip, with automatic priority boost for **Quick Upload** and a right-click **⚡ Prioritize Next** action in **Activity & Queue**.
+- **Persistent Recent Transfers & Backup Audit Report (`StatsManager.recent_transfers_list`, `filter_recent_transfers`, `generate_backup_audit_report`, `export_backup_report_html`, `export_backup_report_md`, `_open_backup_report`)**: Persist the latest 200 completed transfers in `.tgbackup_v4_stats.json` (100% backward compatible with legacy stats files), inspect them across restarts in **Statistics** or via `Ctrl+R`, and export secret-free HTML or Markdown audit reports off the Tk main thread.
+
+### UI Polish
+- **Interactive `SpeedGraph` Hover Crosshair & Y-Axis Scale**: Hovering over the Dashboard Upload Speed chart displays a vertical hairline, sample highlight dot, and floating speed readout pill alongside subtle scale labels across both Dark and Light themes.
+- **Sidebar Destination & Queue-Order Status Strip**: Added live clickable `📡 TG`, `☁️ Drive`, and `📶 Priority` status pills in the sidebar footer, plus **Statistics → Recent Backed-Up Files** card and `Ctrl+R` Command Palette integration.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.10] — 2026-12-24
 
 ### Added

@@ -20,7 +20,7 @@ import threading
 import time
 from pathlib import Path
 
-from bandwidth import BandwidthLimiter
+from bandwidth import BandwidthLimiter, PriorityPathQueue
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 DRIVE_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".tgbackup_v3_drive_token.json")
@@ -217,7 +217,7 @@ class DriveUploader(threading.Thread):
     HISTORY_DEBOUNCE_SECONDS = 3.0
 
     def __init__(self, client, folder_id, callbacks, limiter=None, cancel_event=None,
-                 history_path=DRIVE_HISTORY_FILE):
+                 history_path=DRIVE_HISTORY_FILE, priority_mode="fifo"):
         super().__init__(daemon=True)
         self.client = client
         self.folder_id = (folder_id or "").strip()
@@ -231,7 +231,7 @@ class DriveUploader(threading.Thread):
         self.is_online = callbacks.get("is_online", lambda: True)
         self.limiter = limiter or BandwidthLimiter()
         self.cancel_event = cancel_event or threading.Event()
-        self.queue = queue.Queue()
+        self.queue = PriorityPathQueue(mode=priority_mode)
         self.history_path = history_path
         self.uploaded = _load_history(self.history_path)
         self._history_lock = threading.Lock()
@@ -246,9 +246,16 @@ class DriveUploader(threading.Thread):
         except TypeError:
             self.on_item(path, destination, status, progress, retries)
 
-    def enqueue(self, path):
-        self._emit_item(path, "Google Drive", "Waiting", 0.0, 0, "Queued for Google Drive")
-        self.queue.put(path)
+    def set_priority_mode(self, mode: str) -> str:
+        return self.queue.set_mode(mode)
+
+    def promote(self, path: str) -> bool:
+        return self.queue.promote(path)
+
+    def enqueue(self, path, priority: bool = False):
+        detail = "Prioritized for Google Drive" if priority else "Queued for Google Drive"
+        self._emit_item(path, "Google Drive", "Waiting", 0.0, 0, detail)
+        self.queue.put(path, priority=priority)
 
     def _flush_history(self, force=False):
         with self._history_lock:
