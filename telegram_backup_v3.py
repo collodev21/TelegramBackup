@@ -1,27 +1,28 @@
 """
-TelegramBackup v5.11
+TelegramBackup v5.12
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.11
+Version : 5.12
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.11 Highlights:
-  - Smart Upload Queue Priority (PriorityPathQueue, queue_priority): choose
-    FIFO (Detection Order), Smallest Files First, or Largest Files First in
-    Settings / Dashboard Policy Strip, plus automatic priority boost for Quick
-    Upload and right-click "Prioritize Next" in Activity & Queue.
-  - Persistent Recent Transfers & Backup Audit Report (recent_transfers,
-    generate_backup_audit_report, export_backup_report_html,
-    export_backup_report_md, _open_backup_report): persist the latest 200
-    completed transfers across restarts inside .tgbackup_v4_stats.json, inspect
-    them in Statistics or via Ctrl+R, and export self-contained HTML or Markdown
-    backup audit reports off the Tk main thread.
-  - Interactive SpeedGraph Hover Inspection & Live Sidebar Destination/Priority
-    Status Pills across Dark and Light themes.
+v5.12 Highlights:
+  - Daily Upload Data Quota Guard (daily_quota_mb, parse_data_quota,
+    format_data_quota, evaluate_daily_quota): configure a daily transfer budget
+    (250 MB – 10 GB or custom MB/GB) in Settings or the Dashboard Policy Grid;
+    automatically pauses uploads once reached until midnight with one-click
+    "Override Today", live Dashboard/Statistics quota capsule meters, and Health
+    Diagnostics / Audit Report integration.
+  - Filtered Folder Archive & Upload (create_folder_archive,
+    cleanup_stale_archives, _zip_and_upload_folder): compress any folder off the
+    Tk main thread into a clean ZIP respecting active FileFilter pruning and
+    Smart Ignore, enqueue at urgent priority, and auto-clean staged archives.
+  - Modern UI Upgrades: dynamic Hero top accent bar, symmetrical 3x2 Dashboard
+    Policy Grid, live SpeedGraph terminal indicator, and interactive F1 Keyboard
+    Shortcuts modal across Dark and Light themes.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -41,10 +42,12 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import webbrowser
+import zipfile
 import tkinter as tk
 from collections import deque
 from datetime import date, datetime, timedelta
@@ -98,7 +101,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.11"
+VERSION      = "v5.12"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -125,6 +128,8 @@ IGNORE_PRESETS = {
 }
 
 QUICK_SPEED_PRESETS = ["Unlimited", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s"]
+DAILY_QUOTA_PRESETS = [0, 250, 500, 1024, 2048, 5120, 10240]
+DAILY_QUOTA_CHOICES = ["Off", "250 MB", "500 MB", "1 GB", "2 GB", "5 GB", "10 GB"]
 FOLDER_DEST_MODES = ("both", "telegram", "drive")
 FOLDER_DEST_LABELS = {
     "both": "TG + Drive",
@@ -1567,6 +1572,9 @@ def evaluate_backup_readiness(
     drive_live_note: str = "",
     missing_history_count: int | None = None,
     writable_paths: list[str] | None = None,
+    daily_quota_mb: int = 0,
+    today_bytes: int = 0,
+    quota_overridden_date: str | None = None,
 ) -> dict:
     """Evaluate overall backup readiness and produce actionable diagnostic checks."""
     folders = list(watch_folders or [])
@@ -1763,6 +1771,43 @@ def evaluate_backup_readiness(
             "detail": "Config, history, and stats stores are healthy and writable.",
             "action": "",
         })
+
+    # 6. Daily Upload Quota (optional check when enabled)
+    q_info = evaluate_daily_quota(today_bytes, daily_quota_mb, overridden_date=quota_overridden_date)
+    if q_info["enabled"]:
+        if q_info["paused"]:
+            checks.append({
+                "id": "daily_quota",
+                "title": "Daily Upload Quota",
+                "status": "warn",
+                "detail": (
+                    f"Daily quota reached ({format_bytes(q_info['used_bytes'])} / "
+                    f"{format_data_quota(q_info['quota_mb'])}) — uploads paused until midnight."
+                ),
+                "action": "override_quota",
+            })
+        elif q_info["overridden"]:
+            checks.append({
+                "id": "daily_quota",
+                "title": "Daily Upload Quota",
+                "status": "ok",
+                "detail": (
+                    f"Overridden for today ({format_bytes(q_info['used_bytes'])} used vs "
+                    f"{format_data_quota(q_info['quota_mb'])} limit)."
+                ),
+                "action": "",
+            })
+        else:
+            checks.append({
+                "id": "daily_quota",
+                "title": "Daily Upload Quota",
+                "status": "ok",
+                "detail": (
+                    f"{format_bytes(q_info['used_bytes'])} of {format_data_quota(q_info['quota_mb'])} "
+                    f"used today ({q_info['pct'] * 100:.0f}%)."
+                ),
+                "action": "",
+            })
 
     passed = sum(1 for c in checks if c["status"] == "ok")
     warnings = sum(1 for c in checks if c["status"] == "warn")
@@ -2313,6 +2358,7 @@ def generate_backup_audit_report(
     health: str = "Healthy",
     version: str = VERSION,
     machine_id: str | None = None,
+    daily_quota_mb: int = 0,
 ) -> dict:
     """Build a secret-free structured audit report summarizing backup status, coverage, and transfers."""
     snap = stats_snapshot if isinstance(stats_snapshot, dict) else {}
@@ -2390,6 +2436,7 @@ def generate_backup_audit_report(
             "queue_pending": int(q_sum.get("pending", 0) or 0),
             "queue_errors": int(q_sum.get("errors", 0) or 0),
             "watched_folders": len(folders_out),
+            "daily_quota_mb": parse_data_quota(daily_quota_mb),
         },
         "folders": folders_out,
         "by_destination": by_dest,
@@ -2556,6 +2603,192 @@ def parse_limit(value):
         return max(0, int(float(text))) * 1024
     except (TypeError, ValueError):
         return 0
+
+
+def parse_data_quota(value) -> int:
+    """Parse a daily data quota specification into integer megabytes (0 = Off)."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(round(value)))
+    text = str(value or "").strip().lower()
+    if not text or text in {"off", "unlimited", "none", "0", "0 mb", "0 gb"}:
+        return 0
+    try:
+        if text.endswith("tb"):
+            return max(0, int(round(float(text[:-2].strip()) * 1024 * 1024)))
+        if text.endswith("gb"):
+            return max(0, int(round(float(text[:-2].strip()) * 1024)))
+        if text.endswith("mb"):
+            return max(0, int(round(float(text[:-2].strip()))))
+        if text.endswith("kb"):
+            return max(0, int(round(float(text[:-2].strip()) / 1024.0)))
+        return max(0, int(round(float(text))))
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_data_quota(quota_mb: int | str | None) -> str:
+    """Format a daily upload quota (MB) for display."""
+    mb = parse_data_quota(quota_mb)
+    if mb <= 0:
+        return "Off"
+    if mb >= 1024:
+        gb = mb / 1024.0
+        if abs(gb - round(gb)) < 1e-6:
+            return f"{int(round(gb))} GB"
+        return f"{gb:.1f} GB"
+    return f"{mb} MB"
+
+
+def evaluate_daily_quota(
+    today_bytes: int,
+    quota_mb: int | str | None,
+    overridden_date: str | None = None,
+    today: date | None = None,
+) -> dict:
+    """Evaluate daily upload quota consumption, remaining allowance, and pause state."""
+    mb = parse_data_quota(quota_mb)
+    used = max(0, int(today_bytes or 0))
+    quota_bytes = mb * 1024 * 1024
+    today_iso = (today or date.today()).isoformat()
+    overridden = bool(overridden_date and str(overridden_date) == today_iso)
+    if mb <= 0 or quota_bytes <= 0:
+        return {
+            "enabled": False,
+            "quota_mb": 0,
+            "quota_bytes": 0,
+            "used_bytes": used,
+            "remaining_bytes": 0,
+            "pct": 0.0,
+            "reached": False,
+            "overridden": False,
+            "paused": False,
+        }
+    reached = used >= quota_bytes
+    pct = min(1.0, used / max(1, quota_bytes))
+    return {
+        "enabled": True,
+        "quota_mb": mb,
+        "quota_bytes": quota_bytes,
+        "used_bytes": used,
+        "remaining_bytes": max(0, quota_bytes - used),
+        "pct": pct,
+        "reached": reached,
+        "overridden": overridden,
+        "paused": bool(reached and not overridden),
+    }
+
+
+def create_folder_archive(
+    folder: str,
+    output_zip: str,
+    file_filter: FileFilter | None = None,
+    recursive: bool = True,
+    stop_event: threading.Event | None = None,
+) -> dict:
+    """Pack eligible files from ``folder`` into ``output_zip`` respecting ``file_filter`` pruning."""
+    src_root = os.path.abspath(folder or "")
+    out_abs = os.path.abspath(output_zip or "")
+    if not src_root or not os.path.isdir(src_root):
+        raise FileNotFoundError(f"Folder not found: {folder}")
+
+    ff = file_filter or FileFilter(exts=[], smart_ignore=True)
+    skip_dir = lambda d: not ff.should_descend(d)
+    root_name = os.path.basename(src_root.rstrip("\\/")) or "backup"
+
+    parent = os.path.dirname(out_abs)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_zip = f"{out_abs}.tmp.{os.getpid()}.{threading.get_ident()}"
+
+    files_added = 0
+    filtered_files = 0
+    raw_bytes = 0
+    cancelled = False
+
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for fpath in iter_files_scandir(src_root, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
+                if stop_event and stop_event.is_set():
+                    cancelled = True
+                    break
+                if os.path.abspath(fpath) == out_abs or os.path.abspath(fpath) == tmp_zip:
+                    continue
+                ok, _reason = ff.should_include_file(fpath)
+                if not ok:
+                    filtered_files += 1
+                    continue
+                try:
+                    sz = os.path.getsize(fpath)
+                except OSError:
+                    continue
+                rel = os.path.relpath(fpath, src_root)
+                arcname = os.path.join(root_name, rel).replace("\\", "/")
+                try:
+                    zf.write(fpath, arcname=arcname)
+                    files_added += 1
+                    raw_bytes += sz
+                except OSError:
+                    continue
+
+        if cancelled or files_added == 0:
+            try:
+                if os.path.exists(tmp_zip):
+                    os.unlink(tmp_zip)
+            except OSError:
+                pass
+            return {
+                "zip_path": "",
+                "folder": src_root,
+                "files_added": 0 if cancelled else files_added,
+                "filtered_files": filtered_files,
+                "raw_bytes": raw_bytes,
+                "zip_bytes": 0,
+                "oversized_tg": False,
+                "cancelled": cancelled,
+            }
+
+        os.replace(tmp_zip, out_abs)
+        zip_bytes = os.path.getsize(out_abs)
+        return {
+            "zip_path": out_abs,
+            "folder": src_root,
+            "files_added": files_added,
+            "filtered_files": filtered_files,
+            "raw_bytes": raw_bytes,
+            "zip_bytes": zip_bytes,
+            "oversized_tg": zip_bytes > MAX_SIZE,
+            "cancelled": False,
+        }
+    finally:
+        if os.path.exists(tmp_zip):
+            try:
+                os.unlink(tmp_zip)
+            except OSError:
+                pass
+
+
+def cleanup_stale_archives(staging_dir: str, max_age_hours: float = 24.0) -> int:
+    """Remove leftover staged backup ZIP files older than ``max_age_hours``."""
+    if not staging_dir or not os.path.isdir(staging_dir):
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    removed = 0
+    try:
+        with os.scandir(staging_dir) as it:
+            for entry in it:
+                if not entry.is_file() or not entry.name.lower().endswith(".zip"):
+                    continue
+                try:
+                    if entry.stat().st_mtime <= cutoff:
+                        os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return removed
 
 
 def safe_int(value, default, minimum=None):
@@ -3399,6 +3632,10 @@ class SpeedGraph(tk.Canvas):
         self.create_polygon(poly, fill=C["graph_fi"], outline="")
         for i in range(len(xs) - 1):
             self.create_line(xs[i], ys[i], xs[i + 1], ys[i + 1], fill=C["graph_ln"], width=2, smooth=True)
+        if pts and pts[-1] > 0:
+            lx, ly = xs[-1], ys[-1]
+            self.create_oval(lx - 5, ly - 5, lx + 5, ly + 5, fill=C["graph_fi"], outline="")
+            self.create_oval(lx - 3, ly - 3, lx + 3, ly + 3, fill=C["accent"], outline=C["card"], width=1)
         pk = max(pts)
         if pk > 0:
             self.create_text(6, 6, text=self._fmt_rate(pk), anchor="nw", fill=C["sub"], font=("Consolas", 7))
@@ -3674,6 +3911,12 @@ class App(tk.Tk):
         self.v_bandwidth = tk.StringVar(value=str(cfg.get("bandwidth_limit", 0)))
         self.v_limit_label = tk.StringVar(value=format_limit(parse_limit(cfg.get("bandwidth_limit", 0))))
         self.v_custom_bandwidth = tk.StringVar(value=str(cfg.get("custom_bandwidth", "")))
+        init_quota_mb = parse_data_quota(cfg.get("daily_quota_mb", 0))
+        self.v_daily_quota_mb = tk.StringVar(value=str(init_quota_mb))
+        self.v_daily_quota_label = tk.StringVar(value=format_data_quota(init_quota_mb))
+        self.v_custom_quota = tk.StringVar(
+            value=(format_data_quota(init_quota_mb) if init_quota_mb and init_quota_mb not in DAILY_QUOTA_PRESETS else "")
+        )
         self.v_pause_offline = tk.BooleanVar(value=cfg.get("pause_when_offline", True))
         self.v_network_interval = tk.StringVar(value=str(cfg.get("network_check_interval", 30)))
         self.v_queue_warning = tk.StringVar(value=str(cfg.get("queue_warning", 2500)))
@@ -3751,6 +3994,10 @@ class App(tk.Tk):
         self.paused = False
         self._quiet_paused = False
         self._quiet_override = False
+        self._quota_paused = False
+        self._quota_override_date = None
+        self._staged_archives: dict[str, set[str]] = {}
+        self._archive_staging_dir = os.path.join(tempfile.gettempdir(), "TelegramBackup_Archives")
         self.limiter = BandwidthLimiter(parse_limit(self.v_bandwidth.get()))
         self.cancel_event = threading.Event()
         self.network_last = None
@@ -3794,6 +4041,7 @@ class App(tk.Tk):
         self._last_modified_dlg = None
         self._last_palette_dlg = None
         self._last_report_dlg = None
+        self._last_shortcuts_dlg = None
         self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
@@ -3817,6 +4065,11 @@ class App(tk.Tk):
             if self.v_start_minimized.get() or self._start_minimized_arg:
                 self.after(150, self._apply_start_minimized)
         self._refresh_fc()
+        threading.Thread(
+            target=cleanup_stale_archives,
+            args=(self._archive_staging_dir, 24.0),
+            daemon=True,
+        ).start()
         self.after(100, self._poll_ui_events)
         self.after(5000, self._quiet_hours_tick)
         self.after(30000, self._auto_rescan_tick)
@@ -3934,6 +4187,9 @@ class App(tk.Tk):
         self.bind("<Control-M>", lambda _e: self._open_modified_detector() if self.cur_step == 8 else None)
         self.bind("<Control-r>", lambda _e: self._open_backup_report() if self.cur_step == 8 else None)
         self.bind("<Control-R>", lambda _e: self._open_backup_report() if self.cur_step == 8 else None)
+        self.bind("<Control-Shift-Z>", lambda _e: self._zip_and_upload_folder() if self.cur_step == 8 else None)
+        self.bind("<Control-Shift-z>", lambda _e: self._zip_and_upload_folder() if self.cur_step == 8 else None)
+        self.bind("<F1>", lambda _e: self._open_shortcuts_modal() if self.cur_step == 8 else None)
         self.bind("<Control-Shift-T>", lambda _e: self._toggle_theme())
         self.bind("<Control-Shift-t>", lambda _e: self._toggle_theme())
 
@@ -3988,6 +4244,14 @@ class App(tk.Tk):
             accent_c = C["purple"]
             btn_txt = "Override Now"
             btn_cmd = self._override_quiet_hours
+        elif self.running and self._quota_paused:
+            snap = self.stats.snapshot()
+            used_b = int(snap.get("data", {}).get("today", {}).get("bytes", 0) or 0)
+            q_mb = self._current_quota_mb()
+            msg = f"📊  Daily upload quota reached ({format_bytes(used_b)} / {format_data_quota(q_mb)}) — paused until midnight"
+            accent_c = C["purple"]
+            btn_txt = "Override Today"
+            btn_cmd = self._override_daily_quota
         elif self.running and self.v_health.get() == "Offline":
             msg = "📡  Internet connection unavailable — waiting to resume automatically"
             accent_c = C["err"]
@@ -4002,7 +4266,7 @@ class App(tk.Tk):
             bar.grid_remove()
             return
         bar.configure(bg=C["card2"], highlightbackground=accent_c, highlightthickness=1)
-        bar.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        bar.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 12))
         tk.Label(bar, text=msg, font=("Segoe UI", 8, "bold"), bg=C["card2"], fg=accent_c, anchor="w").pack(side="left", padx=10, pady=6)
         if btn_txt and btn_cmd:
             self._big_btn(
@@ -4025,18 +4289,27 @@ class App(tk.Tk):
         if not self.running:
             clr = C["sub"]
             border_clr = C["border"]
-        elif self.paused or self._quiet_paused:
+            hero_bar_clr = C["border"]
+        elif self._quiet_paused or self._quota_paused:
+            clr = C["warn"]
+            border_clr = C["purple"]
+            hero_bar_clr = C["purple"]
+        elif self.paused:
             clr = C["warn"]
             border_clr = C["warn"]
+            hero_bar_clr = C["warn"]
         elif health == "Offline":
             clr = C["err"]
             border_clr = C["err"]
+            hero_bar_clr = C["err"]
         elif health == "Attention":
             clr = C["done"]
             border_clr = C["warn"]
+            hero_bar_clr = C["warn"]
         else:
             clr = C["done"]
             border_clr = C["accent"]
+            hero_bar_clr = C["accent"]
         for attr in ("_status_lbl", "_dash_status_lbl", "_dash_status_dot"):
             lbl = getattr(self, attr, None)
             try:
@@ -4044,6 +4317,12 @@ class App(tk.Tk):
                     lbl.configure(fg=clr)
             except tk.TclError:
                 pass
+        hero_bar = getattr(self, "_dash_hero_accent", None)
+        try:
+            if hero_bar and hero_bar.winfo_exists():
+                hero_bar.configure(bg=hero_bar_clr)
+        except tk.TclError:
+            pass
         card = getattr(self, "_dash_status_card", None)
         try:
             if card and card.winfo_exists():
@@ -5157,8 +5436,11 @@ class App(tk.Tk):
         status_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         status_card.grid_columnconfigure(0, weight=1)
 
+        self._dash_hero_accent = tk.Frame(status_card, bg=C["border"], height=3)
+        self._dash_hero_accent.grid(row=0, column=0, sticky="ew")
+
         top_row = tk.Frame(status_card, bg=C["card"])
-        top_row.grid(row=0, column=0, sticky="ew", padx=16, pady=(12, 4))
+        top_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(10, 4))
         top_row.grid_columnconfigure(1, weight=1)
         self._dash_status_dot = tk.Label(top_row, text="●", font=("Segoe UI", 12, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
         self._dash_status_dot.grid(row=0, column=0, sticky="w", padx=(0, 6))
@@ -5167,14 +5449,14 @@ class App(tk.Tk):
         tk.Label(top_row, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).grid(row=0, column=2, sticky="e")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
-        mid_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+        mid_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 6))
         mid_row.grid_columnconfigure(0, weight=1)
         tk.Label(mid_row, textvariable=self.v_current, font=("Segoe UI", 10), bg=C["card"], fg=C["text"], anchor="w").grid(row=0, column=0, sticky="w")
         tk.Label(mid_row, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"]).grid(row=0, column=1, sticky="e", padx=(10, 6))
         tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=2, sticky="e")
 
         self.dash_progress = LiveProgressBar(status_card, C, height=10)
-        self.dash_progress.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.dash_progress.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
         self.dash_progress.set_progress(self.current_progress)
         self._dash_context_bar = tk.Frame(status_card, bg=C["card2"])
         self._refresh_status_colors()
@@ -5321,9 +5603,10 @@ class App(tk.Tk):
             font=("Segoe UI", 8, "bold"),
         ).pack(side="left", expand=True, fill="x", padx=(4, 0))
 
-        # Active Policy Strip: one-click speed limit cycler + Quiet Hours / Auto-Rescan / Daily Schedule pills
+        # Active Policy Grid (3x2): Speed / Daily Quota / Priority / Quiet Hours / Auto-Rescan / Daily Schedule
         pol_bar = tk.Frame(left_col, bg=C["card"])
         pol_bar.pack(fill="x", padx=12, pady=(0, 6))
+        pol_bar.grid_columnconfigure((0, 1, 2), weight=1)
         cur_lim_txt = format_limit(self._current_limit())
         self._dash_speed_btn = self._big_btn(
             pol_bar,
@@ -5331,50 +5614,28 @@ class App(tk.Tk):
             self._cycle_quick_speed,
             bg=C["tag"],
             fg=C["accent"] if self._current_limit() > 0 else C["text"],
-            padx=8,
+            padx=6,
             pady=4,
             font=("Segoe UI", 8, "bold"),
         )
-        self._dash_speed_btn.pack(side="left", padx=(0, 4))
+        self._dash_speed_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=(0, 4))
         self._attach_tooltip(self._dash_speed_btn, "Click to cycle speed limit (Unlimited → 512 KB/s → 1 → 2 → 5 MB/s)")
-        qh_txt = f"🌙 {self.v_quiet_start.get()}–{self.v_quiet_end.get()}" if self.v_quiet_enabled.get() else "🌙 Quiet: Off"
-        qh_btn = self._big_btn(
+
+        cur_quota_mb = self._current_quota_mb()
+        q_lbl_txt = f"📊 Quota: {format_data_quota(cur_quota_mb)}"
+        self._dash_quota_btn = self._big_btn(
             pol_bar,
-            qh_txt,
-            lambda: self._switch_tab("settings"),
+            q_lbl_txt,
+            self._cycle_daily_quota,
             bg=C["tag"],
-            fg=C["purple"] if self.v_quiet_enabled.get() else C["sub"],
-            padx=7,
+            fg=C["warn"] if cur_quota_mb > 0 else C["sub"],
+            padx=6,
             pady=4,
-            font=("Segoe UI", 8),
+            font=("Segoe UI", 8, "bold" if cur_quota_mb > 0 else "normal"),
         )
-        qh_btn.pack(side="left", padx=(0, 4))
-        rescan_mins = parse_rescan_interval(self.v_auto_rescan_label.get())
-        rs_txt = f"🔄 {format_rescan_interval(rescan_mins)}" if rescan_mins > 0 else "🔄 Rescan: Off"
-        self._big_btn(
-            pol_bar,
-            rs_txt,
-            lambda: self._switch_tab("settings"),
-            bg=C["tag"],
-            fg=C["accent2"] if rescan_mins > 0 else C["sub"],
-            padx=7,
-            pady=4,
-            font=("Segoe UI", 8),
-        ).pack(side="left", padx=(0, 4))
-        sched_on = self.v_sched_scan_enabled.get() and parse_hhmm(self.v_sched_scan_time.get()) is not None
-        sched_txt = f"🗓️ {self.v_sched_scan_time.get().strip()}" if sched_on else "🗓️ Daily: Off"
-        sched_btn = self._big_btn(
-            pol_bar,
-            sched_txt,
-            lambda: self._switch_tab("settings"),
-            bg=C["tag"],
-            fg=C["done"] if sched_on else C["sub"],
-            padx=7,
-            pady=4,
-            font=("Segoe UI", 8, "bold" if sched_on else "normal"),
-        )
-        sched_btn.pack(side="left", padx=(0, 4))
-        self._attach_tooltip(sched_btn, "Daily scheduled auto-scan time — click to configure in Settings")
+        self._dash_quota_btn.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 4))
+        self._attach_tooltip(self._dash_quota_btn, "Click to cycle Daily Upload Quota (Off → 250 MB → 500 MB → 1 → 2 → 5 → 10 GB)")
+
         prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
         prio_tag = {"fifo": "📶 FIFO", "smallest": "📶 Smallest", "largest": "📶 Largest"}.get(prio_mode, "📶 FIFO")
         self._dash_prio_btn = self._big_btn(
@@ -5383,23 +5644,63 @@ class App(tk.Tk):
             self._cycle_queue_priority,
             bg=C["tag"],
             fg=C["purple"] if prio_mode != "fifo" else C["sub"],
-            padx=7,
+            padx=6,
             pady=4,
             font=("Segoe UI", 8, "bold" if prio_mode != "fifo" else "normal"),
         )
-        self._dash_prio_btn.pack(side="left")
+        self._dash_prio_btn.grid(row=0, column=2, sticky="ew", padx=(3, 0), pady=(0, 4))
         self._attach_tooltip(self._dash_prio_btn, "Click to cycle upload queue order: FIFO → Smallest First → Largest First")
 
-        # Dashboard Quick Tools Strip (instant access to core analyzers & Command Palette)
+        qh_txt = f"🌙 {self.v_quiet_start.get()}–{self.v_quiet_end.get()}" if self.v_quiet_enabled.get() else "🌙 Quiet: Off"
+        qh_btn = self._big_btn(
+            pol_bar,
+            qh_txt,
+            lambda: self._switch_tab("settings"),
+            bg=C["tag"],
+            fg=C["purple"] if self.v_quiet_enabled.get() else C["sub"],
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8),
+        )
+        qh_btn.grid(row=1, column=0, sticky="ew", padx=(0, 3))
+        rescan_mins = parse_rescan_interval(self.v_auto_rescan_label.get())
+        rs_txt = f"🔄 {format_rescan_interval(rescan_mins)}" if rescan_mins > 0 else "🔄 Rescan: Off"
+        self._big_btn(
+            pol_bar,
+            rs_txt,
+            lambda: self._switch_tab("settings"),
+            bg=C["tag"],
+            fg=C["accent2"] if rescan_mins > 0 else C["sub"],
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8),
+        ).grid(row=1, column=1, sticky="ew", padx=2)
+        sched_on = self.v_sched_scan_enabled.get() and parse_hhmm(self.v_sched_scan_time.get()) is not None
+        sched_txt = f"🗓️ {self.v_sched_scan_time.get().strip()}" if sched_on else "🗓️ Daily: Off"
+        sched_btn = self._big_btn(
+            pol_bar,
+            sched_txt,
+            lambda: self._switch_tab("settings"),
+            bg=C["tag"],
+            fg=C["done"] if sched_on else C["sub"],
+            padx=6,
+            pady=4,
+            font=("Segoe UI", 8, "bold" if sched_on else "normal"),
+        )
+        sched_btn.grid(row=1, column=2, sticky="ew", padx=(3, 0))
+        self._attach_tooltip(sched_btn, "Daily scheduled auto-scan time — click to configure in Settings")
+
+        # Dashboard Quick Tools Strip (instant access to core analyzers & Filtered Zip)
         tools_bar = tk.Frame(left_col, bg=C["card"])
         tools_bar.pack(fill="x", padx=12, pady=(0, 10))
         self._dash_tools_bar = tools_bar
-        for t_lbl, t_cmd, t_fg, t_tip in [
+        for idx_t, (t_lbl, t_cmd, t_fg, t_tip) in enumerate([
             ("📋 Pending", self._open_pending_explorer, C["accent"], "Inspect unbacked pending files"),
             ("🔄 Modified", self._open_modified_detector, C["warn"], "Detect tracked files modified since backup (Ctrl+M)"),
             ("🧬 Dupes", self._open_duplicate_finder, C["purple"], "Find local duplicate files"),
             ("📊 Storage", self._open_storage_analyzer, C["accent2"], "Analyze disk footprint & >50 MB files"),
-        ]:
+            ("📦 Zip", self._zip_and_upload_folder, C["done"], "Compress a folder (respecting filters) & upload immediately (Ctrl+Shift+Z)"),
+        ]):
             tb = self._big_btn(
                 tools_bar,
                 t_lbl,
@@ -5407,11 +5708,11 @@ class App(tk.Tk):
                 bg=C["card2"],
                 fg=t_fg,
                 hover=C["hover"],
-                padx=7,
+                padx=5,
                 pady=4,
                 font=("Segoe UI", 8, "bold"),
             )
-            tb.pack(side="left", expand=True, fill="x", padx=(0 if t_lbl.startswith("📋") else 3, 0))
+            tb.pack(side="left", expand=True, fill="x", padx=(0 if idx_t == 0 else 3, 0))
             self._attach_tooltip(tb, t_tip)
 
         gc = tk.Frame(mid, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -5433,6 +5734,9 @@ class App(tk.Tk):
         tk.Label(g_foot, text="TODAY:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(0, 2), pady=4)
         tk.Label(g_foot, textvariable=self.v_today_data, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["purple"]).pack(side="left", pady=4)
         tk.Label(g_foot, text=f"Limit: {cur_lim_txt}", font=("Consolas", 8), bg=C["card2"], fg=C["sub"]).pack(side="right", padx=(0, 8), pady=4)
+
+        self._dash_quota_row = tk.Frame(gc, bg=C["card"])
+        self._refresh_dashboard_quota_meter()
 
         # Live Activity Log
         lf = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -6271,6 +6575,25 @@ class App(tk.Tk):
                 box.grid(row=1, column=c_i, sticky="ew", padx=(16 if c_i == 0 else 6, 16 if c_i == 3 else 6), pady=(0, 12))
                 tk.Label(box, text=m_val, font=("Consolas", 14, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(8, 2))
                 tk.Label(box, text=m_lbl, font=("Segoe UI", 8), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 8))
+            if idx == 0:
+                q_info = evaluate_daily_quota(
+                    bucket.get("bytes", 0),
+                    self._current_quota_mb(),
+                    overridden_date=self._quota_override_date,
+                )
+                if q_info["enabled"]:
+                    q_box = tk.Frame(card, bg=C["card2"])
+                    q_box.grid(row=2, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 12))
+                    q_box.grid_columnconfigure(0, weight=1)
+                    q_hdr = tk.Frame(q_box, bg=C["card2"])
+                    q_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 3))
+                    st_note = "Overridden today" if q_info["overridden"] else ("Reached" if q_info["reached"] else f"{format_bytes(q_info['remaining_bytes'])} left")
+                    tk.Label(q_hdr, text=f"DAILY QUOTA  ({format_data_quota(q_info['quota_mb'])})", font=("Segoe UI", 8, "bold"), bg=C["card2"], fg=C["purple"]).pack(side="left")
+                    tk.Label(q_hdr, text=f"{format_bytes(q_info['used_bytes'])} / {format_data_quota(q_info['quota_mb'])} ({q_info['pct'] * 100:.0f}%)  •  {st_note}", font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["warn"] if q_info["paused"] else C["sub"]).pack(side="right")
+                    qm = tk.Canvas(q_box, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
+                    qm.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+                    q_clr = C["err"] if q_info["paused"] else (C["warn"] if q_info["pct"] >= 0.8 else C["purple"])
+                    qm.bind("<Configure>", lambda e, c=qm, p=q_info["pct"], fc=q_clr, tc=C["prog_bg"]: draw_capsule_bar(c, p, tc, fc, width=e.width, height=e.height))
 
         # 2-column visual analytics row: 7-Day Chart + File Category Breakdown
         analytics = tk.Frame(b, bg=C["bg"])
@@ -6699,9 +7022,15 @@ class App(tk.Tk):
         menu.grid(row=1, column=1, sticky="w", padx=6, pady=4)
         self._style_entry(tk.Entry(network, textvariable=self.v_custom_bandwidth, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16)).grid(row=1, column=2, sticky="w", padx=10, pady=4, ipady=4)
         tk.Label(network, text="Custom, e.g. 500 KB/s", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=2, sticky="w", padx=10)
-        tk.Checkbutton(network, text="  Pause when offline", variable=self.v_pause_offline, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, sticky="w", padx=14, pady=(6, 12))
-        tk.Label(network, text="Internet check interval (s)", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=3, column=1, sticky="e", padx=6)
-        self._style_entry(tk.Entry(network, textvariable=self.v_network_interval, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=8)).grid(row=3, column=2, sticky="w", padx=10, ipady=4)
+        tk.Label(network, text="Daily upload quota", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=3, column=0, sticky="w", padx=14, pady=5)
+        q_menu = tk.OptionMenu(network, self.v_daily_quota_label, *DAILY_QUOTA_CHOICES, command=self._apply_quota_choice)
+        self._style_option_menu(q_menu)
+        q_menu.grid(row=3, column=1, sticky="w", padx=6, pady=4)
+        self._style_entry(tk.Entry(network, textvariable=self.v_custom_quota, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16)).grid(row=3, column=2, sticky="w", padx=10, pady=4, ipady=4)
+        tk.Label(network, text="Custom, e.g. 750 MB or 3 GB", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=4, column=2, sticky="w", padx=10)
+        tk.Checkbutton(network, text="  Pause when offline", variable=self.v_pause_offline, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=5, column=0, sticky="w", padx=14, pady=(6, 12))
+        tk.Label(network, text="Internet check interval (s)", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=5, column=1, sticky="e", padx=6)
+        self._style_entry(tk.Entry(network, textvariable=self.v_network_interval, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=8)).grid(row=5, column=2, sticky="w", padx=10, ipady=4)
 
         # 4. Quiet Hours Schedule Card
         qh = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -6832,10 +7161,22 @@ class App(tk.Tk):
         # 8. Keyboard Shortcuts Reference Card
         sc_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         sc_card.grid(row=7, column=0, sticky="ew", pady=(0, 14))
-        tk.Label(sc_card, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 6))
+        sc_hdr = tk.Frame(sc_card, bg=C["card"])
+        sc_hdr.pack(fill="x", padx=14, pady=(12, 6))
+        tk.Label(sc_hdr, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
+        self._big_btn(
+            sc_hdr,
+            "⌨️  Open Shortcuts Guide (F1)",
+            self._open_shortcuts_modal,
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=10,
+            pady=3,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
         tk.Label(
             sc_card,
-            text="Ctrl+K  Command Palette    •    Ctrl+M  Modified Files    •    Ctrl+R  Audit Report    •    Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Theme    •    Ctrl+1–7  Pages",
+            text="Ctrl+K  Command Palette    •    Ctrl+M  Modified Files    •    Ctrl+R  Audit Report    •    Ctrl+Shift+Z  Zip & Upload Folder    •    Ctrl+U  Quick Upload    •    Ctrl+P  Pause / Resume    •    Ctrl+F  Search Queue    •    Ctrl+Shift+T  Theme    •    F1  Guide    •    Ctrl+1–7  Pages",
             font=("Consolas", 9),
             bg=C["card"],
             fg=C["text"],
@@ -6912,6 +7253,8 @@ class App(tk.Tk):
             self.drive_uploader.set_priority_mode(prio_mode)
         self._save()
         self._check_quiet_hours_now()
+        self._check_daily_quota_now()
+        self._refresh_dashboard_quota_meter()
         self._log("⚙️  Settings saved.", "sub")
         self._show_toast("Settings saved", "done")
 
@@ -6994,6 +7337,13 @@ class App(tk.Tk):
             self.v_bandwidth.set(str(lim))
             self.v_limit_label.set(format_limit(lim))
         if "custom_bandwidth" in cfg: self.v_custom_bandwidth.set(str(cfg["custom_bandwidth"]))
+        if "daily_quota_mb" in cfg:
+            q_mb = parse_data_quota(cfg["daily_quota_mb"])
+            self.v_daily_quota_mb.set(str(q_mb))
+            self.v_daily_quota_label.set(format_data_quota(q_mb))
+            self.v_custom_quota.set(
+                format_data_quota(q_mb) if q_mb and q_mb not in DAILY_QUOTA_PRESETS else ""
+            )
         if "pause_when_offline" in cfg: self.v_pause_offline.set(bool(cfg["pause_when_offline"]))
         if "network_check_interval" in cfg: self.v_network_interval.set(str(cfg["network_check_interval"]))
         if "queue_warning" in cfg: self.v_queue_warning.set(str(cfg["queue_warning"]))
@@ -7107,16 +7457,151 @@ class App(tk.Tk):
         if self.cur_step == 8:
             self._build_sidebar()
 
+    def _current_quota_mb(self) -> int:
+        custom = self.v_custom_quota.get().strip()
+        if custom:
+            return parse_data_quota(custom)
+        return parse_data_quota(self.v_daily_quota_mb.get())
+
+    def _apply_quota_choice(self, value: str):
+        self.v_custom_quota.set("")
+        mb = parse_data_quota(value)
+        self.v_daily_quota_mb.set(str(mb))
+        self.v_daily_quota_label.set(format_data_quota(mb))
+        self._save()
+        self._check_daily_quota_now()
+        self._refresh_dashboard_quota_meter()
+        self._log(f"📊  Daily upload quota: {format_data_quota(mb)}", "sub")
+
+    def _cycle_daily_quota(self):
+        cur_mb = self._current_quota_mb()
+        try:
+            idx = DAILY_QUOTA_PRESETS.index(cur_mb)
+            nxt_mb = DAILY_QUOTA_PRESETS[(idx + 1) % len(DAILY_QUOTA_PRESETS)]
+        except ValueError:
+            nxt_mb = DAILY_QUOTA_PRESETS[0]
+        nxt_lbl = format_data_quota(nxt_mb)
+        self.v_custom_quota.set("")
+        self.v_daily_quota_mb.set(str(nxt_mb))
+        self.v_daily_quota_label.set(nxt_lbl)
+        self._save()
+        self._check_daily_quota_now()
+        self._refresh_dashboard_quota_meter()
+        btn = getattr(self, "_dash_quota_btn", None)
+        try:
+            if btn and btn.winfo_exists():
+                btn.configure(
+                    text=f"📊 Quota: {nxt_lbl}",
+                    fg=self.C["warn"] if nxt_mb > 0 else self.C["sub"],
+                    font=("Segoe UI", 8, "bold" if nxt_mb > 0 else "normal"),
+                )
+        except tk.TclError:
+            pass
+        self._log(f"📊  Daily upload quota set to {nxt_lbl}.", "accent2")
+        self._show_toast(f"Daily quota: {nxt_lbl}", "info")
+
+    def _refresh_dashboard_quota_meter(self):
+        row = getattr(self, "_dash_quota_row", None)
+        if not row:
+            return
+        try:
+            if not row.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for w in row.winfo_children():
+            w.destroy()
+        q_mb = self._current_quota_mb()
+        if q_mb <= 0:
+            row.pack_forget()
+            return
+        C = self.C
+        snap = self.stats.snapshot()
+        used_b = int(snap.get("data", {}).get("today", {}).get("bytes", 0) or 0)
+        q_info = evaluate_daily_quota(used_b, q_mb, overridden_date=self._quota_override_date)
+        row.pack(fill="x", padx=10, pady=(0, 8))
+        top = tk.Frame(row, bg=C["card"])
+        top.pack(fill="x")
+        st_lbl = "Overridden" if q_info["overridden"] else ("Reached" if q_info["reached"] else f"{q_info['pct'] * 100:.0f}%")
+        tk.Label(top, text="DAILY QUOTA", font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
+        tk.Label(
+            top,
+            text=f"{format_bytes(q_info['used_bytes'])} / {format_data_quota(q_mb)} ({st_lbl})",
+            font=("Consolas", 8, "bold"),
+            bg=C["card"],
+            fg=C["err"] if q_info["paused"] else (C["warn"] if q_info["pct"] >= 0.8 else C["purple"]),
+        ).pack(side="right")
+        bar = tk.Canvas(row, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
+        bar.pack(fill="x", pady=(3, 0))
+        fill_c = C["err"] if q_info["paused"] else (C["warn"] if q_info["pct"] >= 0.8 else C["purple"])
+        bar.bind(
+            "<Configure>",
+            lambda e, c=bar, p=q_info["pct"], fc=fill_c, tc=C["prog_bg"]: draw_capsule_bar(
+                c, p, tc, fc, width=e.width, height=e.height
+            ),
+        )
+        draw_capsule_bar(bar, q_info["pct"], C["prog_bg"], fill_c)
+
     def _sync_limiter_pause(self):
-        effective = bool(self.paused or self._quiet_paused)
+        effective = bool(self.paused or self._quiet_paused or self._quota_paused)
         self.limiter.set_paused(effective)
+
+    def _override_daily_quota(self):
+        if not self.running or not self._quota_paused:
+            return
+        self._quota_override_date = date.today().isoformat()
+        self._quota_paused = False
+        self._sync_limiter_pause()
+        self.v_status.set("⏸  Backup Paused" if self.paused else ("🌙  Quiet Hours" if self._quiet_paused else "🟢  Watching… (Quota override)"))
+        self._refresh_status_colors()
+        self._refresh_dashboard_quota_meter()
+        self._log("⚡  Daily upload quota overridden for today.", "accent2")
+        self._show_toast("Daily quota overridden for today", "info")
+
+    def _check_daily_quota_now(self):
+        if not self.running:
+            self._quota_paused = False
+            return
+        q_mb = self._current_quota_mb()
+        snap = self.stats.snapshot()
+        used_b = int(snap.get("data", {}).get("today", {}).get("bytes", 0) or 0)
+        q_info = evaluate_daily_quota(used_b, q_mb, overridden_date=self._quota_override_date)
+        if not q_info["enabled"]:
+            self._quota_override_date = None
+        elif self._quota_override_date and self._quota_override_date != date.today().isoformat():
+            self._quota_override_date = None
+
+        if q_info["paused"] and not self._quota_paused:
+            self._quota_paused = True
+            self._sync_limiter_pause()
+            self.v_status.set(f"📊  Daily Quota Reached ({format_data_quota(q_mb)})")
+            self._refresh_status_colors()
+            self._log(
+                f"📊  Daily upload quota reached ({format_bytes(used_b)} / {format_data_quota(q_mb)}) — uploads paused until midnight.",
+                "warn",
+            )
+        elif not q_info["paused"] and self._quota_paused:
+            self._quota_paused = False
+            self._sync_limiter_pause()
+            if not self.paused and not self._quiet_paused:
+                self.v_status.set("🟢  Watching…")
+            self._refresh_status_colors()
+            self._log("☀️  Daily upload quota cleared — uploads resumed.", "done")
 
     def _pause_resume(self):
         if not self.running:
             return
         self.paused = not self.paused
         self._sync_limiter_pause()
-        self.v_status.set("⏸  Backup Paused" if self.paused else ("🌙  Quiet Hours" if self._quiet_paused else "🟢  Watching…"))
+        self.v_status.set(
+            "⏸  Backup Paused"
+            if self.paused
+            else (
+                "🌙  Quiet Hours"
+                if self._quiet_paused
+                else (f"📊  Daily Quota Reached ({format_data_quota(self._current_quota_mb())})" if self._quota_paused else "🟢  Watching…")
+            )
+        )
         self._refresh_status_colors()
         self._log("⏸  Uploads paused." if self.paused else "▶  Uploads resumed.", "warn" if self.paused else "done")
         if hasattr(self, "btn_pause") and self.btn_pause.winfo_exists():
@@ -7133,7 +7618,15 @@ class App(tk.Tk):
         self._quiet_override = True
         self._quiet_paused = False
         self._sync_limiter_pause()
-        self.v_status.set("⏸  Backup Paused" if self.paused else "🟢  Watching… (Quiet override)")
+        self.v_status.set(
+            "⏸  Backup Paused"
+            if self.paused
+            else (
+                f"📊  Daily Quota Reached ({format_data_quota(self._current_quota_mb())})"
+                if self._quota_paused
+                else "🟢  Watching… (Quiet override)"
+            )
+        )
         self._refresh_status_colors()
         self._log("☀️  Quiet Hours overridden for the current window.", "accent2")
         self._show_toast("Quiet Hours overridden until window ends", "info")
@@ -7156,7 +7649,7 @@ class App(tk.Tk):
         elif (not in_quiet or self._quiet_override) and self._quiet_paused:
             self._quiet_paused = False
             self._sync_limiter_pause()
-            if not self.paused:
+            if not self.paused and not self._quota_paused:
                 self.v_status.set("🟢  Watching…")
                 self._refresh_status_colors()
                 self._log("☀️  Quiet Hours ended — uploads resumed.", "done")
@@ -7164,6 +7657,7 @@ class App(tk.Tk):
     def _quiet_hours_tick(self):
         try:
             self._check_quiet_hours_now()
+            self._check_daily_quota_now()
             self.after(15000, self._quiet_hours_tick)
         except tk.TclError:
             pass
@@ -7223,7 +7717,7 @@ class App(tk.Tk):
         self._post_ui(self._set_status_ui, text)
 
     def _set_status_ui(self, text):
-        if self._quiet_paused:
+        if self._quiet_paused or self._quota_paused:
             return
         self.v_status.set(("🟢  " + str(text))[:68])
 
@@ -7305,6 +7799,20 @@ class App(tk.Tk):
                 self.stats.record_destination_error(destination)
             self._recompute_health_status()
 
+        if status in {"Completed", "Error", "Duplicate", "Skipped", "Removed"} and path in self._staged_archives:
+            rem_dests = self._staged_archives.get(path)
+            if isinstance(rem_dests, set):
+                rem_dests.discard(destination)
+                if not rem_dests:
+                    self._staged_archives.pop(path, None)
+                    def _rm_zip(zp=path):
+                        try:
+                            if os.path.isfile(zp):
+                                os.unlink(zp)
+                        except OSError:
+                            pass
+                    threading.Thread(target=_rm_zip, daemon=True).start()
+
         q_sum = summarize_queue_items(self.queue_items)
         pending = q_sum["pending"]
         self.v_queue.set(str(pending))
@@ -7319,6 +7827,9 @@ class App(tk.Tk):
         snap = self.stats.snapshot()
         self.v_today_data.set(format_bytes(snap["data"].get("today", {}).get("bytes", 0)))
         self.v_summary.set(f"Queue: {pending}  •  Speed: {self.v_speed.get()}  •  Health: {self.v_health.get()}")
+        if status == "Completed":
+            self._check_daily_quota_now()
+            self._refresh_dashboard_quota_meter()
 
         # Incremental Treeview update (respecting active search/status/dest filters & sorting)
         tree = getattr(self, "queue_tree", None)
@@ -8210,6 +8721,9 @@ class App(tk.Tk):
                 elif self.paused:
                     self._pause_resume()
                 _run_async()
+            elif action == "override_quota":
+                self._override_daily_quota()
+                _run_async()
 
         def _render_report(report: dict):
             try:
@@ -8360,6 +8874,9 @@ class App(tk.Tk):
                     drive_live_note=drive_live_note,
                     missing_history_count=missing_hist_cnt,
                     writable_paths=[CONFIG_FILE, HISTORY_FILE, STATS_FILE],
+                    daily_quota_mb=self._current_quota_mb(),
+                    today_bytes=int(self.stats.snapshot().get("data", {}).get("today", {}).get("bytes", 0) or 0),
+                    quota_overridden_date=self._quota_override_date,
                 )
                 if not stop_ev.is_set():
                     self._post_ui(_render_report, report)
@@ -9192,6 +9709,7 @@ class App(tk.Tk):
             queue_summary=q_sum,
             health=self.v_health.get(),
             version=VERSION,
+            daily_quota_mb=self._current_quota_mb(),
         )
 
         hdr = tk.Frame(dlg, bg=C["bg"])
@@ -9347,8 +9865,10 @@ class App(tk.Tk):
             {"title": "Stop Backup" if self.running else "Start Backup", "category": "Engine", "keywords": "run watch engine toggle", "shortcut": "", "cmd": self._stop_backup if self.running else self._start_backup},
             {"title": "Resume Transfers" if self.paused else "Pause Transfers", "category": "Engine", "keywords": "pause resume hold", "shortcut": "Ctrl+P", "cmd": self._pause_resume},
             {"title": "Quick Upload File…", "category": "Engine", "keywords": "send file upload manual", "shortcut": "Ctrl+U", "cmd": self._quick_upload_file},
+            {"title": "Zip & Upload Folder…", "category": "Engine", "keywords": "archive compress folder zip upload", "shortcut": "Ctrl+Shift+Z", "cmd": self._zip_and_upload_folder},
             {"title": "Upload Existing / Scan Now", "category": "Engine", "keywords": "scan upload all folders", "shortcut": "", "cmd": self._upload_all},
             {"title": "Cycle Upload Speed Limit", "category": "Engine", "keywords": "bandwidth throttle mbps kbps", "shortcut": "", "cmd": self._cycle_quick_speed},
+            {"title": "Cycle Daily Upload Quota", "category": "Engine", "keywords": "quota cap daily mb gb limit", "shortcut": "", "cmd": self._cycle_daily_quota},
             {"title": "Cycle Upload Queue Priority", "category": "Engine", "keywords": "priority order fifo smallest largest", "shortcut": "", "cmd": self._cycle_queue_priority},
             {"title": "Backup Audit Report & Recent Transfers", "category": "Tools", "keywords": "report html markdown timeline history", "shortcut": "Ctrl+R", "cmd": self._open_backup_report},
             {"title": "Storage Footprint & Large-File Analyzer", "category": "Tools", "keywords": "disk size category 50mb", "shortcut": "", "cmd": self._open_storage_analyzer},
@@ -9359,6 +9879,7 @@ class App(tk.Tk):
             {"title": "Dry-Run Scan Preview", "category": "Tools", "keywords": "dry run test scan", "shortcut": "", "cmd": self._open_preview_scan},
             {"title": "Inspect / Forget Backup History", "category": "Tools", "keywords": "history prune missing", "shortcut": "", "cmd": self._open_history_inspector},
             {"title": f"Switch to {theme_target} Theme", "category": "Appearance", "keywords": "dark light mode colors", "shortcut": "Ctrl+Shift+T", "cmd": self._toggle_theme},
+            {"title": "Keyboard Shortcuts & Quick Guide", "category": "Appearance", "keywords": "help shortcuts keys f1 guide", "shortcut": "F1", "cmd": self._open_shortcuts_modal},
             {"title": "Export Statistics CSV…", "category": "Data", "keywords": "csv report stats", "shortcut": "", "cmd": self._export_stats_csv_ui},
             {"title": "Export Configuration JSON…", "category": "Data", "keywords": "backup settings json", "shortcut": "", "cmd": self._export_config_ui},
         ]
@@ -9488,6 +10009,80 @@ class App(tk.Tk):
         except tk.TclError:
             pass
 
+    def _open_shortcuts_modal(self):
+        """Open a clean, theme-aware Keyboard Shortcuts & Quick Guide dialog (F1)."""
+        prev = getattr(self, "_last_shortcuts_dlg", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Keyboard Shortcuts & Quick Guide")
+        dlg.geometry("640x500")
+        dlg.minsize(540, 400)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 10))
+        tk.Label(hdr, text="⌨️  Keyboard Shortcuts & Quick Guide", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
+        tk.Label(hdr, text=VERSION, font=("Consolas", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=8, pady=3).pack(side="right")
+
+        sf = ScrollableFrame(dlg, bg=C["bg"])
+        sf.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        body = sf.inner
+
+        sections = [
+            ("Navigation", C["accent"], [
+                ("Ctrl+K", "Open Quick Command Palette"),
+                ("Ctrl+1 – Ctrl+7", "Jump between sidebar pages"),
+                ("Ctrl+F", "Focus Activity & Queue search box"),
+            ]),
+            ("Backup Engine & Uploads", C["accent2"], [
+                ("Ctrl+U", "Quick Upload file(s) with priority"),
+                ("Ctrl+Shift+Z", "Zip & Upload a folder (respecting active filters)"),
+                ("Ctrl+P", "Pause or resume active transfers"),
+            ]),
+            ("Tools, Audits & Appearance", C["purple"], [
+                ("Ctrl+M", "Detect files modified since backup"),
+                ("Ctrl+R", "Open Backup Audit Report & Recent Transfers"),
+                ("Ctrl+Shift+T", "Toggle Dark / Light theme"),
+                ("F1", "Open this Keyboard Shortcuts Guide"),
+            ]),
+        ]
+
+        for idx, (title, accent_c, items) in enumerate(sections):
+            card = tk.Frame(body, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=idx, column=0, sticky="ew", pady=(0, 10))
+            card.grid_columnconfigure(1, weight=1)
+            tk.Frame(card, bg=accent_c, height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
+            tk.Label(card, text=title.upper(), font=("Segoe UI", 8, "bold"), bg=C["card"], fg=accent_c).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 6))
+            for r_i, (key_txt, desc_txt) in enumerate(items, start=2):
+                tk.Label(
+                    card,
+                    text=key_txt,
+                    font=("Consolas", 9, "bold"),
+                    bg=C["tag"],
+                    fg=C["text"],
+                    padx=10,
+                    pady=4,
+                    highlightbackground=C["border"],
+                    highlightthickness=1,
+                ).grid(row=r_i, column=0, sticky="w", padx=(14, 12), pady=4)
+                tk.Label(card, text=desc_txt, font=("Segoe UI", 9), bg=C["card"], fg=C["text"], anchor="w").grid(row=r_i, column=1, sticky="w", padx=(0, 14), pady=4)
+            tk.Frame(card, bg=C["card"], height=8).grid(row=len(items) + 2, column=0)
+
+        foot = tk.Frame(dlg, bg=C["bg"])
+        foot.pack(fill="x", padx=20, pady=(0, 14))
+        self._big_btn(foot, "⌘  Open Command Palette", lambda: (dlg.destroy(), self._open_command_palette()), bg=C["tag"], fg=C["accent"], padx=14, pady=7, font=("Segoe UI", 9, "bold")).pack(side="left")
+        self._big_btn(foot, "Close", dlg.destroy, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=7, font=("Segoe UI", 9, "bold")).pack(side="right")
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self._last_shortcuts_dlg = dlg
+
     # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
 
     def _start_backup(self):
@@ -9615,6 +10210,7 @@ class App(tk.Tk):
         self.v_status.set("🟢  Watching…")
         self.v_current.set("Idle — watching for new files")
         self._check_quiet_hours_now()
+        self._check_daily_quota_now()
         self._notify("Backup started", "TelegramBackup is now watching your folders.")
         self._network_tick()
 
@@ -9660,6 +10256,14 @@ class App(tk.Tk):
         self.paused = False
         self._quiet_paused = False
         self._quiet_override = False
+        self._quota_paused = False
+        for zp in list(self._staged_archives):
+            try:
+                if os.path.isfile(zp):
+                    os.unlink(zp)
+            except OSError:
+                pass
+        self._staged_archives.clear()
         self.v_status.set("⏹  Stopped")
         self.v_current.set("Idle — backup stopped")
         self.v_destination.set("—")
@@ -9733,6 +10337,74 @@ class App(tk.Tk):
                         sink.enqueue(p)
                 queued += 1
         self._log(f"⚡  Quick Upload queued {queued} file(s) to {len(self.sinks)} destination(s).", "accent")
+
+    def _zip_and_upload_folder(self, folder: str | None = None):
+        """Compress a folder (respecting active FileFilter) off-thread and upload with priority."""
+        target = folder or filedialog.askdirectory(title="Select folder to Zip & Upload")
+        if not target or not os.path.isdir(target):
+            return
+        if not self.running:
+            self._start_backup()
+            if not self.running:
+                messagebox.showwarning("Not configured", "Please configure at least one destination before uploading.")
+                return
+        file_filter = self._build_file_filter()
+        recursive = self.v_sub.get()
+        stop_ev = self._scan_stop
+        folder_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(os.path.abspath(target)) or "backup")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_zip = os.path.join(self._archive_staging_dir, f"{folder_name}_{stamp}.zip")
+        self._log(f"📦  Creating filtered archive for '{os.path.basename(target) or target}'…", "accent2")
+        self._show_toast(f"Compressing {os.path.basename(target) or target}…", "info")
+
+        def _worker():
+            try:
+                res = create_folder_archive(target, out_zip, file_filter=file_filter, recursive=recursive, stop_event=stop_ev)
+            except Exception as exc:
+                self._post_ui(self._log, f"❌  Archive failed: {exc}", "err")
+                self._post_ui(self._show_toast, f"Archive failed: {exc}", "err")
+                return
+
+            if res.get("cancelled"):
+                self._post_ui(self._log, "⏹  Folder archive cancelled.", "warn")
+                return
+            if res.get("files_added", 0) == 0 or not res.get("zip_path"):
+                self._post_ui(self._log, "⚠  No eligible files matched current filters to archive.", "warn")
+                self._post_ui(self._show_toast, "No eligible files to archive", "warn")
+                return
+
+            def _enqueue_zip():
+                zpath = res["zip_path"]
+                sinks = self._sinks_for_path(target) or list(self.sinks)
+                dest_names = set()
+                for s in sinks:
+                    if s is self.uploader:
+                        dest_names.add("Telegram")
+                    elif s is self.drive_uploader:
+                        dest_names.add("Google Drive")
+                if dest_names:
+                    self._staged_archives[zpath] = dest_names
+                self.cancelled_paths.discard(zpath)
+                for sink in sinks:
+                    try:
+                        sink.enqueue(zpath, priority=True)
+                    except TypeError:
+                        sink.enqueue(zpath)
+                note = f" ({res['files_added']:,} files → {format_bytes(res['zip_bytes'])})"
+                if res.get("oversized_tg") and self.v_telegram_enabled.get():
+                    self._log(f"⚠  Archive exceeds Telegram 50 MB limit{note}; Drive will still upload if enabled.", "warn")
+                else:
+                    self._log(f"📦  Archive queued with priority: {os.path.basename(zpath)}{note}", "done")
+                self._show_toast(
+                    f"Queued {os.path.basename(zpath)}{note}",
+                    "done",
+                    action_label="View Queue →",
+                    action_cmd=lambda: self._switch_tab("activity"),
+                )
+
+            self._post_ui(_enqueue_zip)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _upload_all(self):
         if not self.running:
@@ -10360,6 +11032,7 @@ class App(tk.Tk):
             "retry_delay": safe_float(self.v_retry_delay.get(), 1.5, 0.0),
             "bandwidth_limit": self._current_limit(),
             "custom_bandwidth": self.v_custom_bandwidth.get().strip(),
+            "daily_quota_mb": self._current_quota_mb(),
             "pause_when_offline": self.v_pause_offline.get(),
             "network_check_interval": safe_int(self.v_network_interval.get(), 30, 10),
             "queue_warning": safe_int(self.v_queue_warning.get(), 2500, 1),

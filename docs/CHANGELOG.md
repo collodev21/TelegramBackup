@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.12] — 2026-12-26
+
+### Added
+- **Daily Upload Data Quota Guard (`daily_quota_mb`, `parse_data_quota`, `format_data_quota`, `evaluate_daily_quota`, `_override_daily_quota`)**: Set a daily upload budget (`250 MB`, `500 MB`, `1 GB`, `2 GB`, `5 GB`, `10 GB`, or custom `MB`/`GB`) in **Settings → Network & Bandwidth** or cycle presets directly from the **Dashboard Policy Grid**. When reached, transfers automatically pause via the shared `BandwidthLimiter` until midnight with a live Hero context banner (`Override Today`), System Health Diagnostics check, and Audit Report summary.
+- **Filtered Folder Archive & Upload (`create_folder_archive`, `cleanup_stale_archives`, `_zip_and_upload_folder`)**: Pack any local folder off the Tk main thread into a compressed `.zip` archive (`Ctrl+Shift+Z`, Dashboard Quick Tools `📦 Zip`, or Command Palette) respecting active `FileFilter` directory pruning (`node_modules`, `.git`, `__pycache__`) and Smart Ignore, enqueue at urgent priority, warn on `>50 MB` Telegram caps, and auto-clean temporary staged archives after uploads finish.
+
+### UI Polish
+- **Dynamic Hero Accent Stripe, 3×2 Policy Grid & Live Quota Capsule Meters**: Added a 3 px state-reactive top accent bar to the Dashboard Hero Status Card, refactored the Dashboard policy strip into a balanced 3×2 grid, and added capsule quota progress meters (`draw_capsule_bar`) in Dashboard & Statistics across Dark and Light themes.
+- **`SpeedGraph` Live Terminal Indicator & `F1` Keyboard Shortcuts Modal (`_open_shortcuts_modal`)**: Added a live pulsing/highlighted terminal dot on `SpeedGraph` plus a themed, categorized `F1` Keyboard Shortcuts & Quick Guide modal accessible from Settings, the Command Palette, or `F1`.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.11] — 2026-12-25
 
 ### Added

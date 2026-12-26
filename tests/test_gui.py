@@ -251,9 +251,12 @@ def _exercise_dashboard():
         assert "scheduled_scan_time" in exported
         assert "scheduled_scan_weekdays_only" in exported
         assert "queue_priority" in exported
+        assert "daily_quota_mb" in exported
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
         assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Backup Audit Report & Recent Transfers" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Zip & Upload Folder…" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Keyboard Shortcuts & Quick Guide" for e in app._get_command_palette_entries())
         # Exercise Command Palette (Ctrl+K) live filter & execution
         app._open_command_palette()
         app.update_idletasks()
@@ -294,7 +297,13 @@ def _exercise_dashboard():
         app._switch_tab("main")
         app.update_idletasks()
         assert hasattr(app, "_dash_health_pill") and app._dash_health_pill.winfo_exists()
+        assert hasattr(app, "_dash_hero_accent") and app._dash_hero_accent.winfo_exists()
+        assert hasattr(app, "_dash_quota_btn") and app._dash_quota_btn.winfo_exists()
         assert hasattr(app, "_dash_prio_btn") and app._dash_prio_btn.winfo_exists()
+        app._cycle_daily_quota()
+        assert app.v_daily_quota_label.get() == "250 MB"
+        app._apply_quota_choice("Off")
+        assert app.v_daily_quota_label.get() == "Off"
         app._cycle_queue_priority()
         assert app.v_queue_priority_label.get() == "Smallest Files First"
         app._cycle_queue_priority()
@@ -330,7 +339,19 @@ def _exercise_dashboard():
         app._override_quiet_hours()
         app.update_idletasks()
         assert app._quiet_override is True and app._quiet_paused is False
+        app._quota_paused = True
+        app._refresh_status_colors()
+        app.update_idletasks()
+        assert bool(app._dash_context_bar.winfo_children())
+        app._override_daily_quota()
+        app.update_idletasks()
+        assert app._quota_paused is False and app._quota_override_date is not None
         app.running = False
+        app._open_shortcuts_modal()
+        app.update_idletasks()
+        sdlg = getattr(app, "_last_shortcuts_dlg", None)
+        assert sdlg is not None and sdlg.winfo_exists()
+        sdlg.destroy()
         app._open_health_diagnostics(live_probe=False)
         app.update_idletasks()
         ddlg = getattr(app, "_last_diag_dlg", None)

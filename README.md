@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v5.11-00e5b0?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.12-00e5b0?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -51,6 +51,7 @@
 | 🧭 **Per-Folder Routing, Storage Map & Command Palette** | Per-folder destination routing (`TG + Drive`, `Telegram Only`, `Drive Only`) across live watchers, scans, and coverage meters; off-thread Storage Footprint & Large-File Analyzer (`>50 MB` detection, category breakdown, CSV export); and `Ctrl+K` Quick Command Palette with Dark/Light scrollbar & header polish |
 | 🔄 **Modified Files Detector & Daily Schedule** | Off-thread Modified-Since-Backup change detector (`Ctrl+M`) comparing tracked files against Telegram MD5 & Drive `mtime`/`size` history with selective re-backup & CSV export; Daily Scheduled Auto-Scan (`HH:MM` + Mon–Fri option); Dashboard Quick Tools & Speed Telemetry footer; and actionable Toast notifications |
 | 📶 **Priority Queue & Audit Reports** | Configurable upload queue priority (`FIFO`, `Smallest First`, `Largest First`) with Quick Upload jump-to-front & right-click **Prioritize Next**; persistent Recent Backed-Up Files timeline across restarts; off-thread HTML/Markdown Backup Audit Report (`Ctrl+R`); interactive `SpeedGraph` hover readout; and live sidebar status pills |
+| 🛡️ **Daily Quota Guard & Filtered Folder Zip** | Configurable Daily Upload Quota (`Off`–`10 GB` or custom MB/GB) with automatic pause at limit, one-click **Override Today**, and live Dashboard/Statistics quota capsule meters; off-thread Filtered Folder Archive & Upload (`Ctrl+Shift+Z`) respecting `FileFilter` pruning; dynamic Hero accent bar, 3×2 Policy Grid, live `SpeedGraph` terminal dot, and `F1` Keyboard Shortcuts modal |
 | 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---

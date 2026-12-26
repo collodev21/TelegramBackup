@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -32,13 +33,16 @@ from telegram_backup_v3 import (
     annotate_history_existence,
     build_telegram_caption,
     classify_file_category,
+    cleanup_stale_archives,
     clear_upload_history,
     collect_pending_files,
     compute_folder_coverage,
     count_files,
+    create_folder_archive,
     detect_modified_files,
     estimate_eta,
     evaluate_backup_readiness,
+    evaluate_daily_quota,
     export_config_file,
     export_backup_report_html,
     export_backup_report_md,
@@ -58,6 +62,7 @@ from telegram_backup_v3 import (
     filter_queue_items,
     filter_recent_transfers,
     find_missing_history_keys,
+    format_data_quota,
     format_diagnostics_report,
     format_folder_dest_label,
     format_limit,
@@ -72,6 +77,7 @@ from telegram_backup_v3 import (
     matches_ignore_patterns,
     merge_ignore_patterns,
     normalize_folder_dest_mode,
+    parse_data_quota,
     parse_extensions,
     parse_history_record,
     parse_limit,
@@ -1189,7 +1195,7 @@ def test_v510_modified_detector_and_daily_schedule():
 
 
 def test_v511_priority_queue_recent_transfers_and_audit_report():
-    assert VERSION == "v5.11"
+    assert VERSION.startswith("v5.")
     assert normalize_priority_mode("Smallest Files First") == "smallest"
     assert normalize_priority_mode("LARGEST") == "largest"
     assert normalize_priority_mode("unknown") == "fifo"
@@ -1305,8 +1311,99 @@ def test_v511_priority_queue_recent_transfers_and_audit_report():
         assert export_backup_report_md(report, str(md_out)) == 2
         html_txt = html_out.read_text(encoding="utf-8")
         md_txt = md_out.read_text(encoding="utf-8")
-        assert "TelegramBackup v5.11" in html_txt and "big.zip" in html_txt
-        assert "# TelegramBackup v5.11" in md_txt and "50.0%" in md_txt
+        assert f"TelegramBackup {VERSION}" in html_txt and "big.zip" in html_txt
+        assert f"# TelegramBackup {VERSION}" in md_txt and "50.0%" in md_txt
+
+
+def test_v512_daily_quota_and_filtered_archive():
+    assert VERSION == "v5.12"
+
+    # 1. Quota parsing, formatting & evaluation
+    assert parse_data_quota(0) == 0
+    assert parse_data_quota("Off") == 0
+    assert parse_data_quota("Unlimited") == 0
+    assert parse_data_quota("250 MB") == 250
+    assert parse_data_quota("1.5 GB") == 1536
+    assert parse_data_quota("2 GB") == 2048
+    assert parse_data_quota("bad") == 0
+    assert format_data_quota(0) == "Off"
+    assert format_data_quota(500) == "500 MB"
+    assert format_data_quota(1024) == "1 GB"
+    assert format_data_quota(1536) == "1.5 GB"
+
+    today_d = date(2026, 12, 26)
+    off_q = evaluate_daily_quota(500 * 1024 * 1024, 0, today=today_d)
+    assert off_q["enabled"] is False and off_q["paused"] is False
+
+    half_q = evaluate_daily_quota(512 * 1024 * 1024, 1024, today=today_d)
+    assert half_q["enabled"] is True
+    assert half_q["reached"] is False
+    assert half_q["paused"] is False
+    assert abs(half_q["pct"] - 0.5) < 1e-6
+    assert half_q["remaining_bytes"] == 512 * 1024 * 1024
+
+    hit_q = evaluate_daily_quota(1024 * 1024 * 1024, 1024, today=today_d)
+    assert hit_q["reached"] is True and hit_q["paused"] is True and hit_q["overridden"] is False
+
+    ovr_q = evaluate_daily_quota(1024 * 1024 * 1024, 1024, overridden_date="2026-12-26", today=today_d)
+    assert ovr_q["reached"] is True and ovr_q["overridden"] is True and ovr_q["paused"] is False
+
+    stale_ovr = evaluate_daily_quota(1024 * 1024 * 1024, 1024, overridden_date="2026-12-25", today=today_d)
+    assert stale_ovr["overridden"] is False and stale_ovr["paused"] is True
+
+    # Readiness diagnostics & audit report include daily quota when enabled
+    with tempfile.TemporaryDirectory() as tmp:
+        diag = evaluate_backup_readiness(
+            watch_folders=[tmp],
+            tg_enabled=True,
+            tg_configured=True,
+            running=True,
+            daily_quota_mb=1024,
+            today_bytes=1024 * 1024 * 1024,
+        )
+        q_chk = [c for c in diag["checks"] if c["id"] == "daily_quota"]
+        assert len(q_chk) == 1 and q_chk[0]["status"] == "warn" and q_chk[0]["action"] == "override_quota"
+
+        rep = generate_backup_audit_report({}, [tmp], daily_quota_mb=2048)
+        assert rep["summary"]["daily_quota_mb"] == 2048
+
+        # 2. Filtered folder archive & stale staging cleanup
+        src = Path(tmp) / "Project"
+        (src / "sub").mkdir(parents=True)
+        (src / "node_modules").mkdir()
+        f_doc = src / "readme.txt"
+        f_nested = src / "sub" / "notes.md"
+        f_temp = src / "~$draft.docx"
+        f_pruned = src / "node_modules" / "lib.js"
+        f_doc.write_text("hello telegram backup", encoding="utf-8")
+        f_nested.write_text("# nested markdown", encoding="utf-8")
+        f_temp.write_text("office temp", encoding="utf-8")
+        f_pruned.write_text("console.log(1);", encoding="utf-8")
+
+        ff = FileFilter(exts=[], smart_ignore=True, ignore_patterns=["node_modules/*"])
+        out_zip = Path(tmp) / "out" / "project.zip"
+        res = create_folder_archive(str(src), str(out_zip), file_filter=ff, recursive=True)
+        assert res["cancelled"] is False
+        assert res["files_added"] == 2
+        assert res["filtered_files"] == 1  # ~$draft.docx filtered; node_modules pruned
+        assert out_zip.is_file() and res["zip_bytes"] > 0
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            names = sorted(zf.namelist())
+            assert names == ["Project/readme.txt", "Project/sub/notes.md"]
+
+        # Non-matching filter produces no empty zip
+        empty_zip = Path(tmp) / "out" / "empty.zip"
+        ff_none = FileFilter(exts=[".xyz"], smart_ignore=True)
+        res_empty = create_folder_archive(str(src), str(empty_zip), file_filter=ff_none)
+        assert res_empty["files_added"] == 0 and res_empty["zip_path"] == "" and not empty_zip.exists()
+
+        # Stale archive cleanup removes old zips and preserves fresh ones
+        old_zip = Path(tmp) / "out" / "old.zip"
+        old_zip.write_bytes(b"old")
+        old_mtime = time.time() - 48 * 3600
+        os.utime(old_zip, (old_mtime, old_mtime))
+        removed = cleanup_stale_archives(str(Path(tmp) / "out"), max_age_hours=24.0)
+        assert removed == 1 and not old_zip.exists() and out_zip.exists()
 
 
 if __name__ == "__main__":
@@ -1326,4 +1423,5 @@ if __name__ == "__main__":
     test_v59_folder_routing_storage_analyzer_and_palette()
     test_v510_modified_detector_and_daily_schedule()
     test_v511_priority_queue_recent_transfers_and_audit_report()
+    test_v512_daily_quota_and_filtered_archive()
     print("core tests passed")
