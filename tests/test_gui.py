@@ -252,11 +252,15 @@ def _exercise_dashboard():
         assert "scheduled_scan_weekdays_only" in exported
         assert "queue_priority" in exported
         assert "daily_quota_mb" in exported
+        assert "split_large_files" in exported
+        assert "split_chunk_mb" in exported
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
         assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Backup Audit Report & Recent Transfers" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Zip & Upload Folder…" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Keyboard Shortcuts & Quick Guide" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Snooze Backups for 15 Minutes" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Reassemble Split Telegram Parts…" for e in app._get_command_palette_entries())
         # Exercise Command Palette (Ctrl+K) live filter & execution
         app._open_command_palette()
         app.update_idletasks()
@@ -346,7 +350,37 @@ def _exercise_dashboard():
         app._override_daily_quota()
         app.update_idletasks()
         assert app._quota_paused is False and app._quota_override_date is not None
+        # Exercise Timed Backup Snooze & Cancel Snooze
+        assert hasattr(app, "btn_snooze") and app.btn_snooze.winfo_exists()
+        app._snooze_backup(15)
+        app.update_idletasks()
+        assert app._snooze_paused is True and app.limiter.paused is True
+        assert bool(app._dash_context_bar.winfo_children())
+        app._cancel_snooze()
+        app.update_idletasks()
+        assert app._snooze_paused is False and app.limiter.paused is False
         app.running = False
+        # Exercise Auto-Split toggle, chunk size & Reassemble Split Parts modal
+        app._toggle_split_large_files()
+        assert app.v_split_large_files.get() is True
+        app._apply_split_chunk_choice("35 MB")
+        assert app.v_split_chunk_mb.get() == "35"
+        app._toggle_split_large_files()
+        assert app.v_split_large_files.get() is False
+        with tempfile.TemporaryDirectory() as split_tmp:
+            p1 = Path(split_tmp) / "clip.mp4.part001"
+            p2 = Path(split_tmp) / "clip.mp4.part002"
+            p1.write_bytes(b"abc")
+            p2.write_bytes(b"defg")
+            app._open_split_reassembler()
+            app.update_idletasks()
+            rasm = getattr(app, "_last_reassemble_dlg", None)
+            assert rasm is not None and rasm.winfo_exists()
+            rasm._reasm_first_var.set(str(p1))
+            app.update_idletasks()
+            assert len(rasm._reasm_state["parts"]) == 2
+            assert "2 part(s)" in rasm._reasm_info_var.get()
+            rasm.destroy()
         app._open_shortcuts_modal()
         app.update_idletasks()
         sdlg = getattr(app, "_last_shortcuts_dlg", None)

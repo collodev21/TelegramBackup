@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.13] — 2026-12-27
+
+### Added
+- **Smart Large-File Auto-Split & Reassembler (`split_large_files`, `split_chunk_mb`, `split_file_into_chunks`, `discover_split_parts`, `reassemble_split_parts`, `cleanup_split_parts`, `_open_split_reassembler`)**: Opt-in setting (default `OFF` for 100% backward compatibility) in **Settings → Telegram Connection** and **Destinations** that splits files larger than Telegram's 50 MB Bot API ceiling into numbered `.part001`, `.part002`, … chunks (`20 MB`, `35 MB`, `45 MB`, or `49 MB`), uploads them sequentially through the shared `BandwidthLimiter` with flood-wait retries, cleans temporary staging parts automatically, deduplicates on the original file's MD5, updates `preview_backup_scan`, `collect_pending_files`, `compute_folder_coverage`, and `detect_modified_files` accurately, and provides an off-thread **Reassemble Split Telegram Parts** modal with MD5 verification.
+- **Timed Backup Snooze (`SNOOZE_PRESETS`, `parse_snooze_minutes`, `format_snooze_remaining`, `evaluate_snooze_state`, `_snooze_backup`, `_cancel_snooze`)**: Temporarily snooze uploads for `15 min`, `30 min`, `1 hour`, or `2 hours` from the Dashboard `⏱️ Snooze ▾` menu, the System Tray menu, or the `Ctrl+K` Command Palette with a live Hero countdown banner (`Resume Now`), System Health Diagnostics integration, and automatic resume when the timer expires.
+
+### UI Polish
+- **Hero Mode Badges, Destinations Reliability & Auto-Split Card**: Added live mode badges (e.g. `🧩 Split ≤45 MB`) in the Dashboard Hero header, 3 px color-coded top accent stripes and a 4-metric reliability grid (`UPLOADED`, `DATA SENT`, `PENDING`, `RELIABILITY %`) on **Destinations** cards alongside an interactive Large-File Auto-Split & Recovery card.
+- **`SpeedGraph` Average-Speed Reference Line & Settings Card Accent Bars**: Added a dashed purple average-speed reference line to `SpeedGraph` matching `DailyTrendChart`, plus consistent 3 px color-coded top accent bars across major **Settings** cards in both Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.12] — 2026-12-26
 
 ### Added

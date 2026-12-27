@@ -1,28 +1,28 @@
 """
-TelegramBackup v5.12
+TelegramBackup v5.13
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.12
+Version : 5.13
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.12 Highlights:
-  - Daily Upload Data Quota Guard (daily_quota_mb, parse_data_quota,
-    format_data_quota, evaluate_daily_quota): configure a daily transfer budget
-    (250 MB – 10 GB or custom MB/GB) in Settings or the Dashboard Policy Grid;
-    automatically pauses uploads once reached until midnight with one-click
-    "Override Today", live Dashboard/Statistics quota capsule meters, and Health
-    Diagnostics / Audit Report integration.
-  - Filtered Folder Archive & Upload (create_folder_archive,
-    cleanup_stale_archives, _zip_and_upload_folder): compress any folder off the
-    Tk main thread into a clean ZIP respecting active FileFilter pruning and
-    Smart Ignore, enqueue at urgent priority, and auto-clean staged archives.
-  - Modern UI Upgrades: dynamic Hero top accent bar, symmetrical 3x2 Dashboard
-    Policy Grid, live SpeedGraph terminal indicator, and interactive F1 Keyboard
-    Shortcuts modal across Dark and Light themes.
+v5.13 Highlights:
+  - Smart Large-File Auto-Split & Reassembler (split_large_files, split_chunk_mb,
+    split_file_into_chunks, reassemble_split_parts): optionally split >50 MB
+    files into Telegram-safe .part001/.part002 chunks (default 45 MB) off-thread
+    with shared BandwidthLimiter throttling, automatic temp cleanup, duplicate
+    MD5 deduplication on the original file, and a built-in Split File
+    Reassembler dialog.
+  - Timed Backup Snooze (SNOOZE_PRESETS, parse_snooze_minutes,
+    format_snooze_remaining, evaluate_snooze_state): temporarily snooze uploads
+    for 15m / 30m / 1h / 2h from the Dashboard, System Tray, or Command Palette
+    with a live Hero countdown and automatic resume on expiry.
+  - Modern UI Upgrades: Hero telemetry status pills, Destinations reliability
+    meters & quick Auto-Split toggle, SpeedGraph average-speed reference line,
+    and 3 px color-coded accent bars across Settings cards in Dark & Light themes.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -101,7 +101,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.12"
+VERSION      = "v5.13"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -130,6 +130,10 @@ IGNORE_PRESETS = {
 QUICK_SPEED_PRESETS = ["Unlimited", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s"]
 DAILY_QUOTA_PRESETS = [0, 250, 500, 1024, 2048, 5120, 10240]
 DAILY_QUOTA_CHOICES = ["Off", "250 MB", "500 MB", "1 GB", "2 GB", "5 GB", "10 GB"]
+SPLIT_CHUNK_PRESETS = [20, 35, 45, 49]
+SPLIT_CHUNK_CHOICES = ["20 MB", "35 MB", "45 MB", "49 MB"]
+SNOOZE_PRESETS = [15, 30, 60, 120]
+SNOOZE_CHOICES = [("15 min", 15), ("30 min", 30), ("1 hour", 60), ("2 hours", 120)]
 FOLDER_DEST_MODES = ("both", "telegram", "drive")
 FOLDER_DEST_LABELS = {
     "both": "TG + Drive",
@@ -1265,6 +1269,7 @@ def compute_folder_coverage(
     drive_enabled: bool = False,
     stop_event: threading.Event | None = None,
     folder_destinations: dict | None = None,
+    split_large_files: bool = False,
 ) -> dict:
     """Compute fast non-blocking folder backup coverage using path-index lookup."""
     stats = {
@@ -1303,7 +1308,7 @@ def compute_folder_coverage(
         ok_file, _ = file_filter.should_include_file(fpath, size=size)
         if not ok_file or size == 0:
             continue
-        oversized_tg = bool(f_tg and size > MAX_SIZE)
+        oversized_tg = bool(f_tg and size > MAX_SIZE and not split_large_files)
         if oversized_tg and not f_gd:
             continue
         stats["eligible_files"] += 1
@@ -1331,6 +1336,7 @@ def preview_backup_scan(
     stop_event: threading.Event | None = None,
     max_samples: int = 50,
     folder_destinations: dict | None = None,
+    split_large_files: bool = False,
 ) -> dict:
     """Perform a non-destructive dry-run scan of folders and classify files."""
     summary = {
@@ -1398,7 +1404,9 @@ def preview_backup_scan(
             if not f_tg and not f_gd:
                 continue
 
-            oversized_tg = bool(f_tg and size > MAX_SIZE)
+            raw_oversized_tg = bool(f_tg and size > MAX_SIZE)
+            oversized_tg = bool(raw_oversized_tg and not split_large_files)
+            split_tg = bool(raw_oversized_tg and split_large_files)
             if oversized_tg:
                 summary["oversized_telegram"] += 1
 
@@ -1427,6 +1435,7 @@ def preview_backup_scan(
                     "name": os.path.basename(fpath),
                     "size": size,
                     "oversized_tg": oversized_tg,
+                    "split_tg": split_tg,
                 })
     return summary
 
@@ -1442,6 +1451,7 @@ def collect_pending_files(
     limit: int = 500,
     stop_event: threading.Event | None = None,
     folder_destinations: dict | None = None,
+    split_large_files: bool = False,
 ) -> dict:
     """Collect unbacked eligible files across folders without reading file contents.
 
@@ -1492,7 +1502,9 @@ def collect_pending_files(
             ok_file, _ = file_filter.should_include_file(fpath, size=size)
             if not ok_file or size == 0:
                 continue
-            oversized_tg = bool(f_tg and size > MAX_SIZE)
+            raw_oversized_tg = bool(f_tg and size > MAX_SIZE)
+            oversized_tg = bool(raw_oversized_tg and not split_large_files)
+            split_tg = bool(raw_oversized_tg and split_large_files)
             if oversized_tg and not f_gd:
                 continue
             norm_p = os.path.normcase(os.path.normpath(fpath))
@@ -1508,9 +1520,9 @@ def collect_pending_files(
 
             if len(result["items"]) < max_items:
                 if missing_tg and missing_gd:
-                    dest_label = "TG + Drive"
+                    dest_label = "TG (Split) + Drive" if split_tg else "TG + Drive"
                 elif missing_tg:
-                    dest_label = "Telegram"
+                    dest_label = "Telegram (Split)" if split_tg else "Telegram"
                 elif oversized_tg:
                     dest_label = "Drive (>50MB)"
                 else:
@@ -1524,6 +1536,7 @@ def collect_pending_files(
                     "missing_tg": missing_tg,
                     "missing_gd": missing_gd,
                     "oversized_tg": oversized_tg,
+                    "split_tg": split_tg,
                     "dest_label": dest_label,
                 })
             else:
@@ -1575,6 +1588,7 @@ def evaluate_backup_readiness(
     daily_quota_mb: int = 0,
     today_bytes: int = 0,
     quota_overridden_date: str | None = None,
+    snooze_until: float | None = None,
 ) -> dict:
     """Evaluate overall backup readiness and produce actionable diagnostic checks."""
     folders = list(watch_folders or [])
@@ -1723,13 +1737,22 @@ def evaluate_backup_readiness(
             "action": "start_backup",
         })
     elif paused or quiet_paused:
-        reason = "Quiet Hours active" if quiet_paused else "Paused by user"
+        snooze_info = evaluate_snooze_state(snooze_until)
+        if quiet_paused:
+            reason = "Quiet Hours active"
+            act = "resume_or_override"
+        elif snooze_info["active"]:
+            reason = f"Snoozed ({snooze_info['remaining_label']} remaining)"
+            act = "cancel_snooze"
+        else:
+            reason = "Paused by user"
+            act = "resume_or_override"
         checks.append({
             "id": "queue_engine",
             "title": "Engine & Queue",
             "status": "warn",
             "detail": f"{reason} ({q_pend:,} pending in queue).",
-            "action": "resume_or_override",
+            "action": act,
         })
     else:
         checks.append({
@@ -2020,6 +2043,7 @@ def detect_modified_files(
     limit: int = 500,
     stop_event: threading.Event | None = None,
     folder_destinations: dict | None = None,
+    split_large_files: bool = False,
 ) -> dict:
     """Detect previously backed-up eligible files whose disk content changed since backup."""
     report = {
@@ -2068,7 +2092,7 @@ def detect_modified_files(
             ok_file, _ = file_filter.should_include_file(fpath, size=size)
             if not ok_file or size == 0:
                 continue
-            oversized_tg = bool(f_tg and size > MAX_SIZE)
+            oversized_tg = bool(f_tg and size > MAX_SIZE and not split_large_files)
             if oversized_tg and not f_gd:
                 continue
             norm_p = os.path.normcase(os.path.normpath(fpath))
@@ -2791,6 +2815,303 @@ def cleanup_stale_archives(staging_dir: str, max_age_hours: float = 24.0) -> int
     return removed
 
 
+def clamp_split_chunk_mb(value, default: int = 45) -> int:
+    """Parse and clamp Telegram split chunk size (MB) to a safe [5, 49] range."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return max(5, min(49, int(round(value))))
+    text = str(value or "").strip().lower()
+    if text.endswith("mb"):
+        text = text[:-2].strip()
+    try:
+        num = int(round(float(text)))
+    except (TypeError, ValueError):
+        return default
+    return max(5, min(49, num))
+
+
+def cleanup_split_parts(parts: list[str] | tuple[str, ...]) -> int:
+    """Delete temporary staged split-part files safely."""
+    removed = 0
+    for p in (parts or ()):
+        try:
+            if p and os.path.isfile(p):
+                os.unlink(p)
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def cleanup_stale_splits(staging_dir: str, max_age_hours: float = 24.0) -> int:
+    """Remove leftover staged ``.partNNN`` files older than ``max_age_hours``."""
+    if not staging_dir or not os.path.isdir(staging_dir):
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    removed = 0
+    try:
+        with os.scandir(staging_dir) as it:
+            for entry in it:
+                if not entry.is_file() or not re.search(r"\.part\d{3,}$", entry.name, re.IGNORECASE):
+                    continue
+                try:
+                    if entry.stat().st_mtime <= cutoff:
+                        os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return removed
+
+
+def split_file_into_chunks(
+    src_path: str,
+    staging_dir: str,
+    chunk_mb: int = 45,
+    stop_event: threading.Event | None = None,
+    chunk_bytes_override: int | None = None,
+) -> dict:
+    """Split ``src_path`` into numbered ``.part001``..``.partNNN`` chunks off the UI thread."""
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"Source file not found: {src_path}")
+    total_size = os.path.getsize(src_path)
+    if total_size <= 0:
+        raise ValueError("Cannot split an empty file.")
+    mb = clamp_split_chunk_mb(chunk_mb)
+    chunk_bytes = max(1, int(chunk_bytes_override)) if chunk_bytes_override else (mb * 1024 * 1024)
+    os.makedirs(staging_dir, exist_ok=True)
+
+    base = os.path.basename(src_path)
+    token = f"{os.getpid()}_{threading.get_ident()}_{int(time.time() * 1000)}"
+    parts: list[str] = []
+    md5 = hashlib.md5()
+    cancelled = False
+    read_buf = 1024 * 1024
+
+    try:
+        with open(src_path, "rb") as src:
+            part_idx = 1
+            while True:
+                if stop_event and stop_event.is_set():
+                    cancelled = True
+                    break
+                part_path = os.path.join(staging_dir, f"{base}.{token}.part{part_idx:03d}")
+                written = 0
+                with open(part_path, "wb") as dst:
+                    while written < chunk_bytes:
+                        if stop_event and stop_event.is_set():
+                            cancelled = True
+                            break
+                        to_read = min(read_buf, chunk_bytes - written)
+                        buf = src.read(to_read)
+                        if not buf:
+                            break
+                        md5.update(buf)
+                        dst.write(buf)
+                        written += len(buf)
+                if cancelled or written == 0:
+                    try:
+                        if os.path.exists(part_path):
+                            os.unlink(part_path)
+                    except OSError:
+                        pass
+                    break
+                parts.append(part_path)
+                if written < chunk_bytes:
+                    break
+                part_idx += 1
+        if cancelled:
+            cleanup_split_parts(parts)
+            return {
+                "parts": [],
+                "part_count": 0,
+                "chunk_bytes": chunk_bytes,
+                "total_bytes": total_size,
+                "orig_md5": "",
+                "cancelled": True,
+            }
+        clean_parts: list[str] = []
+        for idx, p in enumerate(parts, start=1):
+            final_p = os.path.join(staging_dir, f"{base}.part{idx:03d}")
+            if os.path.exists(final_p):
+                final_p = p
+            else:
+                try:
+                    os.replace(p, final_p)
+                except OSError:
+                    final_p = p
+            clean_parts.append(final_p)
+        return {
+            "parts": clean_parts,
+            "part_count": len(clean_parts),
+            "chunk_bytes": chunk_bytes,
+            "total_bytes": total_size,
+            "orig_md5": md5.hexdigest(),
+            "cancelled": False,
+        }
+    except Exception:
+        cleanup_split_parts(parts)
+        raise
+
+
+def discover_split_parts(first_part_path: str) -> list[str]:
+    """Given any ``<name>.part001`` file, discover contiguous ``.part001..N`` siblings."""
+    if not first_part_path:
+        return []
+    abs_p = os.path.abspath(first_part_path)
+    m = re.match(r"^(.*)\.part(\d{3,})$", abs_p, re.IGNORECASE)
+    if not m:
+        return [abs_p] if os.path.isfile(abs_p) else []
+    prefix = m.group(1)
+    width = len(m.group(2))
+    found = []
+    idx = 1
+    while True:
+        cand = f"{prefix}.part{idx:0{width}d}"
+        if not os.path.isfile(cand):
+            break
+        found.append(cand)
+        idx += 1
+    return found
+
+
+def reassemble_split_parts(
+    first_part_or_paths,
+    output_path: str,
+    stop_event: threading.Event | None = None,
+) -> dict:
+    """Reassemble ``.part001``..``.partNNN`` files atomically into ``output_path``."""
+    if isinstance(first_part_or_paths, (str, Path)):
+        parts = discover_split_parts(str(first_part_or_paths))
+    else:
+        parts = [os.path.abspath(str(p)) for p in (first_part_or_paths or []) if p]
+    if not parts:
+        raise FileNotFoundError("No split .part files found to reassemble.")
+    for p in parts:
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"Missing split part: {os.path.basename(p)}")
+
+    out_abs = os.path.abspath(output_path or "")
+    if not out_abs:
+        raise ValueError("Output file path is required.")
+    parent = os.path.dirname(out_abs)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_out = f"{out_abs}.tmp.{os.getpid()}.{threading.get_ident()}"
+    md5 = hashlib.md5()
+    total_bytes = 0
+    cancelled = False
+    read_buf = 1024 * 1024
+
+    try:
+        with open(tmp_out, "wb") as dst:
+            for p in parts:
+                if stop_event and stop_event.is_set():
+                    cancelled = True
+                    break
+                with open(p, "rb") as src:
+                    while True:
+                        if stop_event and stop_event.is_set():
+                            cancelled = True
+                            break
+                        buf = src.read(read_buf)
+                        if not buf:
+                            break
+                        md5.update(buf)
+                        dst.write(buf)
+                        total_bytes += len(buf)
+                if cancelled:
+                    break
+        if cancelled:
+            try:
+                if os.path.exists(tmp_out):
+                    os.unlink(tmp_out)
+            except OSError:
+                pass
+            return {
+                "output_path": "",
+                "parts_used": len(parts),
+                "total_bytes": 0,
+                "md5": "",
+                "cancelled": True,
+            }
+        os.replace(tmp_out, out_abs)
+        return {
+            "output_path": out_abs,
+            "parts_used": len(parts),
+            "total_bytes": total_bytes,
+            "md5": md5.hexdigest(),
+            "cancelled": False,
+        }
+    finally:
+        if os.path.exists(tmp_out):
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
+
+
+def parse_snooze_minutes(value) -> int:
+    """Parse a snooze duration (e.g. 15, '30m', '1 hour', '2h') into integer minutes."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(round(value)))
+    text = str(value or "").strip().lower()
+    if not text or text in {"off", "none", "0", "cancel"}:
+        return 0
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes)?$", text)
+    if not m:
+        return 0
+    num = float(m.group(1))
+    unit = m.group(2) or "m"
+    if unit.startswith("h"):
+        return max(0, int(round(num * 60)))
+    return max(0, int(round(num)))
+
+
+def format_snooze_remaining(seconds_left: float) -> str:
+    """Format remaining snooze duration as a compact human-readable countdown."""
+    secs = max(0, int(round(float(seconds_left or 0.0))))
+    if secs <= 0:
+        return "0s"
+    hours, rem = divmod(secs, 3600)
+    mins, sec = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m"
+    if mins > 0:
+        return f"{mins}m {sec:02d}s"
+    return f"{sec}s"
+
+
+def evaluate_snooze_state(snooze_until_ts: float | None, now_ts: float | None = None) -> dict:
+    """Evaluate active snooze countdown and whether a snooze window just expired."""
+    if snooze_until_ts is None:
+        return {
+            "active": False,
+            "remaining_seconds": 0.0,
+            "remaining_label": "0s",
+            "expired": False,
+        }
+    now = time.time() if now_ts is None else float(now_ts)
+    rem = float(snooze_until_ts) - now
+    if rem <= 0:
+        return {
+            "active": False,
+            "remaining_seconds": 0.0,
+            "remaining_label": "0s",
+            "expired": True,
+        }
+    return {
+        "active": True,
+        "remaining_seconds": rem,
+        "remaining_label": format_snooze_remaining(rem),
+        "expired": False,
+    }
+
+
 def safe_int(value, default, minimum=None):
     try:
         result = int(float(str(value).strip()))
@@ -3092,7 +3413,9 @@ class StatsManager:
 
 class Uploader(threading.Thread):
     def __init__(self, token, chat_id, cbs, limiter=None, cancel_event=None, history_path=HISTORY_FILE,
-                 caption_template: str = "", priority_mode: str = "fifo"):
+                 caption_template: str = "", priority_mode: str = "fifo",
+                 split_large_files: bool = False, split_chunk_mb: int = 45,
+                 split_staging_dir: str | None = None):
         super().__init__(daemon=True)
         self.token, self.chat_id = token, chat_id
         self.on_log = cbs["log"]
@@ -3106,6 +3429,9 @@ class Uploader(threading.Thread):
         self.limiter = limiter or BandwidthLimiter()
         self.cancel_event = cancel_event or threading.Event()
         self.caption_template = str(caption_template or "")
+        self.split_large_files = bool(split_large_files)
+        self.split_chunk_mb = clamp_split_chunk_mb(split_chunk_mb)
+        self.split_staging_dir = split_staging_dir or os.path.join(tempfile.gettempdir(), "TelegramBackup_Splits")
         self.q = PriorityPathQueue(mode=priority_mode)
         self.history = HistoryStore(history_path, debounce_seconds=3.0)
         self.uploaded = self.history._items  # backward-compatible attribute
@@ -3157,6 +3483,109 @@ class Uploader(threading.Thread):
         except TypeError:
             return HTTPXRequest(**kwargs)
 
+    async def _send_document_with_retry(
+        self,
+        bot,
+        file_path: str,
+        queue_path: str,
+        caption: str,
+        upload_name: str,
+        file_size: int,
+        progress_offset: float = 0.0,
+        progress_span: float = 1.0,
+        status_prefix: str = "Telegram",
+    ) -> tuple[bool, int, str]:
+        """Upload one local file (or split part) with shared bandwidth & flood-wait retries."""
+        last_error = ""
+        for attempt in range(1, self.MAX_RETRIES + 1):
+            if not self.active:
+                return False, attempt, last_error or "Stopped"
+            try:
+                t0 = time.monotonic()
+                with open(file_path, "rb") as doc:
+                    throttled = ThrottledReader(
+                        doc,
+                        self.limiter,
+                        self.cancel_event,
+                        total_size=file_size,
+                        progress_cb=lambda pct, qp=queue_path, a=attempt, off=progress_offset, span=progress_span, sp=status_prefix, un=upload_name: (
+                            self._emit_item(qp, "Telegram", "Uploading", min(1.0, off + pct * span), a - 1, f"Uploading ({min(1.0, off + pct * span) * 100:.0f}%)"),
+                            self.on_stat(f"{sp} {pct * 100:.0f}%: {un}"),
+                        ),
+                        speed_cb=self.on_speed,
+                    )
+                    upload_file = InputFile(
+                        throttled,
+                        filename=upload_name,
+                        read_file_handle=False,
+                    )
+                    self._emit_item(queue_path, "Telegram", "Uploading", progress_offset, attempt - 1, f"Attempt {attempt}/{self.MAX_RETRIES}")
+                    await bot.send_document(
+                        chat_id=self.chat_id,
+                        document=upload_file,
+                        caption=caption,
+                        parse_mode="HTML",
+                        read_timeout=120,
+                        write_timeout=120,
+                        connect_timeout=30,
+                    )
+                if throttled.cancelled or self.cancel_event.is_set():
+                    raise RuntimeError("Upload cancelled")
+                elapsed = max(time.monotonic() - t0, 0.1)
+                self.on_speed(file_size / elapsed)
+                return True, attempt, ""
+            except TelegramError as e:
+                msg = str(e)
+                last_error = msg
+                retry_after = None
+                if hasattr(e, "retry_after") and e.retry_after:
+                    retry_after = int(e.retry_after) + 2
+                else:
+                    m = re.search(r"retry[^\d]*(\d+)", msg, re.IGNORECASE)
+                    if m:
+                        retry_after = int(m.group(1)) + 2
+                if retry_after:
+                    self.on_log(
+                        f"⏳  Flood control — waiting {retry_after}s before retry "
+                        f"(attempt {attempt}/{self.MAX_RETRIES})  [{upload_name}]",
+                        "warn",
+                    )
+                    self._emit_item(queue_path, "Telegram", "Retrying", progress_offset, attempt, f"Telegram flood wait {retry_after}s")
+                    self.on_stat(f"⏳ Flood wait {retry_after}s…")
+                    waited = 0
+                    while waited < retry_after and self.active:
+                        chunk = min(5, retry_after - waited)
+                        await asyncio.sleep(chunk)
+                        waited += chunk
+                        remaining = retry_after - waited
+                        if remaining > 0:
+                            self.on_stat(f"⏳ Resuming in {remaining}s…")
+                    continue
+                self.on_log(f"❌  Telegram: {e}  (attempt {attempt}/{self.MAX_RETRIES})", "err")
+                if attempt < self.MAX_RETRIES:
+                    backoff = 2 ** attempt
+                    self.on_log(f"   Retrying in {backoff}s…", "sub")
+                    self._emit_item(queue_path, "Telegram", "Retrying", progress_offset, attempt, f"Retry {attempt}/{self.MAX_RETRIES}: {msg}")
+                    await asyncio.sleep(backoff)
+                continue
+            except Exception as e:
+                last_error = str(e)
+                if not self.active or self.cancel_event.is_set():
+                    break
+                self.on_log(f"❌  {e}", "err")
+                self._emit_item(
+                    queue_path,
+                    "Telegram",
+                    "Retrying" if attempt < self.MAX_RETRIES else "Error",
+                    progress_offset,
+                    attempt,
+                    last_error,
+                )
+                if attempt < self.MAX_RETRIES:
+                    await asyncio.sleep(2 ** attempt)
+                continue
+        return False, self.MAX_RETRIES, last_error or "Telegram upload failed"
+
     async def _loop(self):
         request = self._build_request()
         async with Bot(token=self.token, request=request) as bot:
@@ -3181,7 +3610,8 @@ class Uploader(threading.Thread):
                     self._emit_item(path, "Telegram", "Error", 0.0, 0, f"Unreadable: {exc}")
                     self.on_skip("error")
                     continue
-                if sz > MAX_SIZE:
+                needs_split = sz > MAX_SIZE
+                if needs_split and not self.split_large_files:
                     self.on_log(f"⛔  >50MB: {os.path.basename(path)}", "warn")
                     self._emit_item(path, "Telegram", "Skipped", 0.0, 0, "Exceeds 50 MB Telegram Bot API limit")
                     self.on_skip("size")
@@ -3212,118 +3642,104 @@ class Uploader(threading.Thread):
                 if not self.active:
                     break
 
-                self._emit_item(path, "Telegram", "Uploading", 0.0, 0, "Starting Telegram upload")
-                self.on_stat(f"Uploading {os.path.basename(path)}…")
-                cap = build_telegram_caption(
+                base_cap = build_telegram_caption(
                     os.path.basename(path),
                     sz,
                     template=self.caption_template,
                     folder=os.path.basename(os.path.dirname(path)),
                 )
 
-                # ── Retry loop with flood-wait handling ──────────────────────
-                success = False
-                last_error = ""
-                for attempt in range(1, self.MAX_RETRIES + 1):
-                    if not self.active:
-                        break
+                if needs_split:
+                    self._emit_item(path, "Telegram", "Uploading", 0.0, 0, f"Splitting into {self.split_chunk_mb} MB parts…")
+                    self.on_stat(f"Splitting {os.path.basename(path)}…")
+                    parts = []
+                    success = False
+                    last_error = ""
+                    last_attempt = 0
                     try:
-                        t0 = time.monotonic()
-                        with open(path, "rb") as doc:
-                            throttled = ThrottledReader(
-                                doc,
-                                self.limiter,
-                                self.cancel_event,
-                                total_size=sz,
-                                progress_cb=lambda pct, p=path, a=attempt: (
-                                    self._emit_item(p, "Telegram", "Uploading", pct, a - 1, f"Uploading ({pct * 100:.0f}%)"),
-                                    self.on_stat(f"Telegram {pct * 100:.0f}%: {os.path.basename(p)}"),
-                                ),
-                                speed_cb=self.on_speed,
-                            )
-                            upload_file = InputFile(
-                                throttled,
-                                filename=os.path.basename(path),
-                                read_file_handle=False,
-                            )
-                            self._emit_item(path, "Telegram", "Uploading", 0.0, attempt - 1, f"Attempt {attempt}/{self.MAX_RETRIES}")
-                            await bot.send_document(
-                                chat_id=self.chat_id,
-                                document=upload_file,
-                                caption=cap,
-                                parse_mode="HTML",
-                                read_timeout=120,
-                                write_timeout=120,
-                                connect_timeout=30,
-                            )
-                        if throttled.cancelled or self.cancel_event.is_set():
-                            raise RuntimeError("Upload cancelled")
-                        elapsed = max(time.monotonic() - t0, 0.1)
-                        self.on_speed(sz / elapsed)
-                        self.history.add(key)
-                        self.on_log(f"✅  {os.path.basename(path)}  ({format_bytes(sz)})", "done")
-                        self._emit_item(path, "Telegram", "Completed", 1.0, attempt - 1, "Uploaded to Telegram")
-                        self.on_count(1)
-                        success = True
-                        if self.DELAY > 0:
-                            await asyncio.sleep(self.DELAY)
-                        break
-
-                    except TelegramError as e:
-                        msg = str(e)
-                        last_error = msg
-                        retry_after = None
-                        if hasattr(e, "retry_after") and e.retry_after:
-                            retry_after = int(e.retry_after) + 2
-                        else:
-                            m = re.search(r"retry[^\d]*(\d+)", msg, re.IGNORECASE)
-                            if m:
-                                retry_after = int(m.group(1)) + 2
-
-                        if retry_after:
-                            self.on_log(
-                                f"⏳  Flood control — waiting {retry_after}s before retry "
-                                f"(attempt {attempt}/{self.MAX_RETRIES})  [{os.path.basename(path)}]",
-                                "warn",
-                            )
-                            self._emit_item(path, "Telegram", "Retrying", 0.0, attempt, f"Telegram flood wait {retry_after}s")
-                            self.on_stat(f"⏳ Flood wait {retry_after}s…")
-                            waited = 0
-                            while waited < retry_after and self.active:
-                                chunk = min(5, retry_after - waited)
-                                await asyncio.sleep(chunk)
-                                waited += chunk
-                                remaining = retry_after - waited
-                                if remaining > 0:
-                                    self.on_stat(f"⏳ Resuming in {remaining}s…")
-                            continue
-                        else:
-                            self.on_log(f"❌  Telegram: {e}  (attempt {attempt}/{self.MAX_RETRIES})", "err")
-                            if attempt < self.MAX_RETRIES:
-                                backoff = 2 ** attempt
-                                self.on_log(f"   Retrying in {backoff}s…", "sub")
-                                self._emit_item(path, "Telegram", "Retrying", 0.0, attempt, f"Retry {attempt}/{self.MAX_RETRIES}: {msg}")
-                                await asyncio.sleep(backoff)
-                            continue
-
-                    except Exception as e:
-                        last_error = str(e)
-                        if not self.active or self.cancel_event.is_set():
-                            break
-                        self.on_log(f"❌  {e}", "err")
-                        self._emit_item(
+                        split_res = split_file_into_chunks(
                             path,
-                            "Telegram",
-                            "Retrying" if attempt < self.MAX_RETRIES else "Error",
-                            0.0,
-                            attempt,
-                            last_error,
+                            self.split_staging_dir,
+                            chunk_mb=self.split_chunk_mb,
+                            stop_event=self.cancel_event,
                         )
-                        if attempt < self.MAX_RETRIES:
-                            await asyncio.sleep(2 ** attempt)
-                        continue
+                        if split_res.get("cancelled") or not split_res.get("parts"):
+                            last_error = "Split cancelled"
+                        else:
+                            parts = split_res["parts"]
+                            n_parts = len(parts)
+                            self.on_log(
+                                f"🧩  Split {os.path.basename(path)} ({format_bytes(sz)}) into {n_parts} part(s) (<= {self.split_chunk_mb} MB each)",
+                                "accent2",
+                            )
+                            all_ok = True
+                            for idx_p, part_path in enumerate(parts, start=1):
+                                if not self.active or self.cancel_event.is_set():
+                                    all_ok = False
+                                    break
+                                part_sz = os.path.getsize(part_path)
+                                part_name = os.path.basename(part_path)
+                                part_cap = f"{base_cap}\n🧩 Part {idx_p}/{n_parts} ({format_bytes(part_sz)})"
+                                off = (idx_p - 1) / n_parts
+                                span = 1.0 / n_parts
+                                ok, used_att, err_txt = await self._send_document_with_retry(
+                                    bot,
+                                    part_path,
+                                    path,
+                                    part_cap,
+                                    part_name,
+                                    part_sz,
+                                    progress_offset=off,
+                                    progress_span=span,
+                                    status_prefix=f"Telegram [{idx_p}/{n_parts}]",
+                                )
+                                last_attempt = used_att
+                                if not ok:
+                                    all_ok = False
+                                    last_error = err_txt
+                                    break
+                                if self.DELAY > 0 and idx_p < n_parts:
+                                    await asyncio.sleep(self.DELAY)
+                            if all_ok:
+                                self.history.add(key)
+                                self.on_log(f"✅  {os.path.basename(path)}  ({format_bytes(sz)} in {n_parts} parts)", "done")
+                                self._emit_item(path, "Telegram", "Completed", 1.0, last_attempt - 1, f"Uploaded to Telegram ({n_parts} parts)")
+                                self.on_count(1)
+                                success = True
+                    except Exception as exc:
+                        last_error = str(exc)
+                        self.on_log(f"❌  Split upload error: {os.path.basename(path)} — {exc}", "err")
+                    finally:
+                        cleanup_split_parts(parts)
 
-                if not success and self.active:
+                    if not success and self.active:
+                        self.on_log(
+                            f"💀  Gave up on split upload: {os.path.basename(path)}",
+                            "err",
+                        )
+                        self._emit_item(path, "Telegram", "Error", 0.0, last_attempt or self.MAX_RETRIES, last_error or "Split upload failed")
+                        self.on_skip("error")
+                    self.on_stat("Watching…")
+                    continue
+
+                self._emit_item(path, "Telegram", "Uploading", 0.0, 0, "Starting Telegram upload")
+                self.on_stat(f"Uploading {os.path.basename(path)}…")
+                success, used_attempt, last_error = await self._send_document_with_retry(
+                    bot,
+                    path,
+                    path,
+                    base_cap,
+                    os.path.basename(path),
+                    sz,
+                )
+                if success:
+                    self.history.add(key)
+                    self.on_log(f"✅  {os.path.basename(path)}  ({format_bytes(sz)})", "done")
+                    self._emit_item(path, "Telegram", "Completed", 1.0, used_attempt - 1, "Uploaded to Telegram")
+                    self.on_count(1)
+                    if self.DELAY > 0:
+                        await asyncio.sleep(self.DELAY)
+                elif self.active:
                     self.on_log(
                         f"💀  Gave up after {self.MAX_RETRIES} attempts: {os.path.basename(path)}",
                         "err",
@@ -3632,6 +4048,12 @@ class SpeedGraph(tk.Canvas):
         self.create_polygon(poly, fill=C["graph_fi"], outline="")
         for i in range(len(xs) - 1):
             self.create_line(xs[i], ys[i], xs[i + 1], ys[i + 1], fill=C["graph_ln"], width=2, smooth=True)
+        nz = [v for v in pts if v > 0]
+        if nz:
+            avg_bps = sum(nz) / len(nz)
+            avg_y = int(h - (avg_bps / mx) * (h - 8) - 2)
+            self.create_line(0, avg_y, w, avg_y, fill=C["purple"], dash=(4, 4))
+            self.create_text(w - 8, max(16, avg_y - 7), text=f"Avg {self._fmt_rate(avg_bps)}", anchor="se", fill=C["purple"], font=("Consolas", 7, "bold"))
         if pts and pts[-1] > 0:
             lx, ly = xs[-1], ys[-1]
             self.create_oval(lx - 5, ly - 5, lx + 5, ly + 5, fill=C["graph_fi"], outline="")
@@ -3890,6 +4312,10 @@ class App(tk.Tk):
         self.v_chat = tk.StringVar(value=cfg.get("chat_id", ""))
         self.v_show_token = tk.BooleanVar(value=False)
         self.v_caption_template = tk.StringVar(value=str(cfg.get("caption_template", "")))
+        self.v_split_large_files = tk.BooleanVar(value=bool(cfg.get("split_large_files", False)))
+        init_chunk_mb = clamp_split_chunk_mb(cfg.get("split_chunk_mb", 45))
+        self.v_split_chunk_mb = tk.StringVar(value=str(init_chunk_mb))
+        self.v_split_chunk_label = tk.StringVar(value=f"{init_chunk_mb} MB")
         self.v_telegram_enabled = tk.BooleanVar(value=cfg.get("telegram_enabled", True))
         self.v_drive_enabled = tk.BooleanVar(value=cfg.get("drive_enabled", False))
         self.v_drive_credentials = tk.StringVar(value=cfg.get("drive_credentials", ""))
@@ -3996,8 +4422,12 @@ class App(tk.Tk):
         self._quiet_override = False
         self._quota_paused = False
         self._quota_override_date = None
+        self._snooze_until: float | None = None
+        self._snooze_paused = False
+        self._snooze_after_id = None
         self._staged_archives: dict[str, set[str]] = {}
         self._archive_staging_dir = os.path.join(tempfile.gettempdir(), "TelegramBackup_Archives")
+        self._split_staging_dir = os.path.join(tempfile.gettempdir(), "TelegramBackup_Splits")
         self.limiter = BandwidthLimiter(parse_limit(self.v_bandwidth.get()))
         self.cancel_event = threading.Event()
         self.network_last = None
@@ -4042,6 +4472,7 @@ class App(tk.Tk):
         self._last_palette_dlg = None
         self._last_report_dlg = None
         self._last_shortcuts_dlg = None
+        self._last_reassemble_dlg = None
         self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
@@ -4066,8 +4497,7 @@ class App(tk.Tk):
                 self.after(150, self._apply_start_minimized)
         self._refresh_fc()
         threading.Thread(
-            target=cleanup_stale_archives,
-            args=(self._archive_staging_dir, 24.0),
+            target=lambda: (cleanup_stale_archives(self._archive_staging_dir, 24.0), cleanup_stale_splits(self._split_staging_dir, 24.0)),
             daemon=True,
         ).start()
         self.after(100, self._poll_ui_events)
@@ -4238,7 +4668,14 @@ class App(tk.Tk):
         accent_c = C["warn"]
         btn_txt = None
         btn_cmd = None
-        if self.running and self._quiet_paused:
+        if self.running and self._snooze_paused:
+            snz = evaluate_snooze_state(self._snooze_until)
+            if snz["active"]:
+                msg = f"⏱️  Backup snoozed — auto-resumes in {snz['remaining_label']}"
+                accent_c = C["warn"]
+                btn_txt = "Resume Now"
+                btn_cmd = self._cancel_snooze
+        elif self.running and self._quiet_paused:
             end_s = self.v_quiet_end.get().strip() or "07:00"
             msg = f"🌙  Quiet Hours active until {end_s} — uploads are paused automatically"
             accent_c = C["purple"]
@@ -4294,7 +4731,7 @@ class App(tk.Tk):
             clr = C["warn"]
             border_clr = C["purple"]
             hero_bar_clr = C["purple"]
-        elif self.paused:
+        elif self.paused or self._snooze_paused:
             clr = C["warn"]
             border_clr = C["warn"]
             hero_bar_clr = C["warn"]
@@ -5446,7 +5883,21 @@ class App(tk.Tk):
         self._dash_status_dot.grid(row=0, column=0, sticky="w", padx=(0, 6))
         self._dash_status_lbl = tk.Label(top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
         self._dash_status_lbl.grid(row=0, column=1, sticky="w")
-        tk.Label(top_row, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).grid(row=0, column=2, sticky="e")
+        hero_badges = tk.Frame(top_row, bg=C["card"])
+        hero_badges.grid(row=0, column=2, sticky="e")
+        if self.v_split_large_files.get() and self.v_telegram_enabled.get():
+            split_b = tk.Label(
+                hero_badges,
+                text=f"🧩 Split ≤{clamp_split_chunk_mb(self.v_split_chunk_mb.get())} MB",
+                font=("Consolas", 8, "bold"),
+                bg=C["tag"],
+                fg=C["purple"],
+                padx=8,
+                pady=3,
+            )
+            split_b.pack(side="left", padx=(0, 6))
+            self._attach_tooltip(split_b, "Telegram Auto-Split is ON: files >50 MB are split into parts automatically")
+        tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).pack(side="left")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
         mid_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 6))
@@ -5479,20 +5930,56 @@ class App(tk.Tk):
         )
         self.btn_start_stop.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
+        pause_wrap = tk.Frame(ctrl, bg=C["bg"])
+        pause_wrap.grid(row=0, column=1, sticky="ew", padx=6)
+        pause_wrap.grid_columnconfigure(0, weight=1)
         self.btn_pause = self._big_btn(
-            ctrl,
+            pause_wrap,
             "▶  Resume" if self.paused else "⏸  Pause",
             self._pause_resume,
             bg=C["warn"] if self.paused else C["tag"],
             fg=C["btn_fg_dark"] if self.paused else C["text"],
             hover=C["hover"],
-            padx=14,
+            padx=10,
             pady=12,
             font=("Segoe UI", 10, "bold"),
             state="normal" if self.running else "disabled",
         )
-        self.btn_pause.grid(row=0, column=1, sticky="ew", padx=6)
+        self.btn_pause.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self._attach_tooltip(self.btn_pause, "Pause or resume active transfers (Ctrl+P)")
+
+        self.btn_snooze = tk.Menubutton(
+            pause_wrap,
+            text="⏱️ Snooze ▾",
+            bg=C["warn"] if self._snooze_paused else C["tag"],
+            fg=C["btn_fg_dark"] if self._snooze_paused else C["text"],
+            activebackground=C["hover"],
+            activeforeground=C["text"],
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=12,
+            cursor="hand2",
+            direction="below",
+        )
+        snooze_menu = tk.Menu(
+            self.btn_snooze,
+            tearoff=0,
+            bg=C["card"],
+            fg=C["text"],
+            activebackground=C["active_nav"],
+            activeforeground=C["accent"],
+            relief="flat",
+            bd=0,
+        )
+        for s_lbl, s_mins in SNOOZE_CHOICES:
+            snooze_menu.add_command(label=f"⏱️  Snooze {s_lbl}", command=lambda m=s_mins: self._snooze_backup(m))
+        snooze_menu.add_separator()
+        snooze_menu.add_command(label="▶  Resume Now", command=self._cancel_snooze)
+        self.btn_snooze.configure(menu=snooze_menu)
+        self.btn_snooze.grid(row=0, column=1, sticky="ns")
+        self._attach_tooltip(self.btn_snooze, "Temporarily snooze uploads with automatic resume countdown")
 
         btn_quick = self._big_btn(
             ctrl,
@@ -6027,11 +6514,14 @@ class App(tk.Tk):
         holder.grid_columnconfigure((0, 1), weight=1)
         snap = self.stats.snapshot()
         by_dest = snap["data"].get("by_destination", {})
+        split_on = bool(self.v_split_large_files.get())
+        chunk_mb = clamp_split_chunk_mb(self.v_split_chunk_mb.get())
+        tg_cap_txt = f"Auto-Split ≤{chunk_mb} MB / part • HTTPX pool" if split_on else "50 MB / file • HTTPX pool"
         cards = [
             (
                 "📡  Telegram Backup", "telegram", "Telegram", self.v_telegram_enabled, C["accent"],
-                "Bot API with persistent HTTPX pooling, live streaming progress, HTML-escaped captions, and 50 MB per-file limit.",
-                "50 MB / file • HTTPX pool",
+                "Bot API with persistent HTTPX pooling, live streaming progress, HTML-escaped captions, and optional >50 MB auto-split.",
+                tg_cap_txt,
             ),
             (
                 "☁️  Google Drive Backup", "drive", "Google Drive", self.v_drive_enabled, C["accent2"],
@@ -6043,8 +6533,9 @@ class App(tk.Tk):
             card = tk.Frame(holder, bg=C["card"], highlightbackground=color if var.get() else C["border"], highlightthickness=1)
             card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0))
             card.grid_columnconfigure(0, weight=1)
+            tk.Frame(card, bg=color if var.get() else C["border"], height=3).grid(row=0, column=0, sticky="ew")
             top_hdr = tk.Frame(card, bg=C["card"])
-            top_hdr.grid(row=0, column=0, sticky="ew", padx=16, pady=(16, 4))
+            top_hdr.grid(row=1, column=0, sticky="ew", padx=16, pady=(14, 4))
             top_hdr.grid_columnconfigure(0, weight=1)
             tk.Label(top_hdr, text=title, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
             configured = (which == "telegram" and bool(self.v_token.get().strip() and self.v_chat.get().strip())) or (which == "drive" and bool(self.v_drive_credentials.get().strip()))
@@ -6060,28 +6551,31 @@ class App(tk.Tk):
                 pady=3,
             ).grid(row=0, column=1, sticky="e")
 
-            tk.Label(card, text=cap_txt, font=("Consolas", 8, "bold"), bg=C["card"], fg=color).grid(row=1, column=0, sticky="w", padx=16)
-            tk.Label(card, text=desc, font=("Segoe UI", 9), wraplength=340, justify="left", bg=C["card"], fg=C["sub"]).grid(row=2, column=0, sticky="w", padx=16, pady=(8, 12))
+            tk.Label(card, text=cap_txt, font=("Consolas", 8, "bold"), bg=C["card"], fg=color).grid(row=2, column=0, sticky="w", padx=16)
+            tk.Label(card, text=desc, font=("Segoe UI", 9), wraplength=340, justify="left", bg=C["card"], fg=C["sub"]).grid(row=3, column=0, sticky="w", padx=16, pady=(8, 12))
 
             dest_bucket = by_dest.get(dest_key, {}) if isinstance(by_dest, dict) else {}
             dest_up = int(dest_bucket.get("uploaded", 0) or 0)
             dest_bytes = int(dest_bucket.get("bytes", 0) or 0)
+            dest_errs = int(dest_bucket.get("errors", 0) or 0)
             dest_pending = self._destination_queue(which)
+            rel_pct = (dest_up / max(1, dest_up + dest_errs)) * 100.0 if (dest_up + dest_errs) > 0 else 100.0
             metrics_row = tk.Frame(card, bg=C["card"])
-            metrics_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 14))
-            metrics_row.grid_columnconfigure((0, 1, 2), weight=1)
+            metrics_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 14))
+            metrics_row.grid_columnconfigure((0, 1, 2, 3), weight=1)
             for m_col, (m_lbl, m_val, m_clr) in enumerate([
                 ("UPLOADED", f"{dest_up:,}", C["done"]),
                 ("DATA SENT", format_bytes(dest_bytes), color),
                 ("PENDING", f"{dest_pending:,}", C["warn"] if dest_pending else C["text"]),
+                ("RELIABILITY", f"{rel_pct:.0f}%", C["done"] if rel_pct >= 95 else C["warn"]),
             ]):
                 m_box = tk.Frame(metrics_row, bg=C["card2"])
-                m_box.grid(row=0, column=m_col, sticky="ew", padx=(0 if m_col == 0 else 4, 0 if m_col == 2 else 4))
-                tk.Label(m_box, text=m_val, font=("Consolas", 12, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(6, 1))
+                m_box.grid(row=0, column=m_col, sticky="ew", padx=(0 if m_col == 0 else 3, 0 if m_col == 3 else 3))
+                tk.Label(m_box, text=m_val, font=("Consolas", 11, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(6, 1))
                 tk.Label(m_box, text=m_lbl, font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 6))
 
             btn_row = tk.Frame(card, bg=C["card"])
-            btn_row.grid(row=4, column=0, sticky="w", padx=16, pady=(0, 16))
+            btn_row.grid(row=5, column=0, sticky="w", padx=16, pady=(0, 16))
             self._big_btn(
                 btn_row,
                 "Disable" if var.get() else "Enable",
@@ -6102,6 +6596,50 @@ class App(tk.Tk):
                 pady=8,
                 font=("Segoe UI", 9),
             ).pack(side="left")
+
+        # Large-File Auto-Split & Recovery Bar
+        split_card = tk.Frame(outer, bg=C["card"], highlightbackground=C["purple"] if split_on else C["border"], highlightthickness=1)
+        split_card.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        split_card.grid_columnconfigure(0, weight=1)
+        tk.Frame(split_card, bg=C["purple"] if split_on else C["border"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
+        sc_left = tk.Frame(split_card, bg=C["card"])
+        sc_left.grid(row=1, column=0, sticky="ew", padx=16, pady=12)
+        tk.Label(
+            sc_left,
+            text=f"🧩  Telegram Large-File Auto-Split  •  {'ON' if split_on else 'OFF'} ({chunk_mb} MB parts)",
+            font=("Segoe UI", 10, "bold"),
+            bg=C["card"],
+            fg=C["purple"] if split_on else C["text"],
+        ).pack(anchor="w")
+        tk.Label(
+            sc_left,
+            text="Automatically splits files over 50 MB into .part001/.part002 chunks for Telegram so large videos and archives never get skipped.",
+            font=("Segoe UI", 8),
+            bg=C["card"],
+            fg=C["sub"],
+        ).pack(anchor="w", pady=(2, 0))
+        sc_btns = tk.Frame(split_card, bg=C["card"])
+        sc_btns.grid(row=1, column=1, sticky="e", padx=16, pady=12)
+        self._big_btn(
+            sc_btns,
+            "Disable Auto-Split" if split_on else "Enable Auto-Split",
+            self._toggle_split_large_files,
+            bg=C["purple"] if split_on else C["tag"],
+            fg="white" if split_on else C["text"],
+            padx=12,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        self._big_btn(
+            sc_btns,
+            "🧩  Reassemble Parts…",
+            self._open_split_reassembler,
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=12,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
 
     def _destination_queue(self, which):
         target = "Telegram" if which == "telegram" else "Google Drive"
@@ -6909,16 +7447,17 @@ class App(tk.Tk):
         tg = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
         tg.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         tg.grid_columnconfigure(0, weight=1)
-        tk.Label(tg, text="TELEGRAM CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        tk.Frame(tg, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
+        tk.Label(tg, text="TELEGRAM CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
         tk.Checkbutton(
             tg, text="  Enable Telegram Backup", variable=self.v_telegram_enabled, command=self._apply_s,
             bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"],
             font=("Segoe UI", 10, "bold"), cursor="hand2",
-        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 4))
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 4))
 
-        tk.Label(tg, text="BOT TOKEN", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=2, column=0, sticky="w", padx=14, pady=(4, 2))
+        tk.Label(tg, text="BOT TOKEN", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=3, column=0, sticky="w", padx=14, pady=(4, 2))
         tok_row = tk.Frame(tg, bg=C["card"])
-        tok_row.grid(row=3, column=0, sticky="ew", padx=14)
+        tok_row.grid(row=4, column=0, sticky="ew", padx=14)
         tok_row.grid_columnconfigure(0, weight=1)
         self._settings_tok_entry = self._style_entry(tk.Entry(
             tok_row, textvariable=self.v_token, font=("Consolas", 10), bg=C["inp"], fg=C["text"],
@@ -6927,17 +7466,50 @@ class App(tk.Tk):
         self._settings_tok_entry.grid(row=0, column=0, sticky="ew", ipady=7)
         self._big_btn(tok_row, "👁 Show" if not self.v_show_token.get() else "🙈 Hide", self._toggle_token_visibility, bg=C["tag"], fg=C["text"], padx=10, pady=6, font=("Segoe UI", 8)).grid(row=0, column=1, padx=(6, 0))
 
-        self._wentry(tg, "CHAT / GROUP ID (e.g. -1001234567890 or @channel)", self.v_chat, row=4, pad_x=14)
+        self._wentry(tg, "CHAT / GROUP ID (e.g. -1001234567890 or @channel)", self.v_chat, row=5, pad_x=14)
         tg_btns = tk.Frame(tg, bg=C["card"])
-        tg_btns.grid(row=6, column=0, sticky="w", padx=14, pady=(10, 4))
+        tg_btns.grid(row=7, column=0, sticky="w", padx=14, pady=(10, 4))
         self._big_btn(tg_btns, "🔍  Test Bot Token", lambda: self._test_telegram_token(self.fb_tg_settings), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(tg_btns, "🔄  Apply & Reconnect", self._apply_and_reconnect, bg=C["tag"], fg=C["text"], padx=12, pady=6, font=("Segoe UI", 9)).pack(side="left")
-        self.fb_tg_settings = self._wfb(tg, 7)
+        self.fb_tg_settings = self._wfb(tg, 8)
         self.fb_tg_settings.grid_configure(padx=14, pady=(0, 6))
+
+        # Telegram Large-File Auto-Split (>50 MB)
+        split_box = tk.Frame(tg, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+        split_box.grid(row=9, column=0, sticky="ew", padx=14, pady=(2, 8))
+        split_box.grid_columnconfigure(0, weight=1)
+        tk.Checkbutton(
+            split_box,
+            text="  🧩  Auto-split files >50 MB into Telegram parts (bypasses 50 MB Bot API limit)",
+            variable=self.v_split_large_files,
+            command=self._apply_s,
+            bg=C["card2"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card2"],
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(8, 4))
+        split_opts = tk.Frame(split_box, bg=C["card2"])
+        split_opts.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
+        tk.Label(split_opts, text="Chunk size:", font=("Segoe UI", 9), bg=C["card2"], fg=C["sub"]).pack(side="left")
+        split_menu = tk.OptionMenu(split_opts, self.v_split_chunk_label, *SPLIT_CHUNK_CHOICES, command=self._apply_split_chunk_choice)
+        self._style_option_menu(split_menu)
+        split_menu.pack(side="left", padx=(8, 12))
+        self._big_btn(
+            split_opts,
+            "🧩  Reassemble Split Parts…",
+            self._open_split_reassembler,
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
 
         # Telegram Caption Template & Live Preview
         cap_box = tk.Frame(tg, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
-        cap_box.grid(row=8, column=0, sticky="ew", padx=14, pady=(2, 12))
+        cap_box.grid(row=10, column=0, sticky="ew", padx=14, pady=(2, 12))
         cap_box.grid_columnconfigure(0, weight=1)
         cap_hdr = tk.Frame(cap_box, bg=C["card2"])
         cap_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
@@ -6992,58 +7564,62 @@ class App(tk.Tk):
         drive = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         drive.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         drive.grid_columnconfigure(0, weight=1)
-        tk.Label(drive, text="GOOGLE DRIVE CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        tk.Frame(drive, bg=C["accent2"], height=3).grid(row=0, column=0, sticky="ew")
+        tk.Label(drive, text="GOOGLE DRIVE CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
         tk.Checkbutton(
             drive, text="  Enable Google Drive Backup", variable=self.v_drive_enabled, command=self._toggle_destination_controls,
             bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"],
             font=("Segoe UI", 10, "bold"), cursor="hand2",
-        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 4))
-        self._wentry(drive, "GOOGLE CREDENTIALS JSON", self.v_drive_credentials, row=2, pad_x=14)
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 4))
+        self._wentry(drive, "GOOGLE CREDENTIALS JSON", self.v_drive_credentials, row=3, pad_x=14)
         br = tk.Frame(drive, bg=C["card"])
-        br.grid(row=4, column=0, sticky="w", padx=14, pady=(8, 4))
+        br.grid(row=5, column=0, sticky="w", padx=14, pady=(8, 4))
         self._big_btn(br, "📂 Browse", self._browse_drive_credentials, bg=C["tag"], fg=C["text"], padx=12, pady=6, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
         self._big_btn(br, "🔗 Connect & Test", lambda: self._test_drive_connection(self.fb_drive), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
         self._big_btn(br, "➕ Create Drive Folder", self._create_drive_folder, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left")
-        self.fb_drive = self._wfb(drive, 5)
+        self.fb_drive = self._wfb(drive, 6)
         self.fb_drive.grid_configure(padx=14)
-        self._wentry(drive, "DRIVE FOLDER ID (optional; leave empty for My Drive root)", self.v_drive_folder_id, row=6, pad_x=14)
-        tk.Frame(drive, bg=C["card"], height=12).grid(row=8, column=0)
+        self._wentry(drive, "DRIVE FOLDER ID (optional; leave empty for My Drive root)", self.v_drive_folder_id, row=7, pad_x=14)
+        tk.Frame(drive, bg=C["card"], height=12).grid(row=9, column=0)
         self._toggle_destination_controls()
 
         # 3. Network & Bandwidth Control
         network = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         network.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         network.grid_columnconfigure(1, weight=1)
-        tk.Label(network, text="NETWORK & BANDWIDTH", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=3, sticky="w", padx=14, pady=(12, 6))
-        tk.Label(network, text="Upload speed limit", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=1, column=0, sticky="w", padx=14, pady=5)
+        tk.Frame(network, bg=C["done"], height=3).grid(row=0, column=0, columnspan=3, sticky="ew")
+        tk.Label(network, text="NETWORK & BANDWIDTH", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["done"]).grid(row=1, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
+        tk.Label(network, text="Upload speed limit", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=2, column=0, sticky="w", padx=14, pady=5)
         choices = ["Unlimited", "128 KB/s", "256 KB/s", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s"]
         menu = tk.OptionMenu(network, self.v_limit_label, *choices, command=self._apply_limit_choice)
         self._style_option_menu(menu)
-        menu.grid(row=1, column=1, sticky="w", padx=6, pady=4)
-        self._style_entry(tk.Entry(network, textvariable=self.v_custom_bandwidth, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16)).grid(row=1, column=2, sticky="w", padx=10, pady=4, ipady=4)
-        tk.Label(network, text="Custom, e.g. 500 KB/s", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=2, sticky="w", padx=10)
-        tk.Label(network, text="Daily upload quota", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=3, column=0, sticky="w", padx=14, pady=5)
+        menu.grid(row=2, column=1, sticky="w", padx=6, pady=4)
+        self._style_entry(tk.Entry(network, textvariable=self.v_custom_bandwidth, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16)).grid(row=2, column=2, sticky="w", padx=10, pady=4, ipady=4)
+        tk.Label(network, text="Custom, e.g. 500 KB/s", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=3, column=2, sticky="w", padx=10)
+        tk.Label(network, text="Daily upload quota", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=4, column=0, sticky="w", padx=14, pady=5)
         q_menu = tk.OptionMenu(network, self.v_daily_quota_label, *DAILY_QUOTA_CHOICES, command=self._apply_quota_choice)
         self._style_option_menu(q_menu)
-        q_menu.grid(row=3, column=1, sticky="w", padx=6, pady=4)
-        self._style_entry(tk.Entry(network, textvariable=self.v_custom_quota, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16)).grid(row=3, column=2, sticky="w", padx=10, pady=4, ipady=4)
-        tk.Label(network, text="Custom, e.g. 750 MB or 3 GB", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=4, column=2, sticky="w", padx=10)
-        tk.Checkbutton(network, text="  Pause when offline", variable=self.v_pause_offline, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=5, column=0, sticky="w", padx=14, pady=(6, 12))
-        tk.Label(network, text="Internet check interval (s)", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=5, column=1, sticky="e", padx=6)
-        self._style_entry(tk.Entry(network, textvariable=self.v_network_interval, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=8)).grid(row=5, column=2, sticky="w", padx=10, ipady=4)
+        q_menu.grid(row=4, column=1, sticky="w", padx=6, pady=4)
+        self._style_entry(tk.Entry(network, textvariable=self.v_custom_quota, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=16)).grid(row=4, column=2, sticky="w", padx=10, pady=4, ipady=4)
+        tk.Label(network, text="Custom, e.g. 750 MB or 3 GB", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=5, column=2, sticky="w", padx=10)
+        tk.Checkbutton(network, text="  Pause when offline", variable=self.v_pause_offline, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=6, column=0, sticky="w", padx=14, pady=(6, 12))
+        tk.Label(network, text="Internet check interval (s)", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).grid(row=6, column=1, sticky="e", padx=6)
+        self._style_entry(tk.Entry(network, textvariable=self.v_network_interval, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=8)).grid(row=6, column=2, sticky="w", padx=10, ipady=4)
 
         # 4. Quiet Hours Schedule Card
         qh = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         qh.grid(row=3, column=0, sticky="ew", pady=(0, 10))
-        tk.Label(qh, text="QUIET HOURS SCHEDULE", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(12, 6))
+        qh.grid_columnconfigure(3, weight=1)
+        tk.Frame(qh, bg=C["purple"], height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
+        tk.Label(qh, text="QUIET HOURS SCHEDULE", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
         tk.Checkbutton(
             qh, text="  🌙  Enable Quiet Hours (automatically pause uploads during scheduled window)",
             variable=self.v_quiet_enabled, command=self._apply_s,
             bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"],
             font=("Segoe UI", 9, "bold"), cursor="hand2",
-        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         qh_row = tk.Frame(qh, bg=C["card"])
-        qh_row.grid(row=2, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        qh_row.grid(row=3, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
         tk.Label(qh_row, text="Start (HH:MM):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         self._style_entry(tk.Entry(qh_row, textvariable=self.v_quiet_start, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8)).pack(side="left", padx=(6, 16), ipady=4)
         tk.Label(qh_row, text="End (HH:MM):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
@@ -7247,8 +7823,11 @@ class App(tk.Tk):
         set_autostart(self.v_autostart.get(), minimized=self.v_start_minimized.get())
         self.limiter.set_limit(self._current_limit())
         prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
-        if self.uploader and hasattr(self.uploader, "set_priority_mode"):
-            self.uploader.set_priority_mode(prio_mode)
+        if self.uploader is not None:
+            if hasattr(self.uploader, "set_priority_mode"):
+                self.uploader.set_priority_mode(prio_mode)
+            self.uploader.split_large_files = bool(self.v_split_large_files.get())
+            self.uploader.split_chunk_mb = clamp_split_chunk_mb(self.v_split_chunk_mb.get())
         if self.drive_uploader and hasattr(self.drive_uploader, "set_priority_mode"):
             self.drive_uploader.set_priority_mode(prio_mode)
         self._save()
@@ -7301,6 +7880,11 @@ class App(tk.Tk):
         if "token" in cfg: self.v_token.set(str(cfg["token"]))
         if "chat_id" in cfg: self.v_chat.set(str(cfg["chat_id"]))
         if "caption_template" in cfg: self.v_caption_template.set(str(cfg["caption_template"]))
+        if "split_large_files" in cfg: self.v_split_large_files.set(bool(cfg["split_large_files"]))
+        if "split_chunk_mb" in cfg:
+            cmb = clamp_split_chunk_mb(cfg["split_chunk_mb"])
+            self.v_split_chunk_mb.set(str(cmb))
+            self.v_split_chunk_label.set(f"{cmb} MB")
         if "telegram_enabled" in cfg: self.v_telegram_enabled.set(bool(cfg["telegram_enabled"]))
         if "drive_enabled" in cfg: self.v_drive_enabled.set(bool(cfg["drive_enabled"]))
         if "drive_credentials" in cfg: self.v_drive_credentials.set(str(cfg["drive_credentials"]))
@@ -7542,9 +8126,126 @@ class App(tk.Tk):
         )
         draw_capsule_bar(bar, q_info["pct"], C["prog_bg"], fill_c)
 
+    def _apply_split_chunk_choice(self, value: str):
+        mb = clamp_split_chunk_mb(value)
+        self.v_split_chunk_mb.set(str(mb))
+        self.v_split_chunk_label.set(f"{mb} MB")
+        if self.uploader is not None:
+            self.uploader.split_chunk_mb = mb
+        self._save()
+        self._log(f"🧩  Telegram split chunk size set to {mb} MB.", "sub")
+        self._show_toast(f"Split chunk size: {mb} MB", "info")
+
+    def _toggle_split_large_files(self):
+        new_val = not bool(self.v_split_large_files.get())
+        self.v_split_large_files.set(new_val)
+        if self.uploader is not None:
+            self.uploader.split_large_files = new_val
+        self._save()
+        self._log(f"🧩  Telegram Large-File Auto-Split (>50 MB) {'enabled' if new_val else 'disabled'}.", "accent2")
+        self._show_toast(f"Auto-Split >50 MB: {'ON' if new_val else 'OFF'}", "done" if new_val else "info")
+        self._render_page()
+
     def _sync_limiter_pause(self):
-        effective = bool(self.paused or self._quiet_paused or self._quota_paused)
+        effective = bool(self.paused or self._quiet_paused or self._quota_paused or self._snooze_paused)
         self.limiter.set_paused(effective)
+
+    def _snooze_backup(self, minutes: int):
+        mins = parse_snooze_minutes(minutes)
+        if mins <= 0:
+            self._cancel_snooze()
+            return
+        if not self.running:
+            self._log("⚠  Start backup before snoozing.", "warn")
+            self._show_toast("Start backup first to snooze", "warn")
+            return
+        self._snooze_until = time.time() + mins * 60
+        self._snooze_paused = True
+        self._sync_limiter_pause()
+        snz = evaluate_snooze_state(self._snooze_until)
+        self.v_status.set(f"⏱️  Snoozed ({snz['remaining_label']})")
+        self._refresh_snooze_button()
+        self._refresh_status_colors()
+        self._log(f"⏱️  Backups snoozed for {mins} min — auto-resumes automatically.", "warn")
+        self._show_toast(f"Snoozed for {mins} min", "info", action_label="Resume Now", action_cmd=self._cancel_snooze)
+        self._schedule_snooze_tick()
+
+    def _cancel_snooze(self, silent: bool = False):
+        if self._snooze_after_id is not None:
+            try:
+                self.after_cancel(self._snooze_after_id)
+            except tk.TclError:
+                pass
+            self._snooze_after_id = None
+        was_snoozed = self._snooze_paused or self._snooze_until is not None
+        self._snooze_until = None
+        self._snooze_paused = False
+        self._sync_limiter_pause()
+        if self.running and not self.paused and not self._quiet_paused and not self._quota_paused:
+            self.v_status.set("🟢  Watching…")
+        self._refresh_snooze_button()
+        self._refresh_status_colors()
+        if was_snoozed and not silent:
+            self._log("▶  Snooze ended — uploads resumed.", "done")
+            self._show_toast("Snooze cancelled — watching live", "done")
+
+    def _refresh_snooze_button(self):
+        btn = getattr(self, "btn_snooze", None)
+        if not btn:
+            return
+        try:
+            if not btn.winfo_exists():
+                return
+            C = self.C
+            if self._snooze_paused:
+                snz = evaluate_snooze_state(self._snooze_until)
+                btn.configure(text=f"⏱️ {snz['remaining_label']} ▾", bg=C["warn"], fg=C["btn_fg_dark"])
+            else:
+                btn.configure(text="⏱️ Snooze ▾", bg=C["tag"], fg=C["text"])
+        except tk.TclError:
+            pass
+
+    def _schedule_snooze_tick(self):
+        if self._snooze_after_id is not None:
+            try:
+                self.after_cancel(self._snooze_after_id)
+            except tk.TclError:
+                pass
+            self._snooze_after_id = None
+        if self._snooze_until is None or not self.running:
+            return
+        try:
+            self._snooze_after_id = self.after(1000, self._snooze_tick)
+        except tk.TclError:
+            pass
+
+    def _snooze_tick(self):
+        self._snooze_after_id = None
+        if not self.running or self._snooze_until is None:
+            self._snooze_paused = False
+            self._snooze_until = None
+            self._sync_limiter_pause()
+            self._refresh_snooze_button()
+            return
+        snz = evaluate_snooze_state(self._snooze_until)
+        if snz["expired"]:
+            self._snooze_until = None
+            self._snooze_paused = False
+            self._sync_limiter_pause()
+            if not self.paused and not self._quiet_paused and not self._quota_paused:
+                self.v_status.set("🟢  Watching…")
+            self._refresh_snooze_button()
+            self._refresh_status_colors()
+            self._log("⏰  Snooze timer finished — uploads resumed automatically.", "done")
+            self._notify("Snooze ended", "TelegramBackup resumed watching automatically.")
+            self._show_toast("Snooze finished — uploads resumed", "done")
+            return
+        self._snooze_paused = True
+        if not self.paused and not self._quiet_paused and not self._quota_paused:
+            self.v_status.set(f"⏱️  Snoozed ({snz['remaining_label']})")
+        self._refresh_snooze_button()
+        self._refresh_dashboard_context()
+        self._schedule_snooze_tick()
 
     def _override_daily_quota(self):
         if not self.running or not self._quota_paused:
@@ -7583,13 +8284,16 @@ class App(tk.Tk):
         elif not q_info["paused"] and self._quota_paused:
             self._quota_paused = False
             self._sync_limiter_pause()
-            if not self.paused and not self._quiet_paused:
+            if not self.paused and not self._quiet_paused and not self._snooze_paused:
                 self.v_status.set("🟢  Watching…")
             self._refresh_status_colors()
             self._log("☀️  Daily upload quota cleared — uploads resumed.", "done")
 
     def _pause_resume(self):
         if not self.running:
+            return
+        if self._snooze_paused:
+            self._cancel_snooze()
             return
         self.paused = not self.paused
         self._sync_limiter_pause()
@@ -7649,7 +8353,7 @@ class App(tk.Tk):
         elif (not in_quiet or self._quiet_override) and self._quiet_paused:
             self._quiet_paused = False
             self._sync_limiter_pause()
-            if not self.paused and not self._quota_paused:
+            if not self.paused and not self._quota_paused and not self._snooze_paused:
                 self.v_status.set("🟢  Watching…")
                 self._refresh_status_colors()
                 self._log("☀️  Quiet Hours ended — uploads resumed.", "done")
@@ -7717,7 +8421,7 @@ class App(tk.Tk):
         self._post_ui(self._set_status_ui, text)
 
     def _set_status_ui(self, text):
-        if self._quiet_paused or self._quota_paused:
+        if self._quiet_paused or self._quota_paused or self._snooze_paused:
             return
         self.v_status.set(("🟢  " + str(text))[:68])
 
@@ -8532,6 +9236,8 @@ class App(tk.Tk):
                 except Exception:
                     gd_hist = set()
 
+            split_enabled = bool(self.v_split_large_files.get())
+
             def _worker():
                 tg_paths, gd_paths = extract_history_paths(tg_hist, gd_hist)
                 res = collect_pending_files(
@@ -8545,6 +9251,7 @@ class App(tk.Tk):
                     limit=1000,
                     stop_event=stop_ev,
                     folder_destinations=dict(self.folder_destinations),
+                    split_large_files=split_enabled,
                 )
 
                 def _apply():
@@ -8724,6 +9431,9 @@ class App(tk.Tk):
             elif action == "override_quota":
                 self._override_daily_quota()
                 _run_async()
+            elif action == "cancel_snooze":
+                self._cancel_snooze()
+                _run_async()
 
         def _render_report(report: dict):
             try:
@@ -8756,6 +9466,8 @@ class App(tk.Tk):
                 "retry_failed": "Retry Failed",
                 "start_backup": "Start Backup",
                 "resume_or_override": "Resume Now",
+                "override_quota": "Override Today",
+                "cancel_snooze": "Resume Now",
             }
             for idx, chk in enumerate(report.get("checks", [])):
                 st = chk.get("status", "ok")
@@ -8877,6 +9589,7 @@ class App(tk.Tk):
                     daily_quota_mb=self._current_quota_mb(),
                     today_bytes=int(self.stats.snapshot().get("data", {}).get("today", {}).get("bytes", 0) or 0),
                     quota_overridden_date=self._quota_override_date,
+                    snooze_until=self._snooze_until,
                 )
                 if not stop_ev.is_set():
                     self._post_ui(_render_report, report)
@@ -9565,6 +10278,8 @@ class App(tk.Tk):
             except Exception:
                 snap_gd = set()
 
+            split_enabled = bool(self.v_split_large_files.get())
+
             def _worker():
                 rep = detect_modified_files(
                     target_folders,
@@ -9577,6 +10292,7 @@ class App(tk.Tk):
                     limit=500,
                     stop_event=stop_ev,
                     folder_destinations=folder_dests,
+                    split_large_files=split_enabled,
                 )
                 if not stop_ev.is_set() and not rep.get("cancelled"):
                     self._post_ui(_render_report, rep)
@@ -9864,12 +10580,18 @@ class App(tk.Tk):
             {"title": "Go to Settings", "category": "Navigation", "keywords": "token credentials quiet hours", "shortcut": "Ctrl+7", "cmd": lambda: self._switch_tab("settings")},
             {"title": "Stop Backup" if self.running else "Start Backup", "category": "Engine", "keywords": "run watch engine toggle", "shortcut": "", "cmd": self._stop_backup if self.running else self._start_backup},
             {"title": "Resume Transfers" if self.paused else "Pause Transfers", "category": "Engine", "keywords": "pause resume hold", "shortcut": "Ctrl+P", "cmd": self._pause_resume},
+            {"title": "Snooze Backups for 15 Minutes", "category": "Engine", "keywords": "snooze pause timer 15m", "shortcut": "", "cmd": lambda: self._snooze_backup(15)},
+            {"title": "Snooze Backups for 30 Minutes", "category": "Engine", "keywords": "snooze pause timer 30m", "shortcut": "", "cmd": lambda: self._snooze_backup(30)},
+            {"title": "Snooze Backups for 1 Hour", "category": "Engine", "keywords": "snooze pause timer 1h 60m", "shortcut": "", "cmd": lambda: self._snooze_backup(60)},
+            {"title": "Cancel Snooze / Resume Now", "category": "Engine", "keywords": "snooze cancel resume", "shortcut": "", "cmd": self._cancel_snooze},
             {"title": "Quick Upload File…", "category": "Engine", "keywords": "send file upload manual", "shortcut": "Ctrl+U", "cmd": self._quick_upload_file},
             {"title": "Zip & Upload Folder…", "category": "Engine", "keywords": "archive compress folder zip upload", "shortcut": "Ctrl+Shift+Z", "cmd": self._zip_and_upload_folder},
+            {"title": "Toggle Telegram Auto-Split (>50 MB)", "category": "Engine", "keywords": "split large files 50mb parts chunk", "shortcut": "", "cmd": self._toggle_split_large_files},
             {"title": "Upload Existing / Scan Now", "category": "Engine", "keywords": "scan upload all folders", "shortcut": "", "cmd": self._upload_all},
             {"title": "Cycle Upload Speed Limit", "category": "Engine", "keywords": "bandwidth throttle mbps kbps", "shortcut": "", "cmd": self._cycle_quick_speed},
             {"title": "Cycle Daily Upload Quota", "category": "Engine", "keywords": "quota cap daily mb gb limit", "shortcut": "", "cmd": self._cycle_daily_quota},
             {"title": "Cycle Upload Queue Priority", "category": "Engine", "keywords": "priority order fifo smallest largest", "shortcut": "", "cmd": self._cycle_queue_priority},
+            {"title": "Reassemble Split Telegram Parts…", "category": "Tools", "keywords": "join merge part001 split recover restore", "shortcut": "", "cmd": self._open_split_reassembler},
             {"title": "Backup Audit Report & Recent Transfers", "category": "Tools", "keywords": "report html markdown timeline history", "shortcut": "Ctrl+R", "cmd": self._open_backup_report},
             {"title": "Storage Footprint & Large-File Analyzer", "category": "Tools", "keywords": "disk size category 50mb", "shortcut": "", "cmd": self._open_storage_analyzer},
             {"title": "Detect Modified Since Backup", "category": "Tools", "keywords": "changed edited drift reupload hash", "shortcut": "Ctrl+M", "cmd": self._open_modified_detector},
@@ -10083,6 +10805,158 @@ class App(tk.Tk):
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         self._last_shortcuts_dlg = dlg
 
+    def _open_split_reassembler(self):
+        """Open a clean off-thread modal to join downloaded .part001/.part002 files."""
+        prev = getattr(self, "_last_reassemble_dlg", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Reassemble Split Telegram Parts")
+        dlg.geometry("620x420")
+        dlg.minsize(520, 360)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        stop_ev = threading.Event()
+        dlg.protocol("WM_DELETE_WINDOW", lambda: (stop_ev.set(), dlg.destroy()))
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 10))
+        tk.Label(hdr, text="🧩  Reassemble Split Telegram Parts", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(
+            hdr,
+            text="Select the first part (.part001) downloaded from Telegram to rebuild the original file with MD5 verification.",
+            font=("Segoe UI", 9),
+            bg=C["bg"],
+            fg=C["sub"],
+        ).pack(anchor="w", pady=(2, 0))
+
+        card = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        card.pack(fill="x", padx=20, pady=(0, 10))
+        card.grid_columnconfigure(0, weight=1)
+        tk.Frame(card, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
+
+        v_first = tk.StringVar()
+        v_out = tk.StringVar()
+        v_info = tk.StringVar(value="Choose a .part001 file to detect all contiguous parts in that folder.")
+        r_state = {"parts": []}
+
+        def _inspect_parts(*_a):
+            p = v_first.get().strip()
+            parts = discover_split_parts(p) if p else []
+            r_state["parts"] = parts
+            if not parts:
+                v_info.set("No contiguous .part001/.part002 parts detected yet.")
+                return
+            tot_b = 0
+            for pp in parts:
+                try:
+                    tot_b += os.path.getsize(pp)
+                except OSError:
+                    pass
+            v_info.set(f"Detected {len(parts)} part(s) • Combined size: {format_bytes(tot_b)}")
+            if not v_out.get().strip():
+                m = re.match(r"^(.*)\.part\d{3,}$", parts[0], re.IGNORECASE)
+                if m:
+                    v_out.set(m.group(1))
+
+        def _pick_first():
+            p = filedialog.askopenfilename(
+                parent=dlg,
+                title="Select first split part (.part001)",
+                filetypes=[("Split parts", "*.part*"), ("All files", "*.*")],
+            )
+            if p:
+                v_first.set(p)
+                _inspect_parts()
+
+        def _pick_out():
+            init_name = os.path.basename(v_out.get().strip() or "reassembled_file")
+            p = filedialog.asksaveasfilename(parent=dlg, title="Save reassembled file as", initialfile=init_name)
+            if p:
+                v_out.set(p)
+
+        tk.Label(card, text="FIRST SPLIT PART (.part001)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 2))
+        row1 = tk.Frame(card, bg=C["card"])
+        row1.grid(row=2, column=0, sticky="ew", padx=14)
+        row1.grid_columnconfigure(0, weight=1)
+        self._style_entry(tk.Entry(row1, textvariable=v_first, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat")).grid(row=0, column=0, sticky="ew", ipady=6)
+        self._big_btn(row1, "Browse…", _pick_first, bg=C["tag"], fg=C["text"], padx=10, pady=5, font=("Segoe UI", 8, "bold")).grid(row=0, column=1, padx=(6, 0))
+
+        tk.Label(card, textvariable=v_info, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=3, column=0, sticky="w", padx=14, pady=(6, 6))
+
+        tk.Label(card, text="OUTPUT FILE PATH", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=4, column=0, sticky="w", padx=14, pady=(4, 2))
+        row2 = tk.Frame(card, bg=C["card"])
+        row2.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 14))
+        row2.grid_columnconfigure(0, weight=1)
+        self._style_entry(tk.Entry(row2, textvariable=v_out, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat")).grid(row=0, column=0, sticky="ew", ipady=6)
+        self._big_btn(row2, "Save As…", _pick_out, bg=C["tag"], fg=C["text"], padx=10, pady=5, font=("Segoe UI", 8, "bold")).grid(row=0, column=1, padx=(6, 0))
+
+        status_lbl = tk.Label(dlg, text="Ready.", font=("Segoe UI", 9), bg=C["bg"], fg=C["sub"], anchor="w")
+        status_lbl.pack(fill="x", padx=20, pady=(0, 10))
+
+        foot = tk.Frame(dlg, bg=C["bg"])
+        foot.pack(fill="x", padx=20, pady=(0, 16))
+
+        def _run_reassemble():
+            parts = r_state["parts"] or discover_split_parts(v_first.get().strip())
+            out_p = v_out.get().strip()
+            if not parts:
+                messagebox.showwarning("No parts", "Select a valid .part001 file first.", parent=dlg)
+                return
+            if not out_p:
+                messagebox.showwarning("Output missing", "Choose an output file path first.", parent=dlg)
+                return
+            run_btn.configure(state="disabled")
+            status_lbl.configure(text=f"⏳  Reassembling {len(parts)} part(s) off main thread…", fg=C["accent"])
+
+            def _worker():
+                try:
+                    res = reassemble_split_parts(parts, out_p, stop_event=stop_ev)
+                except Exception as exc:
+                    def _err(e=exc):
+                        if dlg.winfo_exists():
+                            run_btn.configure(state="normal")
+                            status_lbl.configure(text=f"❌  Reassembly failed: {e}", fg=C["err"])
+                    self._post_ui(_err)
+                    return
+
+                def _done():
+                    if not dlg.winfo_exists():
+                        return
+                    run_btn.configure(state="normal")
+                    if res.get("cancelled"):
+                        status_lbl.configure(text="⏹  Reassembly cancelled.", fg=C["warn"])
+                        return
+                    status_lbl.configure(
+                        text=f"✅  Reassembled {res['parts_used']} part(s) → {format_bytes(res['total_bytes'])} • MD5: {res['md5'][:12]}…",
+                        fg=C["done"],
+                    )
+                    self._log(f"🧩  Reassembled {os.path.basename(res['output_path'])} ({format_bytes(res['total_bytes'])}, MD5 {res['md5']})", "done")
+                    self._show_toast("Split file reassembled", "done")
+
+                self._post_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        run_btn = self._big_btn(foot, "🧩  Reassemble File", _run_reassemble, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=8, font=("Segoe UI", 9, "bold"))
+        run_btn.pack(side="left")
+        self._big_btn(foot, "📂  Open Output Folder", lambda: open_in_explorer(os.path.dirname(v_out.get().strip()) or os.path.dirname(v_first.get().strip())), bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(8, 0))
+        self._big_btn(foot, "Close", lambda: (stop_ev.set(), dlg.destroy()), bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        v_first.trace_add("write", _inspect_parts)
+        dlg._reasm_first_var = v_first
+        dlg._reasm_out_var = v_out
+        dlg._reasm_info_var = v_info
+        dlg._reasm_inspect = _inspect_parts
+        dlg._reasm_state = r_state
+        dlg.bind("<Escape>", lambda _e: (stop_ev.set(), dlg.destroy()))
+        self._last_reassemble_dlg = dlg
+
     # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
 
     def _start_backup(self):
@@ -10137,6 +11011,9 @@ class App(tk.Tk):
                 self.cancel_event,
                 caption_template=raw_tpl,
                 priority_mode=prio_mode,
+                split_large_files=bool(self.v_split_large_files.get()),
+                split_chunk_mb=clamp_split_chunk_mb(self.v_split_chunk_mb.get()),
+                split_staging_dir=self._split_staging_dir,
             )
             self.uploader.MAX_RETRIES = safe_int(self.v_retry_count.get(), 5, 1)
             self.uploader.DELAY = safe_float(self.v_retry_delay.get(), 1.5, 0.0)
@@ -10257,6 +11134,7 @@ class App(tk.Tk):
         self._quiet_paused = False
         self._quiet_override = False
         self._quota_paused = False
+        self._cancel_snooze(silent=True)
         for zp in list(self._staged_archives):
             try:
                 if os.path.isfile(zp):
@@ -10264,6 +11142,7 @@ class App(tk.Tk):
             except OSError:
                 pass
         self._staged_archives.clear()
+        cleanup_stale_splits(self._split_staging_dir, 0.0)
         self.v_status.set("⏹  Stopped")
         self.v_current.set("Idle — backup stopped")
         self.v_destination.set("—")
@@ -10296,6 +11175,8 @@ class App(tk.Tk):
                 fg=C["btn_fg_dark"] if self.paused else C["text"],
             )
             self.btn_pause._base_bg = C["warn"] if self.paused else C["tag"]
+        if hasattr(self, "btn_snooze") and self.btn_snooze.winfo_exists():
+            self.btn_snooze.config(state="normal" if self.running else "disabled")
 
     def _restart_backup(self):
         self._stop_backup()
@@ -10594,6 +11475,7 @@ class App(tk.Tk):
         recursive = self.v_sub.get()
         tg_enabled = self.v_telegram_enabled.get()
         drive_enabled = self.v_drive_enabled.get()
+        split_enabled = bool(self.v_split_large_files.get())
         folder_dests = dict(self.folder_destinations)
         if self.uploader and hasattr(self.uploader, "history"):
             with self.uploader.history._lock:
@@ -10636,13 +11518,15 @@ class App(tk.Tk):
             if res["sample_eligible"]:
                 sample_box.insert("end", f"Sample files ready to upload (showing {len(res['sample_eligible'])} of {res['eligible_files']:,}):\n\n")
                 for entry in res["sample_eligible"]:
-                    note = "  [Drive only: >50 MB]" if entry["oversized_tg"] else ""
+                    note = "  [Drive only: >50 MB]" if entry["oversized_tg"] else ("  [Telegram Auto-Split]" if entry.get("split_tg") else "")
                     sample_box.insert("end", f"  {format_bytes(entry['size']):>10}  {entry['path']}{note}\n")
             else:
                 sample_box.insert("end", "No new files pending upload — everything eligible is already backed up.")
             sample_box.configure(state="disabled")
             if res["eligible_files"] > 0 and self.running:
                 queue_btn.configure(state="normal")
+
+        split_enabled = bool(self.v_split_large_files.get())
 
         def _worker():
             res = preview_backup_scan(
@@ -10655,6 +11539,7 @@ class App(tk.Tk):
                 drive_enabled=drive_enabled,
                 stop_event=stop_ev,
                 folder_destinations=folder_dests,
+                split_large_files=split_enabled,
             )
             if not stop_ev.is_set():
                 self._post_ui(_render_result, res)
@@ -10720,6 +11605,7 @@ class App(tk.Tk):
         file_filter = self._build_file_filter()
         tg_enabled = self.v_telegram_enabled.get()
         drive_enabled = self.v_drive_enabled.get()
+        split_enabled = bool(self.v_split_large_files.get())
         folder_dests = dict(self.folder_destinations)
         if self.uploader and hasattr(self.uploader, "history"):
             with self.uploader.history._lock:
@@ -10763,6 +11649,7 @@ class App(tk.Tk):
                         drive_enabled=drive_enabled,
                         stop_event=self._scan_stop,
                         folder_destinations=folder_dests,
+                        split_large_files=split_enabled,
                     )
                     counts[folder] = cov["total_files"]
                     coverages[folder] = cov
@@ -10830,6 +11717,9 @@ class App(tk.Tk):
             pending = self.v_queue.get()
             if not self.running:
                 state = "Stopped"
+            elif self._snooze_paused:
+                snz = evaluate_snooze_state(self._snooze_until)
+                state = f"Snoozed ({snz['remaining_label']})"
             elif self._quiet_paused:
                 state = "Quiet Hours"
             elif self.paused:
@@ -10852,6 +11742,9 @@ class App(tk.Tk):
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Open", self._tray_open, default=True),
                 pystray.MenuItem("Pause / Resume", lambda _i, _it: self.after(0, self._pause_resume)),
+                pystray.MenuItem("Snooze 15 min", lambda _i, _it: self.after(0, lambda: self._snooze_backup(15))),
+                pystray.MenuItem("Snooze 30 min", lambda _i, _it: self.after(0, lambda: self._snooze_backup(30))),
+                pystray.MenuItem("Snooze 1 hour", lambda _i, _it: self.after(0, lambda: self._snooze_backup(60))),
                 pystray.MenuItem("Stop", lambda _i, _it: self.after(0, self._stop_backup)),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit", self._tray_quit),
@@ -11008,6 +11901,8 @@ class App(tk.Tk):
             "token": self.v_token.get().strip(),
             "chat_id": self.v_chat.get().strip(),
             "caption_template": self.v_caption_template.get(),
+            "split_large_files": bool(self.v_split_large_files.get()),
+            "split_chunk_mb": clamp_split_chunk_mb(self.v_split_chunk_mb.get()),
             "telegram_enabled": self.v_telegram_enabled.get(),
             "drive_enabled": self.v_drive_enabled.get(),
             "drive_credentials": self.v_drive_credentials.get().strip(),

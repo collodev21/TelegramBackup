@@ -33,16 +33,21 @@ from telegram_backup_v3 import (
     annotate_history_existence,
     build_telegram_caption,
     classify_file_category,
+    clamp_split_chunk_mb,
+    cleanup_split_parts,
     cleanup_stale_archives,
+    cleanup_stale_splits,
     clear_upload_history,
     collect_pending_files,
     compute_folder_coverage,
     count_files,
     create_folder_archive,
     detect_modified_files,
+    discover_split_parts,
     estimate_eta,
     evaluate_backup_readiness,
     evaluate_daily_quota,
+    evaluate_snooze_state,
     export_config_file,
     export_backup_report_html,
     export_backup_report_md,
@@ -68,6 +73,7 @@ from telegram_backup_v3 import (
     format_limit,
     format_queue_priority,
     format_rescan_interval,
+    format_snooze_remaining,
     generate_backup_audit_report,
     import_config_file,
     is_in_quiet_hours,
@@ -83,13 +89,16 @@ from telegram_backup_v3 import (
     parse_limit,
     parse_queue_priority,
     parse_rescan_interval,
+    parse_snooze_minutes,
     preview_backup_scan,
+    reassemble_split_parts,
     remove_history_keys,
     resolve_folder_route,
     scan_duplicate_files,
     should_run_auto_rescan,
     should_run_scheduled_scan,
     sort_queue_items,
+    split_file_into_chunks,
     summarize_queue_items,
 )
 
@@ -1316,7 +1325,7 @@ def test_v511_priority_queue_recent_transfers_and_audit_report():
 
 
 def test_v512_daily_quota_and_filtered_archive():
-    assert VERSION == "v5.12"
+    assert VERSION.startswith("v5.")
 
     # 1. Quota parsing, formatting & evaluation
     assert parse_data_quota(0) == 0
@@ -1406,6 +1415,127 @@ def test_v512_daily_quota_and_filtered_archive():
         assert removed == 1 and not old_zip.exists() and out_zip.exists()
 
 
+def test_v513_large_file_split_and_timed_snooze():
+    assert VERSION == "v5.13"
+
+    # 1. Chunk size clamping
+    assert clamp_split_chunk_mb(45) == 45
+    assert clamp_split_chunk_mb("35 MB") == 35
+    assert clamp_split_chunk_mb(1) == 5
+    assert clamp_split_chunk_mb(99) == 49
+    assert clamp_split_chunk_mb("bad") == 45
+    assert clamp_split_chunk_mb(True) == 45
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 2. Split + discover + reassemble + cleanup round-trip
+        src = Path(tmp) / "archive_sample.bin"
+        payload = (b"TelegramBackup-v5.13-Chunk-Test-" * 4000) + b"TAIL"
+        src.write_bytes(payload)
+        orig_md5 = fhash(str(src))
+
+        stage = Path(tmp) / "stage"
+        split_res = split_file_into_chunks(
+            str(src),
+            str(stage),
+            chunk_mb=45,
+            chunk_bytes_override=40000,
+        )
+        assert split_res["cancelled"] is False
+        assert split_res["total_bytes"] == len(payload)
+        assert split_res["orig_md5"] == orig_md5
+        assert split_res["part_count"] >= 3
+        parts = split_res["parts"]
+        assert parts[0].endswith(".part001")
+        assert discover_split_parts(parts[0]) == parts
+
+        restored = Path(tmp) / "out" / "archive_restored.bin"
+        re_res = reassemble_split_parts(parts[0], str(restored))
+        assert re_res["cancelled"] is False
+        assert re_res["parts_used"] == len(parts)
+        assert re_res["total_bytes"] == len(payload)
+        assert re_res["md5"] == orig_md5
+        assert restored.read_bytes() == payload
+
+        # Cancelled split cleans partial output
+        stop_ev = threading.Event()
+        stop_ev.set()
+        cancel_res = split_file_into_chunks(str(src), str(stage / "c"), chunk_bytes_override=40000, stop_event=stop_ev)
+        assert cancel_res["cancelled"] is True and cancel_res["parts"] == []
+
+        # Stale split cleanup + explicit cleanup
+        old_part = stage / "stale.bin.part001"
+        old_part.write_bytes(b"123")
+        old_t = time.time() - 48 * 3600
+        os.utime(old_part, (old_t, old_t))
+        assert cleanup_stale_splits(str(stage), max_age_hours=24.0) == 1
+        assert cleanup_split_parts(parts) == len(parts)
+
+        # 3. Uploader backward compatibility & split configuration
+        cbs = {
+            "log": lambda *_: None,
+            "stat": lambda *_: None,
+            "count": lambda *_: None,
+            "skip": lambda *_: None,
+            "speed": lambda *_: None,
+        }
+        up_default = Uploader("tok", "chat", cbs, history_path=str(Path(tmp) / "h1.json"))
+        assert up_default.split_large_files is False and up_default.split_chunk_mb == 45
+        up_split = Uploader("tok", "chat", cbs, history_path=str(Path(tmp) / "h2.json"), split_large_files=True, split_chunk_mb=35)
+        assert up_split.split_large_files is True and up_split.split_chunk_mb == 35
+
+        # 4. Scanner integration with >50 MB sparse file (split_large_files False vs True)
+        scan_dir = Path(tmp) / "scan"
+        scan_dir.mkdir()
+        big_file = scan_dir / "big_clip.mp4"
+        with open(big_file, "wb") as handle:
+            handle.seek(52 * 1024 * 1024)
+            handle.write(b"1")
+        ff = FileFilter(exts=[], smart_ignore=True)
+
+        prev_off = preview_backup_scan([str(scan_dir)], ff, tg_enabled=True, drive_enabled=False, split_large_files=False)
+        assert prev_off["oversized_telegram"] == 1 and prev_off["eligible_files"] == 0
+        prev_on = preview_backup_scan([str(scan_dir)], ff, tg_enabled=True, drive_enabled=False, split_large_files=True)
+        assert prev_on["oversized_telegram"] == 0 and prev_on["eligible_files"] == 1
+        assert prev_on["sample_eligible"][0]["split_tg"] is True
+
+        pend_off = collect_pending_files([str(scan_dir)], ff, tg_enabled=True, drive_enabled=False, split_large_files=False)
+        assert pend_off["total_pending"] == 0
+        pend_on = collect_pending_files([str(scan_dir)], ff, tg_enabled=True, drive_enabled=False, split_large_files=True)
+        assert pend_on["total_pending"] == 1 and pend_on["items"][0]["dest_label"] == "Telegram (Split)"
+
+        cov_off = compute_folder_coverage(str(scan_dir), ff, tg_enabled=True, drive_enabled=False, split_large_files=False)
+        assert cov_off["eligible_files"] == 0
+        cov_on = compute_folder_coverage(str(scan_dir), ff, tg_enabled=True, drive_enabled=False, split_large_files=True)
+        assert cov_on["eligible_files"] == 1 and cov_on["pending_files"] == 1
+
+        # 5. Timed Backup Snooze parsing, countdown & diagnostics
+        assert parse_snooze_minutes(15) == 15
+        assert parse_snooze_minutes("30m") == 30
+        assert parse_snooze_minutes("1 hour") == 60
+        assert parse_snooze_minutes("2h") == 120
+        assert parse_snooze_minutes("off") == 0
+        assert format_snooze_remaining(75) == "1m 15s"
+        assert format_snooze_remaining(3665) == "1h 01m"
+
+        idle_s = evaluate_snooze_state(None, now_ts=1000.0)
+        assert idle_s["active"] is False and idle_s["expired"] is False
+        act_s = evaluate_snooze_state(1900.0, now_ts=1000.0)
+        assert act_s["active"] is True and act_s["remaining_label"] == "15m 00s"
+        exp_s = evaluate_snooze_state(1000.0, now_ts=1001.0)
+        assert exp_s["active"] is False and exp_s["expired"] is True
+
+        diag_snz = evaluate_backup_readiness(
+            watch_folders=[tmp],
+            tg_enabled=True,
+            tg_configured=True,
+            running=True,
+            paused=True,
+            snooze_until=time.time() + 600,
+        )
+        eng_chk = [c for c in diag_snz["checks"] if c["id"] == "queue_engine"]
+        assert len(eng_chk) == 1 and eng_chk[0]["action"] == "cancel_snooze" and "Snoozed" in eng_chk[0]["detail"]
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -1424,4 +1554,5 @@ if __name__ == "__main__":
     test_v510_modified_detector_and_daily_schedule()
     test_v511_priority_queue_recent_transfers_and_audit_report()
     test_v512_daily_quota_and_filtered_archive()
+    test_v513_large_file_split_and_timed_snooze()
     print("core tests passed")
