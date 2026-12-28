@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.14] — 2026-12-28
+
+### Added
+- **Per-Folder Ignore Rules & Telegram Forum Topic Routing (`folder_ignore_patterns`, `telegram_thread_id`, `folder_threads`, `parse_telegram_thread_id`, `resolve_folder_thread`, `resolve_folder_filter`, `_open_folder_rules`)**: Configure per-folder custom ignore patterns (with quick presets including `+ Installers`), destination routing, and Telegram Supergroup Forum Topic / thread IDs (supporting numeric IDs or `https://t.me/c/.../42` links) globally in **Settings → Telegram Connection** or per folder via **Backup Sources → ⚙️ Rules**. Respected automatically by `Uploader`, `FolderWatcher`, `preview_backup_scan`, `collect_pending_files`, `compute_folder_coverage`, `detect_modified_files`, `scan_duplicate_files`, `analyze_storage_footprint`, and `create_folder_archive`.
+- **File Age Cutoff Filter (`max_age_days`, `parse_max_age_days`, `format_max_age_days`, `_set_max_age_preset`)**: Skip legacy files older than N days (`Off`, `1d`, `7d`, `30d`, `90d`, `1y`, or custom day counts) in **File Filters → File Size, Age & Change Detection**, enforced across `FileFilter.should_include_file`, `FileFilter.explain`, `FolderWatcher`, Dry-Run Preview (`filtered_reasons["max_age"]`), Pending Explorer, Coverage Telemetry, and Filtered Folder Zip.
+
+### UI Polish
+- **Dashboard Coverage Capsule Meter & Live Speed-Limit Sync**: Added an interactive rounded overall backup coverage capsule meter (`draw_capsule_bar`) inside the Dashboard **WATCHING** card, live Hero mode chips (`📅 ≤Nd` and `💬 Topic #N`), and reactive `v_limit_badge` binding so cycling speed limits updates the Upload Speed telemetry footer immediately.
+- **Unified 3 px Accent Bars & Backup Sources Rule Badges**: Added consistent 3 px color-coded top accent bars across all **File Filters** and **Settings** cards, quick age-cutoff preset buttons, and inline `💬 Topic #N` / `🛡️ N rules` badges with a dedicated **Folder Rules & Routing** modal in **Backup Sources** across both Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.13] — 2026-12-27
 
 ### Added

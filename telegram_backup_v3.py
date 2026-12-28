@@ -1,28 +1,28 @@
 """
-TelegramBackup v5.13
+TelegramBackup v5.14
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.13
+Version : 5.14
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.13 Highlights:
-  - Smart Large-File Auto-Split & Reassembler (split_large_files, split_chunk_mb,
-    split_file_into_chunks, reassemble_split_parts): optionally split >50 MB
-    files into Telegram-safe .part001/.part002 chunks (default 45 MB) off-thread
-    with shared BandwidthLimiter throttling, automatic temp cleanup, duplicate
-    MD5 deduplication on the original file, and a built-in Split File
-    Reassembler dialog.
-  - Timed Backup Snooze (SNOOZE_PRESETS, parse_snooze_minutes,
-    format_snooze_remaining, evaluate_snooze_state): temporarily snooze uploads
-    for 15m / 30m / 1h / 2h from the Dashboard, System Tray, or Command Palette
-    with a live Hero countdown and automatic resume on expiry.
-  - Modern UI Upgrades: Hero telemetry status pills, Destinations reliability
-    meters & quick Auto-Split toggle, SpeedGraph average-speed reference line,
-    and 3 px color-coded accent bars across Settings cards in Dark & Light themes.
+v5.14 Highlights:
+  - Per-Folder Custom Ignore Rules & Telegram Forum Topic Routing
+    (folder_ignore_patterns, telegram_thread_id, folder_threads,
+    parse_telegram_thread_id, resolve_folder_thread, resolve_folder_filter):
+    set folder-specific ignore patterns and route uploads to specific Telegram
+    Supergroup Forum Topics globally or per watched folder via Backup Sources
+    -> Rules, respected across watchers, scans, and all analyzers.
+  - File Age Cutoff Filter (max_age_days, parse_max_age_days, format_max_age_days):
+    skip legacy files older than N days (Off, 1d, 7d, 30d, 90d, 365d, or custom)
+    in FileFilter, live watchers, Dry-Run Preview, Pending Explorer, and Zip.
+  - Modern UI Upgrades: live Dashboard overall backup coverage capsule meter,
+    real-time speed-limit telemetry sync, Hero age/topic mode pills, Folder Rules
+    modal & badges in Backup Sources, and unified 3 px card accent stripes across
+    File Filters & Settings in Dark and Light themes.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -101,7 +101,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.13"
+VERSION      = "v5.14"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -126,6 +126,11 @@ IGNORE_PRESETS = {
     "Logs & Temp": ["*.log", "*.bak", "*.old", "*.swp", "*.dmp"],
     "System Cache": ["$RECYCLE.BIN/*", "System Volume Information/*", "*.cache"],
 }
+FOLDER_RULE_PRESETS = {
+    **IGNORE_PRESETS,
+    "Installers": ["*.exe", "*.msi", "*.iso", "*.dmg"],
+}
+MAX_AGE_PRESETS = [0, 1, 7, 30, 90, 365]
 
 QUICK_SPEED_PRESETS = ["Unlimited", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s"]
 DAILY_QUOTA_PRESETS = [0, 250, 500, 1024, 2048, 5120, 10240]
@@ -555,8 +560,67 @@ def matches_ignore_patterns(path: str, smart_ignore: bool = True, custom_pattern
     return False
 
 
+def parse_max_age_days(value) -> int:
+    """Parse a max file age cutoff specification into non-negative integer days (0 = Off)."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(round(value)))
+    text = str(value or "").strip().lower()
+    if not text or text in {"off", "all", "none", "unlimited", "0", "0d"} or text.startswith("off"):
+        return 0
+    m = re.search(r"(\d+)\s*(y|yr|yrs|year|years|d|day|days)?", text)
+    if not m:
+        return 0
+    num = int(m.group(1))
+    unit = m.group(2) or "d"
+    if unit.startswith("y"):
+        return max(0, num * 365)
+    return max(0, num)
+
+
+def format_max_age_days(days) -> str:
+    """Format a max file age cutoff (days) for compact display."""
+    d = parse_max_age_days(days)
+    if d <= 0:
+        return "Off"
+    if d == 1:
+        return "1 day"
+    return f"{d} days"
+
+
+def parse_telegram_thread_id(raw) -> int | None:
+    """Parse a Telegram Supergroup Forum Topic / thread ID from an integer, string, or t.me link."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw).strip()
+    if not text or text.lower() in {"0", "none", "off", "general"}:
+        return None
+    # Support t.me/c/<chat_id>/<topic_id>[/<msg_id>] or t.me/<user>/<topic_id>[/<msg_id>]
+    m_c = re.search(r"t\.me/c/\d+/(\d+)", text, re.IGNORECASE)
+    if m_c:
+        val = int(m_c.group(1))
+        return val if val > 0 else None
+    m_u = re.search(r"t\.me/[A-Za-z0-9_]+/(\d+)", text, re.IGNORECASE)
+    if m_u:
+        val = int(m_u.group(1))
+        return val if val > 0 else None
+    if text.lstrip("#").isdigit():
+        val = int(text.lstrip("#"))
+        return val if val > 0 else None
+    return None
+
+
+def format_telegram_thread_id(value) -> str:
+    """Normalize a Telegram topic/thread ID into a clean string (empty if unset)."""
+    tid = parse_telegram_thread_id(value)
+    return str(tid) if tid is not None else ""
+
+
 class FileFilter:
-    """Centralized filter for extensions, Smart Ignore, custom globs, and min/max size."""
+    """Centralized filter for extensions, Smart Ignore, custom globs, size bounds, and file age."""
 
     def __init__(
         self,
@@ -565,6 +629,7 @@ class FileFilter:
         ignore_patterns=None,
         min_size_bytes: int = 0,
         max_size_bytes: int = 0,
+        max_age_days: int = 0,
     ):
         self.exts = {e.lower() for e in (exts or [])}
         self.smart_ignore = bool(smart_ignore)
@@ -572,6 +637,7 @@ class FileFilter:
         self._prunable_dirs = extract_prunable_dir_names(self.ignore_patterns)
         self.min_size_bytes = max(0, int(min_size_bytes or 0))
         self.max_size_bytes = max(0, int(max_size_bytes or 0))
+        self.max_age_days = parse_max_age_days(max_age_days)
 
     def should_descend(self, dir_path: str) -> bool:
         """Return False when a directory matches a directory-level ignore pattern."""
@@ -594,32 +660,57 @@ class FileFilter:
             return False, "ext"
         return True, "ok"
 
-    def should_include_file(self, path: str, size: int | None = None) -> tuple[bool, str]:
-        """Full check including optional min/max size bounds."""
+    def should_include_file(
+        self,
+        path: str,
+        size: int | None = None,
+        mtime: float | None = None,
+        now_ts: float | None = None,
+    ) -> tuple[bool, str]:
+        """Full check including optional min/max size bounds and max file age cutoff."""
         ok, reason = self.should_include_path(path)
         if not ok:
             return False, reason
-        if self.min_size_bytes or self.max_size_bytes:
-            if size is None:
+        if self.min_size_bytes or self.max_size_bytes or self.max_age_days:
+            st = None
+            if (self.min_size_bytes or self.max_size_bytes) and size is None:
                 try:
-                    size = os.path.getsize(path)
+                    st = os.stat(path)
+                    size = int(st.st_size)
                 except OSError:
                     return False, "missing"
             if self.min_size_bytes and size < self.min_size_bytes:
                 return False, "min_size"
             if self.max_size_bytes and size > self.max_size_bytes:
                 return False, "max_size"
+            if self.max_age_days > 0:
+                if mtime is None:
+                    if st is None:
+                        try:
+                            st = os.stat(path)
+                        except OSError:
+                            return False, "missing"
+                    mtime = float(st.st_mtime)
+                now = time.time() if now_ts is None else float(now_ts)
+                if (now - float(mtime)) > (self.max_age_days * 86400.0):
+                    return False, "max_age"
         return True, "ok"
 
-    def explain(self, path: str, size: int | None = None) -> tuple[bool, str]:
+    def explain(
+        self,
+        path: str,
+        size: int | None = None,
+        mtime: float | None = None,
+        now_ts: float | None = None,
+    ) -> tuple[bool, str]:
         """Return (included, human-readable reason) for a candidate path."""
         sample = str(path or "").strip()
         if not sample:
             return False, "Enter a filename or relative path to test."
-        if size is None:
+        if size is None and mtime is None:
             ok, reason = self.should_include_path(sample)
         else:
-            ok, reason = self.should_include_file(sample, size=size)
+            ok, reason = self.should_include_file(sample, size=size, mtime=mtime, now_ts=now_ts)
         if ok:
             return True, "Included — matches active filters"
         reasons = {
@@ -627,6 +718,7 @@ class FileFilter:
             "ext": f"Excluded — extension '{Path(sample).suffix.lower() or '(none)'}' not in selected categories",
             "min_size": f"Excluded — smaller than {format_bytes(self.min_size_bytes)} minimum",
             "max_size": f"Excluded — larger than {format_bytes(self.max_size_bytes)} maximum",
+            "max_age": f"Excluded — older than {format_max_age_days(self.max_age_days)} cutoff",
             "missing": "Excluded — file is missing or unreadable",
         }
         return False, reasons.get(reason, f"Excluded ({reason})")
@@ -1242,6 +1334,58 @@ def resolve_folder_route(
     return bool(tg_enabled), bool(drive_enabled)
 
 
+def _match_folder_mapping_value(path_or_folder: str, mapping: dict | None):
+    """Return the most specific configured mapping value for ``path_or_folder``."""
+    if not path_or_folder or not isinstance(mapping, dict) or not mapping:
+        return None
+    target = os.path.normcase(os.path.normpath(str(path_or_folder)))
+    best_len = -1
+    best_val = None
+    for root_raw, val in mapping.items():
+        if not root_raw:
+            continue
+        root_norm = os.path.normcase(os.path.normpath(str(root_raw)))
+        if target == root_norm or target.startswith(root_norm + os.sep):
+            if len(root_norm) > best_len:
+                best_len = len(root_norm)
+                best_val = val
+    return best_val
+
+
+def resolve_folder_thread(
+    path_or_folder: str,
+    folder_threads: dict | None = None,
+    default_thread_id: int | str | None = None,
+) -> int | None:
+    """Resolve effective Telegram Forum Topic / message_thread_id for a path or folder."""
+    matched = _match_folder_mapping_value(path_or_folder, folder_threads)
+    tid = parse_telegram_thread_id(matched)
+    if tid is not None:
+        return tid
+    return parse_telegram_thread_id(default_thread_id)
+
+
+def resolve_folder_filter(
+    path_or_folder: str,
+    base_filter: FileFilter,
+    folder_ignore_patterns: dict | None = None,
+) -> FileFilter:
+    """Return a FileFilter merged with per-folder custom ignore rules when applicable."""
+    extra_raw = _match_folder_mapping_value(path_or_folder, folder_ignore_patterns)
+    extra_pats = parse_ignore_patterns(extra_raw)
+    if not extra_pats:
+        return base_filter
+    merged = merge_ignore_patterns(base_filter.ignore_patterns, extra_pats)
+    return FileFilter(
+        exts=base_filter.exts,
+        smart_ignore=base_filter.smart_ignore,
+        ignore_patterns=merged,
+        min_size_bytes=base_filter.min_size_bytes,
+        max_size_bytes=base_filter.max_size_bytes,
+        max_age_days=base_filter.max_age_days,
+    )
+
+
 def filter_command_palette_entries(entries: list[dict], query: str = "") -> list[dict]:
     """Filter command palette actions by case-insensitive substring across title, category, and keywords."""
     q = str(query or "").strip().lower()
@@ -1270,6 +1414,7 @@ def compute_folder_coverage(
     stop_event: threading.Event | None = None,
     folder_destinations: dict | None = None,
     split_large_files: bool = False,
+    folder_ignore_patterns: dict | None = None,
 ) -> dict:
     """Compute fast non-blocking folder backup coverage using path-index lookup."""
     stats = {
@@ -1289,23 +1434,26 @@ def compute_folder_coverage(
         tg_enabled=tg_enabled,
         drive_enabled=drive_enabled,
     )
+    eff_filter = resolve_folder_filter(folder, file_filter, folder_ignore_patterns)
     tg_set = tg_paths or set()
     gd_set = gd_paths or set()
-    skip_dir = lambda d: not file_filter.should_descend(d)
+    skip_dir = lambda d: not eff_filter.should_descend(d)
     for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
         if stop_event and stop_event.is_set():
             break
         stats["total_files"] += 1
         if not f_tg and not f_gd:
             continue
-        ok_path, _ = file_filter.should_include_path(fpath)
+        ok_path, _ = eff_filter.should_include_path(fpath)
         if not ok_path:
             continue
         try:
-            size = int(os.path.getsize(fpath))
+            st = os.stat(fpath)
+            size = int(st.st_size)
+            mtime = float(st.st_mtime)
         except OSError:
             continue
-        ok_file, _ = file_filter.should_include_file(fpath, size=size)
+        ok_file, _ = eff_filter.should_include_file(fpath, size=size, mtime=mtime)
         if not ok_file or size == 0:
             continue
         oversized_tg = bool(f_tg and size > MAX_SIZE and not split_large_files)
@@ -1337,6 +1485,7 @@ def preview_backup_scan(
     max_samples: int = 50,
     folder_destinations: dict | None = None,
     split_large_files: bool = False,
+    folder_ignore_patterns: dict | None = None,
 ) -> dict:
     """Perform a non-destructive dry-run scan of folders and classify files."""
     summary = {
@@ -1350,18 +1499,12 @@ def preview_backup_scan(
         "filtered_out": 0,
         "unreadable_files": 0,
         "pruned_dirs": 0,
-        "filtered_reasons": {"ignored": 0, "ext": 0, "min_size": 0, "max_size": 0},
+        "filtered_reasons": {"ignored": 0, "ext": 0, "min_size": 0, "max_size": 0, "max_age": 0},
         "sample_eligible": [],
         "cancelled": False,
     }
     tg_hist = tg_history or set()
     gd_hist = drive_history or set()
-
-    def _skip_dir(dpath: str) -> bool:
-        if not file_filter.should_descend(dpath):
-            summary["pruned_dirs"] += 1
-            return True
-        return False
 
     for folder in (folders or []):
         if stop_event and stop_event.is_set():
@@ -1369,6 +1512,14 @@ def preview_backup_scan(
             break
         if not folder or not os.path.isdir(folder):
             continue
+        eff_filter = resolve_folder_filter(folder, file_filter, folder_ignore_patterns)
+
+        def _skip_dir(dpath: str, ef=eff_filter) -> bool:
+            if not ef.should_descend(dpath):
+                summary["pruned_dirs"] += 1
+                return True
+            return False
+
         f_tg, f_gd = resolve_folder_route(
             folder,
             folder_destinations,
@@ -1380,7 +1531,7 @@ def preview_backup_scan(
                 summary["cancelled"] = True
                 break
             summary["total_files"] += 1
-            ok_path, reason = file_filter.should_include_path(fpath)
+            ok_path, reason = eff_filter.should_include_path(fpath)
             if not ok_path:
                 summary["filtered_out"] += 1
                 summary["filtered_reasons"][reason] = summary["filtered_reasons"].get(reason, 0) + 1
@@ -1393,7 +1544,7 @@ def preview_backup_scan(
                 summary["unreadable_files"] += 1
                 continue
             summary["total_bytes"] += size
-            ok_file, f_reason = file_filter.should_include_file(fpath, size=size)
+            ok_file, f_reason = eff_filter.should_include_file(fpath, size=size, mtime=mtime)
             if not ok_file:
                 summary["filtered_out"] += 1
                 summary["filtered_reasons"][f_reason] = summary["filtered_reasons"].get(f_reason, 0) + 1
@@ -1452,6 +1603,7 @@ def collect_pending_files(
     stop_event: threading.Event | None = None,
     folder_destinations: dict | None = None,
     split_large_files: bool = False,
+    folder_ignore_patterns: dict | None = None,
 ) -> dict:
     """Collect unbacked eligible files across folders without reading file contents.
 
@@ -1472,7 +1624,6 @@ def collect_pending_files(
     tg_set = tg_paths or set()
     gd_set = gd_paths or set()
     max_items = max(1, int(limit or 500))
-    skip_dir = lambda d: not file_filter.should_descend(d)
 
     for folder in (folders or []):
         if stop_event and stop_event.is_set():
@@ -1488,18 +1639,22 @@ def collect_pending_files(
         )
         if not f_tg and not f_gd:
             continue
+        eff_filter = resolve_folder_filter(folder, file_filter, folder_ignore_patterns)
+        skip_dir = lambda d, ef=eff_filter: not ef.should_descend(d)
         for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
             if stop_event and stop_event.is_set():
                 result["cancelled"] = True
                 break
-            ok_path, _ = file_filter.should_include_path(fpath)
+            ok_path, _ = eff_filter.should_include_path(fpath)
             if not ok_path:
                 continue
             try:
-                size = int(os.path.getsize(fpath))
+                st = os.stat(fpath)
+                size = int(st.st_size)
+                mtime = float(st.st_mtime)
             except OSError:
                 continue
-            ok_file, _ = file_filter.should_include_file(fpath, size=size)
+            ok_file, _ = eff_filter.should_include_file(fpath, size=size, mtime=mtime)
             if not ok_file or size == 0:
                 continue
             raw_oversized_tg = bool(f_tg and size > MAX_SIZE)
@@ -1887,6 +2042,7 @@ def scan_duplicate_files(
     max_groups: int = 250,
     tg_paths: set[str] | None = None,
     gd_paths: set[str] | None = None,
+    folder_ignore_patterns: dict | None = None,
 ) -> dict:
     """Find identical non-empty files across watched folders using size -> partial -> full MD5.
 
@@ -1904,7 +2060,6 @@ def scan_duplicate_files(
     }
     by_size: dict[int, list[str]] = {}
     seen_paths: set[str] = set()
-    skip_dir = (lambda d: not file_filter.should_descend(d)) if file_filter is not None else None
     tg_set = tg_paths or set()
     gd_set = gd_paths or set()
 
@@ -1914,6 +2069,8 @@ def scan_duplicate_files(
             return result
         if not folder or not os.path.isdir(folder):
             continue
+        eff_filter = resolve_folder_filter(folder, file_filter, folder_ignore_patterns) if file_filter is not None else None
+        skip_dir = (lambda d, ef=eff_filter: not ef.should_descend(d)) if eff_filter is not None else None
         for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
             if stop_event and stop_event.is_set():
                 result["cancelled"] = True
@@ -1922,18 +2079,20 @@ def scan_duplicate_files(
             if norm_p in seen_paths:
                 continue
             seen_paths.add(norm_p)
-            if file_filter is not None:
-                ok_path, _ = file_filter.should_include_path(fpath)
+            if eff_filter is not None:
+                ok_path, _ = eff_filter.should_include_path(fpath)
                 if not ok_path:
                     continue
             try:
-                sz = int(os.path.getsize(fpath))
+                st = os.stat(fpath)
+                sz = int(st.st_size)
+                mtime = float(st.st_mtime)
             except OSError:
                 continue
             if sz <= 0:
                 continue
-            if file_filter is not None:
-                ok_file, _ = file_filter.should_include_file(fpath, size=sz)
+            if eff_filter is not None:
+                ok_file, _ = eff_filter.should_include_file(fpath, size=sz, mtime=mtime)
                 if not ok_file:
                     continue
             result["scanned_files"] += 1
@@ -2044,6 +2203,7 @@ def detect_modified_files(
     stop_event: threading.Event | None = None,
     folder_destinations: dict | None = None,
     split_large_files: bool = False,
+    folder_ignore_patterns: dict | None = None,
 ) -> dict:
     """Detect previously backed-up eligible files whose disk content changed since backup."""
     report = {
@@ -2060,7 +2220,6 @@ def detect_modified_files(
     if not tg_hashes and not gd_versions:
         return report
     max_items = max(1, int(limit or 500))
-    skip_dir = lambda d: not file_filter.should_descend(d)
 
     for folder in (folders or []):
         if stop_event and stop_event.is_set():
@@ -2076,11 +2235,13 @@ def detect_modified_files(
         )
         if not f_tg and not f_gd:
             continue
+        eff_filter = resolve_folder_filter(folder, file_filter, folder_ignore_patterns)
+        skip_dir = lambda d, ef=eff_filter: not ef.should_descend(d)
         for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_event, skip_dir_cb=skip_dir):
             if stop_event and stop_event.is_set():
                 report["cancelled"] = True
                 break
-            ok_path, _ = file_filter.should_include_path(fpath)
+            ok_path, _ = eff_filter.should_include_path(fpath)
             if not ok_path:
                 continue
             try:
@@ -2089,7 +2250,7 @@ def detect_modified_files(
                 mtime = float(st.st_mtime)
             except OSError:
                 continue
-            ok_file, _ = file_filter.should_include_file(fpath, size=size)
+            ok_file, _ = eff_filter.should_include_file(fpath, size=size, mtime=mtime)
             if not ok_file or size == 0:
                 continue
             oversized_tg = bool(f_tg and size > MAX_SIZE and not split_large_files)
@@ -2192,6 +2353,7 @@ def analyze_storage_footprint(
     recursive: bool = True,
     stop_event: threading.Event | None = None,
     top_n: int = 25,
+    folder_ignore_patterns: dict | None = None,
 ) -> dict:
     """Analyze local storage footprint by category, folder, and largest eligible files off-thread."""
     report = {
@@ -2216,18 +2378,20 @@ def analyze_storage_footprint(
     limit = max(1, int(top_n or 25))
     seq = 0
 
-    def _skip_dir(dpath: str) -> bool:
-        if not file_filter.should_descend(dpath):
-            report["pruned_dirs"] += 1
-            return True
-        return False
-
     for folder in (folders or []):
         if stop_event and stop_event.is_set():
             report["cancelled"] = True
             break
         if not folder or not os.path.isdir(folder):
             continue
+        eff_filter = resolve_folder_filter(folder, file_filter, folder_ignore_patterns)
+
+        def _skip_dir(dpath: str, ef=eff_filter) -> bool:
+            if not ef.should_descend(dpath):
+                report["pruned_dirs"] += 1
+                return True
+            return False
+
         f_stat = {
             "folder": folder,
             "files": 0,
@@ -2243,17 +2407,19 @@ def analyze_storage_footprint(
             report["total_files"] += 1
             f_stat["files"] += 1
             try:
-                size = int(os.path.getsize(fpath))
+                st = os.stat(fpath)
+                size = int(st.st_size)
+                mtime = float(st.st_mtime)
             except OSError:
                 continue
             report["total_bytes"] += size
             f_stat["bytes"] += size
-            ok_path, _ = file_filter.should_include_path(fpath)
+            ok_path, _ = eff_filter.should_include_path(fpath)
             if not ok_path:
                 report["filtered_files"] += 1
                 report["filtered_bytes"] += size
                 continue
-            ok_file, _ = file_filter.should_include_file(fpath, size=size)
+            ok_file, _ = eff_filter.should_include_file(fpath, size=size, mtime=mtime)
             if not ok_file:
                 report["filtered_files"] += 1
                 report["filtered_bytes"] += size
@@ -2616,6 +2782,10 @@ def format_limit(value):
 
 
 def parse_limit(value):
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
     text = str(value or "").strip().lower().replace("/s", "")
     if not text or text in {"unlimited", "off", "none", "0"}:
         return 0
@@ -2710,6 +2880,7 @@ def create_folder_archive(
     file_filter: FileFilter | None = None,
     recursive: bool = True,
     stop_event: threading.Event | None = None,
+    folder_ignore_patterns: dict | None = None,
 ) -> dict:
     """Pack eligible files from ``folder`` into ``output_zip`` respecting ``file_filter`` pruning."""
     src_root = os.path.abspath(folder or "")
@@ -2717,7 +2888,8 @@ def create_folder_archive(
     if not src_root or not os.path.isdir(src_root):
         raise FileNotFoundError(f"Folder not found: {folder}")
 
-    ff = file_filter or FileFilter(exts=[], smart_ignore=True)
+    base_ff = file_filter or FileFilter(exts=[], smart_ignore=True)
+    ff = resolve_folder_filter(src_root, base_ff, folder_ignore_patterns)
     skip_dir = lambda d: not ff.should_descend(d)
     root_name = os.path.basename(src_root.rstrip("\\/")) or "backup"
 
@@ -3415,7 +3587,9 @@ class Uploader(threading.Thread):
     def __init__(self, token, chat_id, cbs, limiter=None, cancel_event=None, history_path=HISTORY_FILE,
                  caption_template: str = "", priority_mode: str = "fifo",
                  split_large_files: bool = False, split_chunk_mb: int = 45,
-                 split_staging_dir: str | None = None):
+                 split_staging_dir: str | None = None,
+                 thread_id: int | str | None = None,
+                 folder_threads: dict | None = None):
         super().__init__(daemon=True)
         self.token, self.chat_id = token, chat_id
         self.on_log = cbs["log"]
@@ -3432,6 +3606,8 @@ class Uploader(threading.Thread):
         self.split_large_files = bool(split_large_files)
         self.split_chunk_mb = clamp_split_chunk_mb(split_chunk_mb)
         self.split_staging_dir = split_staging_dir or os.path.join(tempfile.gettempdir(), "TelegramBackup_Splits")
+        self.thread_id = parse_telegram_thread_id(thread_id)
+        self.folder_threads = dict(folder_threads) if isinstance(folder_threads, dict) else {}
         self.q = PriorityPathQueue(mode=priority_mode)
         self.history = HistoryStore(history_path, debounce_seconds=3.0)
         self.uploaded = self.history._items  # backward-compatible attribute
@@ -3494,6 +3670,7 @@ class Uploader(threading.Thread):
         progress_offset: float = 0.0,
         progress_span: float = 1.0,
         status_prefix: str = "Telegram",
+        message_thread_id: int | None = None,
     ) -> tuple[bool, int, str]:
         """Upload one local file (or split part) with shared bandwidth & flood-wait retries."""
         last_error = ""
@@ -3520,15 +3697,18 @@ class Uploader(threading.Thread):
                         read_file_handle=False,
                     )
                     self._emit_item(queue_path, "Telegram", "Uploading", progress_offset, attempt - 1, f"Attempt {attempt}/{self.MAX_RETRIES}")
-                    await bot.send_document(
-                        chat_id=self.chat_id,
-                        document=upload_file,
-                        caption=caption,
-                        parse_mode="HTML",
-                        read_timeout=120,
-                        write_timeout=120,
-                        connect_timeout=30,
-                    )
+                    send_kwargs = {
+                        "chat_id": self.chat_id,
+                        "document": upload_file,
+                        "caption": caption,
+                        "parse_mode": "HTML",
+                        "read_timeout": 120,
+                        "write_timeout": 120,
+                        "connect_timeout": 30,
+                    }
+                    if message_thread_id is not None and int(message_thread_id) > 0:
+                        send_kwargs["message_thread_id"] = int(message_thread_id)
+                    await bot.send_document(**send_kwargs)
                 if throttled.cancelled or self.cancel_event.is_set():
                     raise RuntimeError("Upload cancelled")
                 elapsed = max(time.monotonic() - t0, 0.1)
@@ -3648,6 +3828,7 @@ class Uploader(threading.Thread):
                     template=self.caption_template,
                     folder=os.path.basename(os.path.dirname(path)),
                 )
+                msg_thread_id = resolve_folder_thread(path, self.folder_threads, self.thread_id)
 
                 if needs_split:
                     self._emit_item(path, "Telegram", "Uploading", 0.0, 0, f"Splitting into {self.split_chunk_mb} MB parts…")
@@ -3692,6 +3873,7 @@ class Uploader(threading.Thread):
                                     progress_offset=off,
                                     progress_span=span,
                                     status_prefix=f"Telegram [{idx_p}/{n_parts}]",
+                                    message_thread_id=msg_thread_id,
                                 )
                                 last_attempt = used_att
                                 if not ok:
@@ -3731,6 +3913,7 @@ class Uploader(threading.Thread):
                     base_cap,
                     os.path.basename(path),
                     sz,
+                    message_thread_id=msg_thread_id,
                 )
                 if success:
                     self.history.add(key)
@@ -3770,17 +3953,20 @@ class FolderWatcher(FileSystemEventHandler):
         drive_sink=None,
         tg_enabled: bool = True,
         drive_enabled: bool = False,
+        folder_ignore_patterns: dict | None = None,
     ):
         self.sinks = sinks
         self.exts = {e.lower() for e in (exts or [])}
         self.log = log_cb
         self.stability_enabled = stability_enabled
         self.stability_delay = max(0.2, float(stability_delay or 2.0))
-        self.file_filter = file_filter or FileFilter(exts=self.exts, smart_ignore=True)
+        base_filter = file_filter or FileFilter(exts=self.exts, smart_ignore=True)
+        self.folder_ignore_patterns = dict(folder_ignore_patterns) if isinstance(folder_ignore_patterns, dict) else None
+        self.folder_path = str(folder_path or "")
+        self.file_filter = resolve_folder_filter(self.folder_path, base_filter, self.folder_ignore_patterns)
         self.watch_modified = bool(watch_modified)
         self.is_paused_cb = is_paused_cb or (lambda: False)
         self.folder_destinations = dict(folder_destinations) if isinstance(folder_destinations, dict) else None
-        self.folder_path = str(folder_path or "")
         self.tg_sink = tg_sink
         self.drive_sink = drive_sink
         self.tg_enabled = bool(tg_enabled)
@@ -3788,6 +3974,11 @@ class FolderWatcher(FileSystemEventHandler):
         self._pending = set()
         self._recent_mod = {}
         self._lock = threading.Lock()
+
+    def _effective_filter(self, path: str) -> FileFilter:
+        if self.folder_ignore_patterns and not self.folder_path:
+            return resolve_folder_filter(path, self.file_filter, self.folder_ignore_patterns)
+        return self.file_filter
 
     def _target_sinks(self, path: str) -> list:
         if self.folder_destinations and (self.tg_sink is not None or self.drive_sink is not None):
@@ -3808,7 +3999,7 @@ class FolderWatcher(FileSystemEventHandler):
     def _handle_path(self, path: str, label: str = "New"):
         if not path or self.is_paused_cb():
             return
-        ok, _reason = self.file_filter.should_include_path(path)
+        ok, _reason = self._effective_filter(path).should_include_path(path)
         if not ok:
             return
         with self._lock:
@@ -3862,10 +4053,10 @@ class FolderWatcher(FileSystemEventHandler):
                     last = state
                     time.sleep(self.stability_delay)
             if os.path.exists(p) and not self.is_paused_cb():
-                ok, reason = self.file_filter.should_include_file(p)
+                ok, reason = self._effective_filter(p).should_include_file(p)
                 if not ok:
-                    if reason in {"min_size", "max_size"}:
-                        self.log(f"⏭  Size filter skipped: {os.path.basename(p)}", "sub")
+                    if reason in {"min_size", "max_size", "max_age"}:
+                        self.log(f"⏭  Filter skipped ({reason}): {os.path.basename(p)}", "sub")
                     return
                 for sink in self._target_sinks(p):
                     sink.enqueue(p)
@@ -4311,6 +4502,7 @@ class App(tk.Tk):
         self.v_token = tk.StringVar(value=cfg.get("token", ""))
         self.v_chat = tk.StringVar(value=cfg.get("chat_id", ""))
         self.v_show_token = tk.BooleanVar(value=False)
+        self.v_telegram_thread_id = tk.StringVar(value=format_telegram_thread_id(cfg.get("telegram_thread_id", "")))
         self.v_caption_template = tk.StringVar(value=str(cfg.get("caption_template", "")))
         self.v_split_large_files = tk.BooleanVar(value=bool(cfg.get("split_large_files", False)))
         init_chunk_mb = clamp_split_chunk_mb(cfg.get("split_chunk_mb", 45))
@@ -4334,9 +4526,12 @@ class App(tk.Tk):
         self.v_stability_delay = tk.StringVar(value=str(cfg.get("stability_delay", 2)))
         self.v_retry_count = tk.StringVar(value=str(cfg.get("retry_count", 5)))
         self.v_retry_delay = tk.StringVar(value=str(cfg.get("retry_delay", 2)))
-        self.v_bandwidth = tk.StringVar(value=str(cfg.get("bandwidth_limit", 0)))
-        self.v_limit_label = tk.StringVar(value=format_limit(parse_limit(cfg.get("bandwidth_limit", 0))))
+        init_bw = parse_limit(cfg.get("bandwidth_limit", 0))
+        self.v_bandwidth = tk.StringVar(value=str(init_bw))
+        self.v_limit_label = tk.StringVar(value=format_limit(init_bw))
         self.v_custom_bandwidth = tk.StringVar(value=str(cfg.get("custom_bandwidth", "")))
+        init_eff_bw = parse_limit(self.v_custom_bandwidth.get().strip()) if self.v_custom_bandwidth.get().strip() else init_bw
+        self.v_limit_badge = tk.StringVar(value=f"Limit: {format_limit(init_eff_bw)}")
         init_quota_mb = parse_data_quota(cfg.get("daily_quota_mb", 0))
         self.v_daily_quota_mb = tk.StringVar(value=str(init_quota_mb))
         self.v_daily_quota_label = tk.StringVar(value=format_data_quota(init_quota_mb))
@@ -4353,6 +4548,7 @@ class App(tk.Tk):
         self.v_custom_exts = tk.StringVar(value=", ".join(parse_extensions(cfg.get("custom_extensions", []))))
         self.v_min_size_kb = tk.StringVar(value=str(cfg.get("min_file_size_kb", 0)))
         self.v_max_size_mb = tk.StringVar(value=str(cfg.get("max_file_size_mb", 0)))
+        self.v_max_age_days = tk.StringVar(value=str(parse_max_age_days(cfg.get("max_file_age_days", 0))))
         self.v_watch_modified = tk.BooleanVar(value=cfg.get("watch_modified", False))
         self.v_quiet_enabled = tk.BooleanVar(value=cfg.get("quiet_hours_enabled", False))
         self.v_quiet_start = tk.StringVar(value=str(cfg.get("quiet_hours_start", "22:00")))
@@ -4403,8 +4599,22 @@ class App(tk.Tk):
             if isinstance(raw_fd, dict)
             else {}
         )
+        raw_fi = cfg.get("folder_ignore_patterns", {})
+        self.folder_ignore_patterns = (
+            {str(k): parse_ignore_patterns(v) for k, v in raw_fi.items() if k and parse_ignore_patterns(v)}
+            if isinstance(raw_fi, dict)
+            else {}
+        )
+        raw_ft = cfg.get("folder_threads", {})
+        self.folder_threads = (
+            {str(k): format_telegram_thread_id(v) for k, v in raw_ft.items() if k and format_telegram_thread_id(v)}
+            if isinstance(raw_ft, dict)
+            else {}
+        )
         self.folder_counts = {}
         self.folder_coverage = {}
+        self._overall_coverage_pct = 0.0
+        self._overall_coverage_ready = False
         self._counting_files = False
         self._scan_stop = threading.Event()
 
@@ -4428,7 +4638,7 @@ class App(tk.Tk):
         self._staged_archives: dict[str, set[str]] = {}
         self._archive_staging_dir = os.path.join(tempfile.gettempdir(), "TelegramBackup_Archives")
         self._split_staging_dir = os.path.join(tempfile.gettempdir(), "TelegramBackup_Splits")
-        self.limiter = BandwidthLimiter(parse_limit(self.v_bandwidth.get()))
+        self.limiter = BandwidthLimiter(safe_int(self.v_bandwidth.get(), 0, 0))
         self.cancel_event = threading.Event()
         self.network_last = None
         self.network_last_check = 0.0
@@ -4457,6 +4667,8 @@ class App(tk.Tk):
         self._filter_test_input = tk.StringVar()
         self._filter_test_trace_id = None
         self._custom_exts_trace_id = None
+        self._max_age_trace_id = None
+        self._tg_thread_trace_id = None
         self._last_auto_rescan = time.monotonic()
         self._last_scheduled_scan_date = None
         self._current_item_size = 0
@@ -4473,6 +4685,7 @@ class App(tk.Tk):
         self._last_report_dlg = None
         self._last_shortcuts_dlg = None
         self._last_reassemble_dlg = None
+        self._last_folder_rules_dlg = None
         self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
@@ -5885,6 +6098,32 @@ class App(tk.Tk):
         self._dash_status_lbl.grid(row=0, column=1, sticky="w")
         hero_badges = tk.Frame(top_row, bg=C["card"])
         hero_badges.grid(row=0, column=2, sticky="e")
+        age_days = parse_max_age_days(self.v_max_age_days.get())
+        if age_days > 0:
+            age_b = tk.Label(
+                hero_badges,
+                text=f"📅 ≤{age_days}d",
+                font=("Consolas", 8, "bold"),
+                bg=C["tag"],
+                fg=C["accent2"],
+                padx=8,
+                pady=3,
+            )
+            age_b.pack(side="left", padx=(0, 6))
+            self._attach_tooltip(age_b, f"File Age Cutoff active: ignoring files older than {format_max_age_days(age_days)}")
+        def_tid = parse_telegram_thread_id(self.v_telegram_thread_id.get())
+        if def_tid is not None and self.v_telegram_enabled.get():
+            tid_b = tk.Label(
+                hero_badges,
+                text=f"💬 Topic #{def_tid}",
+                font=("Consolas", 8, "bold"),
+                bg=C["tag"],
+                fg=C["accent"],
+                padx=8,
+                pady=3,
+            )
+            tid_b.pack(side="left", padx=(0, 6))
+            self._attach_tooltip(tid_b, f"Telegram Supergroup Forum Topic #{def_tid} active")
         if self.v_split_large_files.get() and self.v_telegram_enabled.get():
             split_b = tk.Label(
                 hero_badges,
@@ -6061,7 +6300,12 @@ class App(tk.Tk):
         self._attach_tooltip(btn_prev, "Dry-run scan: see eligible, duplicate, and filtered files without uploading")
         tk.Label(left_col, textvariable=self.v_folders_n, font=("Segoe UI", 15, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14)
         tk.Label(left_col, textvariable=self.v_files_n, font=("Segoe UI", 10), bg=C["card"], fg=C["text"]).pack(anchor="w", padx=14, pady=(0, 2))
-        tk.Label(left_col, textvariable=self.v_coverage_n, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 8))
+        tk.Label(left_col, textvariable=self.v_coverage_n, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 4))
+        self._dash_cov_bar = tk.Canvas(left_col, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
+        self._dash_cov_bar.pack(fill="x", padx=14, pady=(0, 8))
+        self._dash_cov_bar.bind("<Configure>", lambda _e: self._refresh_dash_coverage_bar())
+        self._attach_tooltip(self._dash_cov_bar, "Overall backup coverage across all watched folders")
+        self._refresh_dash_coverage_bar()
 
         dest_bar = tk.Frame(left_col, bg=C["card"])
         dest_bar.pack(fill="x", padx=12, pady=(0, 10))
@@ -6220,7 +6464,8 @@ class App(tk.Tk):
         tk.Label(g_foot, textvariable=self.v_peak_speed, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["accent2"]).pack(side="left", padx=(0, 12), pady=4)
         tk.Label(g_foot, text="TODAY:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(0, 2), pady=4)
         tk.Label(g_foot, textvariable=self.v_today_data, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["purple"]).pack(side="left", pady=4)
-        tk.Label(g_foot, text=f"Limit: {cur_lim_txt}", font=("Consolas", 8), bg=C["card2"], fg=C["sub"]).pack(side="right", padx=(0, 8), pady=4)
+        self.v_limit_badge.set(f"Limit: {cur_lim_txt}")
+        tk.Label(g_foot, textvariable=self.v_limit_badge, font=("Consolas", 8), bg=C["card2"], fg=C["sub"]).pack(side="right", padx=(0, 8), pady=4)
 
         self._dash_quota_row = tk.Frame(gc, bg=C["card"])
         self._refresh_dashboard_quota_meter()
@@ -6339,6 +6584,28 @@ class App(tk.Tk):
             meta.pack(anchor="w", pady=(3, 0))
             tk.Label(meta, text=f"● {st_txt}", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=st_clr).pack(side="left", padx=(0, 10))
             tk.Label(meta, text=fc_txt, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
+            f_tid = parse_telegram_thread_id(self.folder_threads.get(folder))
+            if f_tid is not None:
+                tk.Label(
+                    meta,
+                    text=f"💬 Topic #{f_tid}",
+                    font=("Consolas", 8, "bold"),
+                    bg=C["tag"],
+                    fg=C["accent"],
+                    padx=6,
+                    pady=1,
+                ).pack(side="left", padx=(8, 0))
+            f_rules = parse_ignore_patterns(self.folder_ignore_patterns.get(folder, []))
+            if f_rules:
+                tk.Label(
+                    meta,
+                    text=f"🛡️ {len(f_rules)} rule{'s' if len(f_rules) != 1 else ''}",
+                    font=("Consolas", 8, "bold"),
+                    bg=C["tag"],
+                    fg=C["purple"],
+                    padx=6,
+                    pady=1,
+                ).pack(side="left", padx=(6, 0))
             if isinstance(cov, dict) and exists:
                 elig = cov.get("eligible_files", 0)
                 backed = cov.get("backed_up_files", 0)
@@ -6385,6 +6652,18 @@ class App(tk.Tk):
             )
             dest_btn.pack(side="left", padx=3)
             self._attach_tooltip(dest_btn, "Click to cycle per-folder destination: TG + Drive → Telegram Only → Drive Only")
+            rules_btn = self._big_btn(
+                actions,
+                "⚙️ Rules",
+                lambda f=folder: self._open_folder_rules(f),
+                bg=C["tag"],
+                fg=C["purple"] if (f_rules or f_tid is not None) else C["text"],
+                padx=9,
+                pady=6,
+                font=("Segoe UI", 8, "bold" if (f_rules or f_tid is not None) else "normal"),
+            )
+            rules_btn.pack(side="left", padx=3)
+            self._attach_tooltip(rules_btn, "Configure folder-specific ignore rules, Telegram Topic ID, and destination routing")
             pend_n = int(cov.get("pending_files", 0)) if isinstance(cov, dict) else 0
             pend_lbl = f"📋 Pending ({pend_n:,})" if pend_n > 0 else "📋 Pending"
             self._big_btn(
@@ -6455,12 +6734,132 @@ class App(tk.Tk):
             removed = self.watch_folders.pop(idx)
             self.paused_folders.discard(removed)
             self.folder_destinations.pop(removed, None)
+            self.folder_ignore_patterns.pop(removed, None)
+            self.folder_threads.pop(removed, None)
             self.folder_counts.pop(removed, None)
             self.folder_coverage.pop(removed, None)
             self._save()
             self._update_fc_async()
             if self._active_tab == "folders" and hasattr(self, "_folders_container") and self._folders_container.winfo_exists():
                 self._render_folder_dash(self._folders_container)
+
+    def _open_folder_rules(self, folder: str):
+        """Open a sleek modal for per-folder destination, Telegram Topic ID, and ignore rules."""
+        if not folder:
+            return
+        prev = getattr(self, "_last_folder_rules_dlg", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Folder Rules — {os.path.basename(folder) or folder}")
+        dlg.geometry("580x450")
+        dlg.minsize(500, 390)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(16, 10))
+        tk.Label(hdr, text="⚙️  Folder Rules & Routing", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(hdr, text=folder, font=("Consolas", 8), bg=C["bg"], fg=C["sub"]).pack(anchor="w", pady=(2, 0))
+
+        card = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        card.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        card.grid_columnconfigure(0, weight=1)
+        tk.Frame(card, bg=C["purple"], height=3).grid(row=0, column=0, sticky="ew")
+
+        # 1. Destination Route
+        tk.Label(card, text="DESTINATION ROUTE", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=1, column=0, sticky="w", padx=16, pady=(12, 4))
+        cur_dest = normalize_folder_dest_mode(self.folder_destinations.get(folder, "both"))
+        v_dest = tk.StringVar(value=cur_dest)
+        dest_row = tk.Frame(card, bg=C["card"])
+        dest_row.grid(row=2, column=0, sticky="w", padx=16, pady=(0, 10))
+        for m_val, m_lbl in [("both", "📡+☁️ TG + Drive"), ("telegram", "📡 Telegram Only"), ("drive", "☁️ Drive Only")]:
+            tk.Radiobutton(
+                dest_row,
+                text=f" {m_lbl}",
+                variable=v_dest,
+                value=m_val,
+                bg=C["card"],
+                fg=C["text"],
+                selectcolor=C["tag"],
+                activebackground=C["card"],
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 14))
+
+        # 2. Telegram Forum Topic / Thread ID override
+        tk.Label(card, text="TELEGRAM TOPIC / THREAD ID OVERRIDE (OPTIONAL)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=3, column=0, sticky="w", padx=16, pady=(4, 2))
+        tk.Label(card, text="Leave empty to use default Telegram settings. Accepts numeric ID (e.g. 42) or t.me/c/.../42 link.", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=4, column=0, sticky="w", padx=16, pady=(0, 4))
+        v_tid = tk.StringVar(value=format_telegram_thread_id(self.folder_threads.get(folder, "")))
+        self._style_entry(tk.Entry(card, textvariable=v_tid, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat")).grid(row=5, column=0, sticky="ew", padx=16, ipady=6)
+
+        # 3. Folder-Specific Ignore Patterns
+        tk.Label(card, text="FOLDER-SPECIFIC IGNORE PATTERNS (COMMA-SEPARATED GLOBS)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=6, column=0, sticky="w", padx=16, pady=(12, 2))
+        tk.Label(card, text="Applied in addition to global Smart Ignore & File Filters only inside this folder.", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=7, column=0, sticky="w", padx=16, pady=(0, 4))
+        v_ign = tk.StringVar(value=", ".join(parse_ignore_patterns(self.folder_ignore_patterns.get(folder, []))))
+        self._style_entry(tk.Entry(card, textvariable=v_ign, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat")).grid(row=8, column=0, sticky="ew", padx=16, ipady=6)
+
+        pre_row = tk.Frame(card, bg=C["card"])
+        pre_row.grid(row=9, column=0, sticky="w", padx=16, pady=(8, 12))
+        tk.Label(pre_row, text="Presets:", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left", padx=(0, 6))
+        for p_name, p_pats in FOLDER_RULE_PRESETS.items():
+            self._big_btn(
+                pre_row,
+                f"+ {p_name}",
+                lambda ps=p_pats: v_ign.set(", ".join(merge_ignore_patterns(v_ign.get(), ps))),
+                bg=C["tag"],
+                fg=C["accent"],
+                padx=8,
+                pady=3,
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="left", padx=(0, 4))
+        self._big_btn(pre_row, "Clear", lambda: v_ign.set(""), bg=C["tag"], fg=C["sub"], padx=8, pady=3, font=("Segoe UI", 8)).pack(side="left", padx=(4, 0))
+
+        def _save_rules():
+            mode = normalize_folder_dest_mode(v_dest.get())
+            if mode == "both":
+                self.folder_destinations.pop(folder, None)
+            else:
+                self.folder_destinations[folder] = mode
+            tid_raw = v_tid.get().strip()
+            tid_parsed = parse_telegram_thread_id(tid_raw)
+            if tid_raw and tid_parsed is None:
+                messagebox.showwarning("Invalid Topic ID", "Enter a positive numeric Topic ID (e.g. 42) or a valid t.me topic link.", parent=dlg)
+                return
+            if tid_parsed is not None:
+                self.folder_threads[folder] = str(tid_parsed)
+            else:
+                self.folder_threads.pop(folder, None)
+            pats = parse_ignore_patterns(v_ign.get())
+            if pats:
+                self.folder_ignore_patterns[folder] = pats
+            else:
+                self.folder_ignore_patterns.pop(folder, None)
+            self._save()
+            self._update_fc_async()
+            if self._active_tab == "folders" and hasattr(self, "_folders_container") and self._folders_container.winfo_exists():
+                self._render_folder_dash(self._folders_container)
+            if self.running:
+                self._restart_backup()
+            self._show_toast(f"Saved rules for {os.path.basename(folder) or folder}", "done")
+            dlg.destroy()
+
+        foot = tk.Frame(dlg, bg=C["bg"])
+        foot.pack(fill="x", padx=20, pady=(0, 14))
+        self._big_btn(foot, "Cancel", dlg.destroy, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right", padx=(8, 0))
+        self._big_btn(foot, "💾  Save Folder Rules", _save_rules, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=8, font=("Segoe UI", 9, "bold")).pack(side="right")
+
+        dlg._rules_dest_var = v_dest
+        dlg._rules_tid_var = v_tid
+        dlg._rules_ign_var = v_ign
+        dlg._rules_save = _save_rules
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self._last_folder_rules_dlg = dlg
 
     def _cycle_folder_dest(self, folder: str):
         cur = normalize_folder_dest_mode(self.folder_destinations.get(folder, "both"))
@@ -6672,6 +7071,7 @@ class App(tk.Tk):
         # All types toggle
         af = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
         af.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tk.Frame(af, bg=C["accent"], height=3).pack(fill="x")
         tk.Checkbutton(
             af, text="  ✅  Back up ALL file types", variable=self.v_all_files, command=self._tog_dash,
             bg=C["card"], fg=C["accent"], selectcolor=C["tag"], activebackground=C["card"],
@@ -6700,8 +7100,9 @@ class App(tk.Tk):
         ext_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         ext_card.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         ext_card.grid_columnconfigure(0, weight=1)
-        tk.Label(ext_card, text="CUSTOM INCLUDED EXTENSIONS (WHEN 'ALL FILE TYPES' IS UNCHECKED)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 2))
-        tk.Label(ext_card, text="Add extra extensions alongside selected categories (e.g. .md, .psd, .yml, .epub, .heic):", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 6))
+        tk.Frame(ext_card, bg=C["accent2"], height=3).grid(row=0, column=0, sticky="ew")
+        tk.Label(ext_card, text="CUSTOM INCLUDED EXTENSIONS (WHEN 'ALL FILE TYPES' IS UNCHECKED)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 2))
+        tk.Label(ext_card, text="Add extra extensions alongside selected categories (e.g. .md, .psd, .yml, .epub, .heic):", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 6))
         self._custom_exts_entry = self._style_entry(tk.Entry(
             ext_card,
             textvariable=self.v_custom_exts,
@@ -6711,7 +7112,7 @@ class App(tk.Tk):
             relief="flat",
             bd=0,
         ))
-        self._custom_exts_entry.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12), ipady=7)
+        self._custom_exts_entry.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 12), ipady=7)
         if self._custom_exts_trace_id:
             try:
                 self.v_custom_exts.trace_remove("write", self._custom_exts_trace_id)
@@ -6724,7 +7125,8 @@ class App(tk.Tk):
         ign = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         ign.grid(row=3, column=0, sticky="ew", pady=(0, 10))
         ign.grid_columnconfigure(0, weight=1)
-        tk.Label(ign, text="SMART IGNORE & CUSTOM PATTERNS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        tk.Frame(ign, bg=C["purple"], height=3).grid(row=0, column=0, sticky="ew")
+        tk.Label(ign, text="SMART IGNORE & CUSTOM PATTERNS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
         tk.Checkbutton(
             ign,
             text="  🛡️  Smart Ignore — auto-skip ~$*, *.tmp, *.part, *.crdownload, Thumbs.db, desktop.ini, .DS_Store",
@@ -6735,10 +7137,10 @@ class App(tk.Tk):
             activebackground=C["card"],
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
-        ).grid(row=1, column=0, sticky="w", padx=14, pady=(2, 6))
-        self._wentry(ign, "CUSTOM IGNORE PATTERNS (comma-separated globs, e.g. *.log, *.bak, node_modules/*)", self.v_ignore_patterns, row=2, pad_x=14)
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(2, 6))
+        self._wentry(ign, "CUSTOM IGNORE PATTERNS (comma-separated globs, e.g. *.log, *.bak, node_modules/*)", self.v_ignore_patterns, row=3, pad_x=14)
         preset_row = tk.Frame(ign, bg=C["card"])
-        preset_row.grid(row=4, column=0, sticky="w", padx=14, pady=(4, 12))
+        preset_row.grid(row=5, column=0, sticky="w", padx=14, pady=(4, 12))
         tk.Label(preset_row, text="Quick presets:", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left", padx=(0, 6))
         for p_name in IGNORE_PRESETS:
             b_pre = self._big_btn(
@@ -6764,18 +7166,38 @@ class App(tk.Tk):
             font=("Segoe UI", 8),
         ).pack(side="left", padx=(4, 0))
 
-        # Size filters & Modified watch card
+        # Size, Age Cutoff & Modified watch card
         adv = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         adv.grid(row=4, column=0, sticky="ew", pady=(0, 10))
         adv.grid_columnconfigure((0, 1), weight=1)
-        tk.Label(adv, text="FILE SIZE & CHANGE DETECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 6))
+        tk.Frame(adv, bg=C["warn"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
+        tk.Label(adv, text="FILE SIZE, AGE CUTOFF & CHANGE DETECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["warn"]).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 6))
 
         sz_row = tk.Frame(adv, bg=C["card"])
-        sz_row.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 8))
+        sz_row.grid(row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 8))
         tk.Label(sz_row, text="Min file size (KB, 0 = off):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         self._style_entry(tk.Entry(sz_row, textvariable=self.v_min_size_kb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10)).pack(side="left", padx=(6, 20), ipady=4)
         tk.Label(sz_row, text="Max file size (MB, 0 = off):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         self._style_entry(tk.Entry(sz_row, textvariable=self.v_max_size_mb, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=10)).pack(side="left", padx=(6, 0), ipady=4)
+
+        age_row = tk.Frame(adv, bg=C["card"])
+        age_row.grid(row=3, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 8))
+        tk.Label(age_row, text="Max file age (days, 0 = all):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        self._style_entry(tk.Entry(age_row, textvariable=self.v_max_age_days, font=("Consolas", 10), bg=C["inp"], fg=C["text"], relief="flat", width=8)).pack(side="left", padx=(6, 12), ipady=4)
+        for a_days in MAX_AGE_PRESETS:
+            a_lbl = "Off" if a_days == 0 else (f"{a_days}d" if a_days < 365 else "1y")
+            a_btn = self._big_btn(
+                age_row,
+                a_lbl,
+                lambda d=a_days: self._set_max_age_preset(d),
+                bg=C["tag"],
+                fg=C["accent2"] if a_days > 0 else C["sub"],
+                padx=8,
+                pady=3,
+                font=("Segoe UI", 8, "bold"),
+            )
+            a_btn.pack(side="left", padx=(0, 4))
+            self._attach_tooltip(a_btn, "Keep all file ages" if a_days == 0 else f"Only back up files modified within the last {format_max_age_days(a_days)}")
 
         tk.Checkbutton(
             adv,
@@ -6787,18 +7209,19 @@ class App(tk.Tk):
             activebackground=C["card"],
             font=("Segoe UI", 9),
             cursor="hand2",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12))
 
         # Live Filter Rule Tester card
         tst = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         tst.grid(row=5, column=0, sticky="ew", pady=(0, 12))
         tst.grid_columnconfigure(0, weight=1)
-        tk.Label(tst, text="🧪 LIVE FILTER RULE TESTER", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 2))
-        tk.Label(tst, text="Type any filename or relative path below to test your active extension, Smart Ignore, and custom glob rules:", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 6))
+        tk.Frame(tst, bg=C["done"], height=3).grid(row=0, column=0, sticky="ew")
+        tk.Label(tst, text="🧪 LIVE FILTER RULE TESTER", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["done"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 2))
+        tk.Label(tst, text="Type any filename or relative path below to test your active extension, Smart Ignore, and custom glob rules:", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 6))
         t_box, _test_entry = self._make_search_box(tst, self._filter_test_input, width=40, font=("Consolas", 10), icon="🧪")
-        t_box.grid(row=2, column=0, sticky="ew", padx=14)
+        t_box.grid(row=3, column=0, sticky="ew", padx=14)
         self._filter_test_result_lbl = tk.Label(tst, text="Enter a filename (e.g. ~$draft.docx, build/app.log, report.pdf)", font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["sub"], anchor="w")
-        self._filter_test_result_lbl.grid(row=3, column=0, sticky="w", padx=14, pady=(6, 12))
+        self._filter_test_result_lbl.grid(row=4, column=0, sticky="w", padx=14, pady=(6, 12))
         if self._filter_test_trace_id:
             try:
                 self._filter_test_input.trace_remove("write", self._filter_test_trace_id)
@@ -6806,6 +7229,15 @@ class App(tk.Tk):
                 pass
         self._filter_test_trace_id = self._filter_test_input.trace_add("write", lambda *_: self._update_filter_test())
         self._update_filter_test()
+
+    def _set_max_age_preset(self, days: int):
+        d = parse_max_age_days(days)
+        self.v_max_age_days.set(str(d))
+        self._update_filter_test()
+        self._show_toast(
+            "File age cutoff disabled" if d <= 0 else f"Age cutoff set to {format_max_age_days(d)} — click Save Filters",
+            "info",
+        )
 
     def _update_filter_test(self):
         lbl = getattr(self, "_filter_test_result_lbl", None)
@@ -7467,16 +7899,17 @@ class App(tk.Tk):
         self._big_btn(tok_row, "👁 Show" if not self.v_show_token.get() else "🙈 Hide", self._toggle_token_visibility, bg=C["tag"], fg=C["text"], padx=10, pady=6, font=("Segoe UI", 8)).grid(row=0, column=1, padx=(6, 0))
 
         self._wentry(tg, "CHAT / GROUP ID (e.g. -1001234567890 or @channel)", self.v_chat, row=5, pad_x=14)
+        self._wentry(tg, "FORUM TOPIC / THREAD ID (optional — e.g. 42 or https://t.me/c/.../42)", self.v_telegram_thread_id, row=7, pad_x=14)
         tg_btns = tk.Frame(tg, bg=C["card"])
-        tg_btns.grid(row=7, column=0, sticky="w", padx=14, pady=(10, 4))
+        tg_btns.grid(row=9, column=0, sticky="w", padx=14, pady=(10, 4))
         self._big_btn(tg_btns, "🔍  Test Bot Token", lambda: self._test_telegram_token(self.fb_tg_settings), bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=6, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
         self._big_btn(tg_btns, "🔄  Apply & Reconnect", self._apply_and_reconnect, bg=C["tag"], fg=C["text"], padx=12, pady=6, font=("Segoe UI", 9)).pack(side="left")
-        self.fb_tg_settings = self._wfb(tg, 8)
+        self.fb_tg_settings = self._wfb(tg, 10)
         self.fb_tg_settings.grid_configure(padx=14, pady=(0, 6))
 
         # Telegram Large-File Auto-Split (>50 MB)
         split_box = tk.Frame(tg, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
-        split_box.grid(row=9, column=0, sticky="ew", padx=14, pady=(2, 8))
+        split_box.grid(row=11, column=0, sticky="ew", padx=14, pady=(2, 8))
         split_box.grid_columnconfigure(0, weight=1)
         tk.Checkbutton(
             split_box,
@@ -7509,7 +7942,7 @@ class App(tk.Tk):
 
         # Telegram Caption Template & Live Preview
         cap_box = tk.Frame(tg, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
-        cap_box.grid(row=10, column=0, sticky="ew", padx=14, pady=(2, 12))
+        cap_box.grid(row=12, column=0, sticky="ew", padx=14, pady=(2, 12))
         cap_box.grid_columnconfigure(0, weight=1)
         cap_hdr = tk.Frame(cap_box, bg=C["card2"])
         cap_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
@@ -7629,18 +8062,19 @@ class App(tk.Tk):
         # 5. Reliability Card
         backup = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         backup.grid(row=4, column=0, sticky="ew", pady=(0, 10))
-        tk.Label(backup, text="RELIABILITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(12, 6))
+        tk.Frame(backup, bg=C["warn"], height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
+        tk.Label(backup, text="RELIABILITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["warn"]).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
         for col, (label, var) in enumerate([
             ("Stability delay (s)", self.v_stability_delay),
             ("Retry count", self.v_retry_count),
             ("Retry delay (s)", self.v_retry_delay),
             ("Queue warning", self.v_queue_warning),
         ]):
-            tk.Label(backup, text=label, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=1, column=col, sticky="w", padx=14)
-            self._style_entry(tk.Entry(backup, textvariable=var, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=11)).grid(row=2, column=col, sticky="w", padx=14, pady=(2, 10), ipady=4)
-        tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=3, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+            tk.Label(backup, text=label, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=col, sticky="w", padx=14)
+            self._style_entry(tk.Entry(backup, textvariable=var, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=11)).grid(row=3, column=col, sticky="w", padx=14, pady=(2, 10), ipady=4)
+        tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=4, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         rescan_row = tk.Frame(backup, bg=C["card"])
-        rescan_row.grid(row=4, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
+        rescan_row.grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
         tk.Label(rescan_row, text="Periodic auto-rescan (catch missed files):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         rescan_choices = [lbl for lbl, _ in AUTO_RESCAN_CHOICES]
         rescan_menu = tk.OptionMenu(rescan_row, self.v_auto_rescan_label, *rescan_choices, command=lambda _v: self._apply_s())
@@ -7658,9 +8092,9 @@ class App(tk.Tk):
             activebackground=C["card"],
             font=("Segoe UI", 9),
             cursor="hand2",
-        ).grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
+        ).grid(row=6, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
         sched_row = tk.Frame(backup, bg=C["card"])
-        sched_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        sched_row.grid(row=7, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         tk.Checkbutton(
             sched_row,
             text="  🗓️  Daily scheduled auto-scan at (HH:MM):",
@@ -7689,7 +8123,7 @@ class App(tk.Tk):
             cursor="hand2",
         ).pack(side="left")
         prio_row = tk.Frame(backup, bg=C["card"])
-        prio_row.grid(row=7, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        prio_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
         tk.Label(prio_row, text="Upload queue order:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         prio_choices = [lbl for lbl, _ in QUEUE_PRIORITY_CHOICES]
         prio_menu = tk.OptionMenu(prio_row, self.v_queue_priority_label, *prio_choices, command=lambda _v: self._apply_s())
@@ -7709,19 +8143,21 @@ class App(tk.Tk):
         sys_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         sys_card.grid(row=5, column=0, sticky="ew", pady=(0, 10))
         sys_card.grid_columnconfigure(1, weight=1)
-        tk.Label(sys_card, text="SYSTEM & STARTUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 4))
-        for i, (var, lbl, desc) in enumerate(opts, start=1):
+        tk.Frame(sys_card, bg=C["accent2"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
+        tk.Label(sys_card, text="SYSTEM & STARTUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 4))
+        for i, (var, lbl, desc) in enumerate(opts, start=2):
             tk.Checkbutton(sys_card, variable=var, command=self._apply_s, bg=C["card"], selectcolor=C["tag"], activebackground=C["card"], cursor="hand2").grid(row=i, column=0, padx=(14, 6), pady=6)
             inf = tk.Frame(sys_card, bg=C["card"])
             inf.grid(row=i, column=1, sticky="ew", pady=6, padx=(0, 14))
             tk.Label(inf, text=lbl, font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["text"]).pack(anchor="w")
             tk.Label(inf, text=desc, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w")
-        tk.Frame(sys_card, bg=C["card"], height=8).grid(row=len(opts) + 1, column=0)
+        tk.Frame(sys_card, bg=C["card"], height=8).grid(row=len(opts) + 2, column=0)
 
         # 7. Export / Import Config & History Maintenance Card
         cio = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         cio.grid(row=6, column=0, sticky="ew", pady=(0, 10))
-        tk.Label(cio, text="BACKUP & RESTORE CONFIGURATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(12, 4))
+        tk.Frame(cio, bg=C["accent"], height=3).pack(fill="x")
+        tk.Label(cio, text="BACKUP & RESTORE CONFIGURATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14, pady=(10, 4))
         tk.Label(cio, text="Export your settings to migrate to another PC, import a JSON backup, or safely reset duplicate history.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 10))
         cio_btns = tk.Frame(cio, bg=C["card"])
         cio_btns.pack(anchor="w", padx=14, pady=(0, 14))
@@ -7737,9 +8173,10 @@ class App(tk.Tk):
         # 8. Keyboard Shortcuts Reference Card
         sc_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         sc_card.grid(row=7, column=0, sticky="ew", pady=(0, 14))
+        tk.Frame(sc_card, bg=C["purple"], height=3).pack(fill="x")
         sc_hdr = tk.Frame(sc_card, bg=C["card"])
-        sc_hdr.pack(fill="x", padx=14, pady=(12, 6))
-        tk.Label(sc_hdr, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
+        sc_hdr.pack(fill="x", padx=14, pady=(10, 6))
+        tk.Label(sc_hdr, text="KEYBOARD SHORTCUTS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).pack(side="left")
         self._big_btn(
             sc_hdr,
             "⌨️  Open Shortcuts Guide (F1)",
@@ -7821,13 +8258,17 @@ class App(tk.Tk):
 
     def _apply_s(self):
         set_autostart(self.v_autostart.get(), minimized=self.v_start_minimized.get())
-        self.limiter.set_limit(self._current_limit())
+        lim = self._current_limit()
+        self.limiter.set_limit(lim)
+        self.v_limit_badge.set(f"Limit: {format_limit(lim)}")
         prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
         if self.uploader is not None:
             if hasattr(self.uploader, "set_priority_mode"):
                 self.uploader.set_priority_mode(prio_mode)
             self.uploader.split_large_files = bool(self.v_split_large_files.get())
             self.uploader.split_chunk_mb = clamp_split_chunk_mb(self.v_split_chunk_mb.get())
+            self.uploader.thread_id = parse_telegram_thread_id(self.v_telegram_thread_id.get())
+            self.uploader.folder_threads = dict(self.folder_threads)
         if self.drive_uploader and hasattr(self.drive_uploader, "set_priority_mode"):
             self.drive_uploader.set_priority_mode(prio_mode)
         self._save()
@@ -7879,6 +8320,7 @@ class App(tk.Tk):
     def _apply_config_dict(self, cfg: dict):
         if "token" in cfg: self.v_token.set(str(cfg["token"]))
         if "chat_id" in cfg: self.v_chat.set(str(cfg["chat_id"]))
+        if "telegram_thread_id" in cfg: self.v_telegram_thread_id.set(format_telegram_thread_id(cfg["telegram_thread_id"]))
         if "caption_template" in cfg: self.v_caption_template.set(str(cfg["caption_template"]))
         if "split_large_files" in cfg: self.v_split_large_files.set(bool(cfg["split_large_files"]))
         if "split_chunk_mb" in cfg:
@@ -7900,6 +8342,18 @@ class App(tk.Tk):
                 for k, v in cfg["folder_destinations"].items()
                 if k
             }
+        if "folder_ignore_patterns" in cfg and isinstance(cfg["folder_ignore_patterns"], dict):
+            self.folder_ignore_patterns = {
+                str(k): parse_ignore_patterns(v)
+                for k, v in cfg["folder_ignore_patterns"].items()
+                if k and parse_ignore_patterns(v)
+            }
+        if "folder_threads" in cfg and isinstance(cfg["folder_threads"], dict):
+            self.folder_threads = {
+                str(k): format_telegram_thread_id(v)
+                for k, v in cfg["folder_threads"].items()
+                if k and format_telegram_thread_id(v)
+            }
         if "subfolders" in cfg: self.v_sub.set(bool(cfg["subfolders"]))
         if "all_files" in cfg: self.v_all_files.set(bool(cfg["all_files"]))
         if "categories" in cfg and isinstance(cfg["categories"], list):
@@ -7920,7 +8374,10 @@ class App(tk.Tk):
             lim = parse_limit(cfg["bandwidth_limit"])
             self.v_bandwidth.set(str(lim))
             self.v_limit_label.set(format_limit(lim))
-        if "custom_bandwidth" in cfg: self.v_custom_bandwidth.set(str(cfg["custom_bandwidth"]))
+            self.v_limit_badge.set(f"Limit: {format_limit(lim)}")
+        if "custom_bandwidth" in cfg:
+            self.v_custom_bandwidth.set(str(cfg["custom_bandwidth"]))
+            self.v_limit_badge.set(f"Limit: {format_limit(self._current_limit())}")
         if "daily_quota_mb" in cfg:
             q_mb = parse_data_quota(cfg["daily_quota_mb"])
             self.v_daily_quota_mb.set(str(q_mb))
@@ -7938,6 +8395,7 @@ class App(tk.Tk):
             self.v_custom_exts.set(", ".join(parse_extensions(cfg["custom_extensions"])))
         if "min_file_size_kb" in cfg: self.v_min_size_kb.set(str(cfg["min_file_size_kb"]))
         if "max_file_size_mb" in cfg: self.v_max_size_mb.set(str(cfg["max_file_size_mb"]))
+        if "max_file_age_days" in cfg: self.v_max_age_days.set(str(parse_max_age_days(cfg["max_file_age_days"])))
         if "watch_modified" in cfg: self.v_watch_modified.set(bool(cfg["watch_modified"]))
         if "quiet_hours_enabled" in cfg: self.v_quiet_enabled.set(bool(cfg["quiet_hours_enabled"]))
         if "quiet_hours_start" in cfg: self.v_quiet_start.set(str(cfg["quiet_hours_start"]))
@@ -7970,27 +8428,47 @@ class App(tk.Tk):
     def _build_file_filter(self) -> FileFilter:
         min_kb = safe_int(self.v_min_size_kb.get(), 0, 0)
         max_mb = safe_int(self.v_max_size_mb.get(), 0, 0)
+        max_age = safe_int(self.v_max_age_days.get(), 0, 0)
         return FileFilter(
             exts=self._get_exts(),
             smart_ignore=self.v_smart_ignore.get(),
             ignore_patterns=parse_ignore_patterns(self.v_ignore_patterns.get()),
             min_size_bytes=min_kb * 1024,
             max_size_bytes=max_mb * 1024 * 1024,
+            max_age_days=max_age,
         )
 
     def _current_limit(self):
         custom = self.v_custom_bandwidth.get().strip()
         if custom:
             return parse_limit(custom)
-        return parse_limit(self.v_bandwidth.get())
+        return safe_int(self.v_bandwidth.get(), 0, 0)
 
     def _stability_delay(self):
         return safe_float(self.v_stability_delay.get(), 2.0, 0.2, 60.0)
 
     def _apply_limit_choice(self, value):
         self.v_bandwidth.set(str(parse_limit(value)))
-        self.limiter.set_limit(self._current_limit())
-        self._log(f"Network limit: {format_limit(self._current_limit())}", "sub")
+        lim = self._current_limit()
+        self.limiter.set_limit(lim)
+        self.v_limit_badge.set(f"Limit: {format_limit(lim)}")
+        self._log(f"Network limit: {format_limit(lim)}", "sub")
+
+    def _refresh_dash_coverage_bar(self):
+        bar = getattr(self, "_dash_cov_bar", None)
+        if not bar:
+            return
+        try:
+            if not bar.winfo_exists():
+                return
+            C = self.C
+            pct = max(0.0, min(100.0, float(getattr(self, "_overall_coverage_pct", 0.0) or 0.0)))
+            ready = bool(getattr(self, "_overall_coverage_ready", False))
+            ratio = pct / 100.0 if ready else 0.0
+            fill_c = C["done"] if (ready and pct >= 99.9) else (C["accent2"] if ready else C["border"])
+            draw_capsule_bar(bar, ratio, C["prog_bg"], fill_c)
+        except tk.TclError:
+            pass
 
     def _cycle_quick_speed(self):
         cur = format_limit(self._current_limit())
@@ -9237,6 +9715,7 @@ class App(tk.Tk):
                     gd_hist = set()
 
             split_enabled = bool(self.v_split_large_files.get())
+            folder_ignores = dict(self.folder_ignore_patterns)
 
             def _worker():
                 tg_paths, gd_paths = extract_history_paths(tg_hist, gd_hist)
@@ -9252,6 +9731,7 @@ class App(tk.Tk):
                     stop_event=stop_ev,
                     folder_destinations=dict(self.folder_destinations),
                     split_large_files=split_enabled,
+                    folder_ignore_patterns=folder_ignores,
                 )
 
                 def _apply():
@@ -9773,6 +10253,8 @@ class App(tk.Tk):
             except Exception:
                 snap_gd = set()
 
+            folder_ignores = dict(self.folder_ignore_patterns)
+
             def _worker():
                 tg_paths, gd_paths = extract_history_paths(snap_tg, snap_gd)
                 rep = scan_duplicate_files(
@@ -9783,6 +10265,7 @@ class App(tk.Tk):
                     max_groups=250,
                     tg_paths=tg_paths,
                     gd_paths=gd_paths,
+                    folder_ignore_patterns=folder_ignores,
                 )
                 if not stop_ev.is_set() and not rep.get("cancelled"):
                     self._post_ui(_render_report, rep)
@@ -10045,6 +10528,7 @@ class App(tk.Tk):
                 return
             file_filter = self._build_file_filter()
             recursive = self.v_sub.get()
+            folder_ignores = dict(self.folder_ignore_patterns)
 
             def _worker():
                 rep = analyze_storage_footprint(
@@ -10053,6 +10537,7 @@ class App(tk.Tk):
                     recursive=recursive,
                     stop_event=stop_ev,
                     top_n=50,
+                    folder_ignore_patterns=folder_ignores,
                 )
                 if not stop_ev.is_set() and not rep.get("cancelled"):
                     self._post_ui(_render_report, rep)
@@ -10279,6 +10764,7 @@ class App(tk.Tk):
                 snap_gd = set()
 
             split_enabled = bool(self.v_split_large_files.get())
+            folder_ignores = dict(self.folder_ignore_patterns)
 
             def _worker():
                 rep = detect_modified_files(
@@ -10293,6 +10779,7 @@ class App(tk.Tk):
                     stop_event=stop_ev,
                     folder_destinations=folder_dests,
                     split_large_files=split_enabled,
+                    folder_ignore_patterns=folder_ignores,
                 )
                 if not stop_ev.is_set() and not rep.get("cancelled"):
                     self._post_ui(_render_report, rep)
@@ -10597,6 +11084,7 @@ class App(tk.Tk):
             {"title": "Detect Modified Since Backup", "category": "Tools", "keywords": "changed edited drift reupload hash", "shortcut": "Ctrl+M", "cmd": self._open_modified_detector},
             {"title": "Pending Files Explorer", "category": "Tools", "keywords": "unbacked queue missing", "shortcut": "", "cmd": self._open_pending_explorer},
             {"title": "Duplicate Files & Wasted-Space Finder", "category": "Tools", "keywords": "md5 dedupe copies", "shortcut": "", "cmd": self._open_duplicate_finder},
+            {"title": "Configure Folder Rules & Telegram Topics", "category": "Tools", "keywords": "folder ignore rules thread topic routing", "shortcut": "Ctrl+2", "cmd": lambda: self._switch_tab("folders")},
             {"title": "System Health & Readiness Diagnostics", "category": "Tools", "keywords": "doctor check connectivity", "shortcut": "", "cmd": self._open_health_diagnostics},
             {"title": "Dry-Run Scan Preview", "category": "Tools", "keywords": "dry run test scan", "shortcut": "", "cmd": self._open_preview_scan},
             {"title": "Inspect / Forget Backup History", "category": "Tools", "keywords": "history prune missing", "shortcut": "", "cmd": self._open_history_inspector},
@@ -11014,6 +11502,8 @@ class App(tk.Tk):
                 split_large_files=bool(self.v_split_large_files.get()),
                 split_chunk_mb=clamp_split_chunk_mb(self.v_split_chunk_mb.get()),
                 split_staging_dir=self._split_staging_dir,
+                thread_id=parse_telegram_thread_id(self.v_telegram_thread_id.get()),
+                folder_threads=dict(self.folder_threads),
             )
             self.uploader.MAX_RETRIES = safe_int(self.v_retry_count.get(), 5, 1)
             self.uploader.DELAY = safe_float(self.v_retry_delay.get(), 1.5, 0.0)
@@ -11076,6 +11566,7 @@ class App(tk.Tk):
                 drive_sink=self.drive_uploader,
                 tg_enabled=self.v_telegram_enabled.get(),
                 drive_enabled=self.v_drive_enabled.get(),
+                folder_ignore_patterns=dict(self.folder_ignore_patterns),
             )
             obs = Observer()
             obs.schedule(h, folder, recursive=self.v_sub.get())
@@ -11230,6 +11721,7 @@ class App(tk.Tk):
                 messagebox.showwarning("Not configured", "Please configure at least one destination before uploading.")
                 return
         file_filter = self._build_file_filter()
+        folder_ignores = dict(self.folder_ignore_patterns)
         recursive = self.v_sub.get()
         stop_ev = self._scan_stop
         folder_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(os.path.abspath(target)) or "backup")
@@ -11240,7 +11732,7 @@ class App(tk.Tk):
 
         def _worker():
             try:
-                res = create_folder_archive(target, out_zip, file_filter=file_filter, recursive=recursive, stop_event=stop_ev)
+                res = create_folder_archive(target, out_zip, file_filter=file_filter, recursive=recursive, stop_event=stop_ev, folder_ignore_patterns=folder_ignores)
             except Exception as exc:
                 self._post_ui(self._log, f"❌  Archive failed: {exc}", "err")
                 self._post_ui(self._show_toast, f"Archive failed: {exc}", "err")
@@ -11303,6 +11795,7 @@ class App(tk.Tk):
         file_filter = self._build_file_filter()
         recursive = self.v_sub.get()
         folder_dests = dict(self.folder_destinations)
+        folder_ignores = dict(self.folder_ignore_patterns)
         tg_enabled = self.v_telegram_enabled.get()
         drive_enabled = self.v_drive_enabled.get()
         tg_sink = self.uploader
@@ -11314,7 +11807,6 @@ class App(tk.Tk):
         def worker():
             queued = 0
             skipped = 0
-            skip_dir = lambda d: not file_filter.should_descend(d)
             for folder in folders:
                 if stop_ev.is_set():
                     break
@@ -11331,8 +11823,10 @@ class App(tk.Tk):
                     folder_sinks.append(gd_sink)
                 if not folder_sinks:
                     continue
+                eff_filter = resolve_folder_filter(folder, file_filter, folder_ignores)
+                skip_dir = lambda d, ef=eff_filter: not ef.should_descend(d)
                 for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_ev, skip_dir_cb=skip_dir):
-                    ok, _reason = file_filter.should_include_file(fpath)
+                    ok, _reason = eff_filter.should_include_file(fpath)
                     if not ok:
                         skipped += 1
                         continue
@@ -11477,6 +11971,7 @@ class App(tk.Tk):
         drive_enabled = self.v_drive_enabled.get()
         split_enabled = bool(self.v_split_large_files.get())
         folder_dests = dict(self.folder_destinations)
+        folder_ignores = dict(self.folder_ignore_patterns)
         if self.uploader and hasattr(self.uploader, "history"):
             with self.uploader.history._lock:
                 tg_hist = set(self.uploader.history._items)
@@ -11509,9 +12004,10 @@ class App(tk.Tk):
             )
             reasons = res["filtered_reasons"]
             pruned_txt = f"  •  Pruned dirs: {res.get('pruned_dirs', 0):,}" if res.get("pruned_dirs") else ""
+            age_txt = f"  •  Age cutoff: {reasons.get('max_age', 0):,}" if reasons.get("max_age") else ""
             detail_lbl.configure(
                 text=f"Filter breakdown — Ignored: {reasons.get('ignored', 0):,}  •  Extension: {reasons.get('ext', 0):,}  •  "
-                     f"Size bounds: {reasons.get('min_size', 0) + reasons.get('max_size', 0):,}  •  Empty: {res['empty_files']:,}{pruned_txt}"
+                     f"Size bounds: {reasons.get('min_size', 0) + reasons.get('max_size', 0):,}{age_txt}  •  Empty: {res['empty_files']:,}{pruned_txt}"
             )
             sample_box.configure(state="normal")
             sample_box.delete("1.0", "end")
@@ -11527,6 +12023,7 @@ class App(tk.Tk):
                 queue_btn.configure(state="normal")
 
         split_enabled = bool(self.v_split_large_files.get())
+        folder_ignores = dict(self.folder_ignore_patterns)
 
         def _worker():
             res = preview_backup_scan(
@@ -11540,6 +12037,7 @@ class App(tk.Tk):
                 stop_event=stop_ev,
                 folder_destinations=folder_dests,
                 split_large_files=split_enabled,
+                folder_ignore_patterns=folder_ignores,
             )
             if not stop_ev.is_set():
                 self._post_ui(_render_result, res)
@@ -11607,6 +12105,7 @@ class App(tk.Tk):
         drive_enabled = self.v_drive_enabled.get()
         split_enabled = bool(self.v_split_large_files.get())
         folder_dests = dict(self.folder_destinations)
+        folder_ignores = dict(self.folder_ignore_patterns)
         if self.uploader and hasattr(self.uploader, "history"):
             with self.uploader.history._lock:
                 tg_hist_snap = set(self.uploader.history._items)
@@ -11650,6 +12149,7 @@ class App(tk.Tk):
                         stop_event=self._scan_stop,
                         folder_destinations=folder_dests,
                         split_large_files=split_enabled,
+                        folder_ignore_patterns=folder_ignores,
                     )
                     counts[folder] = cov["total_files"]
                     coverages[folder] = cov
@@ -11668,14 +12168,21 @@ class App(tk.Tk):
                     self.v_files_n.set(f"{total:,} file{'s' if total != 1 else ''}")
                     if total_eligible > 0:
                         cov_pct = (total_backed / total_eligible) * 100.0
+                        self._overall_coverage_pct = cov_pct
+                        self._overall_coverage_ready = True
                         if total_pending > 0:
                             self.v_coverage_n.set(f"Coverage: {cov_pct:.0f}% • {total_pending:,} pending")
                         else:
                             self.v_coverage_n.set(f"Coverage: 100% ({total_backed:,} backed up)")
                     elif n > 0:
+                        self._overall_coverage_pct = 0.0
+                        self._overall_coverage_ready = False
                         self.v_coverage_n.set("Coverage: 0 eligible files")
                     else:
+                        self._overall_coverage_pct = 0.0
+                        self._overall_coverage_ready = False
                         self.v_coverage_n.set("Add a folder to track coverage")
+                    self._refresh_dash_coverage_bar()
                     if self._active_tab == "folders" and hasattr(self, "_folders_container"):
                         try:
                             if self._folders_container.winfo_exists():
@@ -11900,6 +12407,7 @@ class App(tk.Tk):
         return {
             "token": self.v_token.get().strip(),
             "chat_id": self.v_chat.get().strip(),
+            "telegram_thread_id": format_telegram_thread_id(self.v_telegram_thread_id.get()),
             "caption_template": self.v_caption_template.get(),
             "split_large_files": bool(self.v_split_large_files.get()),
             "split_chunk_mb": clamp_split_chunk_mb(self.v_split_chunk_mb.get()),
@@ -11911,6 +12419,8 @@ class App(tk.Tk):
             "watch_folders": list(self.watch_folders),
             "paused_folders": sorted(self.paused_folders),
             "folder_destinations": dict(self.folder_destinations),
+            "folder_ignore_patterns": dict(self.folder_ignore_patterns),
+            "folder_threads": dict(self.folder_threads),
             "subfolders": self.v_sub.get(),
             "all_files": self.v_all_files.get(),
             "categories": [c for c, v in self.v_cats.items() if v.get()],
@@ -11936,6 +12446,7 @@ class App(tk.Tk):
             "custom_extensions": parse_extensions(self.v_custom_exts.get()),
             "min_file_size_kb": safe_int(self.v_min_size_kb.get(), 0, 0),
             "max_file_size_mb": safe_int(self.v_max_size_mb.get(), 0, 0),
+            "max_file_age_days": safe_int(self.v_max_age_days.get(), 0, 0),
             "watch_modified": self.v_watch_modified.get(),
             "quiet_hours_enabled": self.v_quiet_enabled.get(),
             "quiet_hours_start": self.v_quiet_start.get().strip() or "22:00",

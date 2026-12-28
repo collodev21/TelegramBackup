@@ -33,8 +33,10 @@ def _exercise_dashboard():
         app.update_idletasks()
         assert hasattr(app, "_dash_status_card") and app._dash_status_card.winfo_exists()
         assert hasattr(app, "_dash_tools_bar") and app._dash_tools_bar.winfo_exists()
+        assert hasattr(app, "_dash_cov_bar") and app._dash_cov_bar.winfo_exists()
         app._cycle_quick_speed()
         assert app.v_limit_label.get() == "512 KB/s"
+        assert app.v_limit_badge.get() == "Limit: 512 KB/s"
         # Exercise File Filters Quick Ignore Presets + Custom Extensions + Live Filter Rule Tester
         app._switch_tab("filetypes")
         app._add_ignore_preset("Dev Artifacts")
@@ -54,6 +56,11 @@ def _exercise_dashboard():
         app._filter_test_input.set("~$draft.docx")
         app.update_idletasks()
         assert "Excluded" in app._filter_test_result_lbl.cget("text")
+        app._set_max_age_preset(30)
+        assert app.v_max_age_days.get() == "30"
+        assert app._build_file_filter().max_age_days == 30
+        app._set_max_age_preset(0)
+        assert app.v_max_age_days.get() == "0"
         # Exercise Backup Sources folder coverage bars & Pending Explorer
         with tempfile.TemporaryDirectory() as folder_tmp:
             sample_pending = Path(folder_tmp) / "pending_doc.txt"
@@ -126,9 +133,21 @@ def _exercise_dashboard():
             app.update_idletasks()
             assert len(dupdlg._dup_tree.get_children()) == 0
             dupdlg.destroy()
-            # Exercise per-folder destination routing & Storage Footprint Analyzer dialog
+            # Exercise per-folder destination routing, Folder Rules modal & Storage Footprint Analyzer dialog
             app._cycle_folder_dest(folder_tmp)
             assert app.folder_destinations.get(folder_tmp) == "telegram"
+            app._open_folder_rules(folder_tmp)
+            app.update_idletasks()
+            frdlg = getattr(app, "_last_folder_rules_dlg", None)
+            assert frdlg is not None and frdlg.winfo_exists()
+            frdlg._rules_dest_var.set("both")
+            frdlg._rules_tid_var.set("https://t.me/c/123456/42")
+            frdlg._rules_ign_var.set("*.iso, temp/*")
+            frdlg._rules_save()
+            app.update_idletasks()
+            assert app.folder_threads.get(folder_tmp) == "42"
+            assert app.folder_ignore_patterns.get(folder_tmp) == ["*.iso", "temp/*"]
+            assert folder_tmp not in app.folder_destinations
             app._open_storage_analyzer([folder_tmp])
             app.update_idletasks()
             stdlg = getattr(app, "_last_storage_dlg", None)
@@ -195,6 +214,8 @@ def _exercise_dashboard():
             mdlg.destroy()
             app.watch_folders = []
             app.folder_destinations.clear()
+            app.folder_ignore_patterns.clear()
+            app.folder_threads.clear()
             app.folder_counts.clear()
             app.folder_coverage.clear()
         # Exercise Queue status tagging, pill counts, destination filter, empty-state overlay & sorting
@@ -254,6 +275,10 @@ def _exercise_dashboard():
         assert "daily_quota_mb" in exported
         assert "split_large_files" in exported
         assert "split_chunk_mb" in exported
+        assert "telegram_thread_id" in exported
+        assert "folder_ignore_patterns" in exported
+        assert "folder_threads" in exported
+        assert "max_file_age_days" in exported
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
         assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Backup Audit Report & Recent Transfers" for e in app._get_command_palette_entries())
@@ -261,6 +286,7 @@ def _exercise_dashboard():
         assert any(e["title"] == "Keyboard Shortcuts & Quick Guide" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Snooze Backups for 15 Minutes" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Reassemble Split Telegram Parts…" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Configure Folder Rules & Telegram Topics" for e in app._get_command_palette_entries())
         # Exercise Command Palette (Ctrl+K) live filter & execution
         app._open_command_palette()
         app.update_idletasks()

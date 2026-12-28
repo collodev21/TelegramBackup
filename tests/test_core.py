@@ -71,9 +71,11 @@ from telegram_backup_v3 import (
     format_diagnostics_report,
     format_folder_dest_label,
     format_limit,
+    format_max_age_days,
     format_queue_priority,
     format_rescan_interval,
     format_snooze_remaining,
+    format_telegram_thread_id,
     generate_backup_audit_report,
     import_config_file,
     is_in_quiet_hours,
@@ -87,13 +89,17 @@ from telegram_backup_v3 import (
     parse_extensions,
     parse_history_record,
     parse_limit,
+    parse_max_age_days,
     parse_queue_priority,
     parse_rescan_interval,
     parse_snooze_minutes,
+    parse_telegram_thread_id,
     preview_backup_scan,
     reassemble_split_parts,
     remove_history_keys,
+    resolve_folder_filter,
     resolve_folder_route,
+    resolve_folder_thread,
     scan_duplicate_files,
     should_run_auto_rescan,
     should_run_scheduled_scan,
@@ -1416,7 +1422,7 @@ def test_v512_daily_quota_and_filtered_archive():
 
 
 def test_v513_large_file_split_and_timed_snooze():
-    assert VERSION == "v5.13"
+    assert VERSION.startswith("v5.")
 
     # 1. Chunk size clamping
     assert clamp_split_chunk_mb(45) == 45
@@ -1536,6 +1542,143 @@ def test_v513_large_file_split_and_timed_snooze():
         assert len(eng_chk) == 1 and eng_chk[0]["action"] == "cancel_snooze" and "Snoozed" in eng_chk[0]["detail"]
 
 
+def test_v514_folder_rules_topic_routing_and_file_age():
+    assert VERSION == "v5.14"
+
+    # 1. Telegram Forum Topic / Thread ID parsing & folder routing
+    assert parse_telegram_thread_id(42) == 42
+    assert parse_telegram_thread_id(" 108 ") == 108
+    assert parse_telegram_thread_id("#77") == 77
+    assert parse_telegram_thread_id("https://t.me/c/1987654321/42") == 42
+    assert parse_telegram_thread_id("https://t.me/my_supergroup/95/310") == 95
+    assert parse_telegram_thread_id("0") is None
+    assert parse_telegram_thread_id("off") is None
+    assert parse_telegram_thread_id("not-a-topic") is None
+    assert format_telegram_thread_id("https://t.me/c/12345/67") == "67"
+    assert format_telegram_thread_id("") == ""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root_a = Path(tmp) / "Downloads"
+        root_b = Path(tmp) / "Projects"
+        sub_a = root_a / "isos"
+        sub_a.mkdir(parents=True)
+        root_b.mkdir(parents=True)
+
+        f_threads = {str(root_a): "42"}
+        assert resolve_folder_thread(str(sub_a / "ubuntu.iso"), f_threads, default_thread_id="10") == 42
+        assert resolve_folder_thread(str(root_b / "app.py"), f_threads, default_thread_id="10") == 10
+        assert resolve_folder_thread(str(root_b / "app.py"), f_threads, default_thread_id="") is None
+
+        cbs = {
+            "log": lambda *_: None,
+            "stat": lambda *_: None,
+            "count": lambda *_: None,
+            "skip": lambda *_: None,
+            "speed": lambda *_: None,
+        }
+        up_default = Uploader("tok", "chat", cbs, history_path=str(Path(tmp) / "h_def.json"))
+        assert up_default.thread_id is None and up_default.folder_threads == {}
+        up_topic = Uploader(
+            "tok",
+            "chat",
+            cbs,
+            history_path=str(Path(tmp) / "h_top.json"),
+            thread_id="https://t.me/c/123456/15",
+            folder_threads=f_threads,
+        )
+        assert up_topic.thread_id == 15
+        assert resolve_folder_thread(str(root_a / "pic.png"), up_topic.folder_threads, up_topic.thread_id) == 42
+
+        # 2. File Age Cutoff parsing, formatting, FileFilter & explain()
+        assert parse_max_age_days(0) == 0
+        assert parse_max_age_days("Off") == 0
+        assert parse_max_age_days("7d") == 7
+        assert parse_max_age_days("30 days") == 30
+        assert parse_max_age_days("1 year") == 365
+        assert format_max_age_days(0) == "Off"
+        assert format_max_age_days(1) == "1 day"
+        assert format_max_age_days(30) == "30 days"
+
+        fresh_doc = root_a / "fresh.txt"
+        old_doc = root_a / "stale.txt"
+        iso_dl = root_a / "linux.iso"
+        iso_proj = root_b / "distro.iso"
+        for p in (fresh_doc, old_doc, iso_dl, iso_proj):
+            p.write_text("payload", encoding="utf-8")
+
+        now_ts = time.time()
+        old_mtime = now_ts - (15 * 86400)
+        os.utime(old_doc, (old_mtime, old_mtime))
+
+        age_filter = FileFilter(exts=[], smart_ignore=True, max_age_days=7)
+        assert age_filter.should_include_file(str(fresh_doc), now_ts=now_ts) == (True, "ok")
+        ok_old, reason_old = age_filter.should_include_file(str(old_doc), now_ts=now_ts)
+        assert ok_old is False and reason_old == "max_age"
+        ok_exp, msg_exp = age_filter.explain(str(old_doc), size=7, mtime=old_mtime, now_ts=now_ts)
+        assert ok_exp is False and "7 days" in msg_exp
+
+        # 3. Per-folder ignore patterns across scanners & FolderWatcher
+        f_ignores = {str(root_a): ["*.iso"]}
+        eff_dl = resolve_folder_filter(str(root_a), age_filter, f_ignores)
+        eff_proj = resolve_folder_filter(str(root_b), age_filter, f_ignores)
+        assert eff_dl.should_include_path(str(iso_dl)) == (False, "ignored")
+        assert eff_proj.should_include_path(str(iso_proj)) == (True, "ok")
+        assert "*.iso" not in age_filter.ignore_patterns  # base filter untouched
+
+        prev = preview_backup_scan(
+            [str(root_a), str(root_b)],
+            age_filter,
+            tg_enabled=True,
+            drive_enabled=False,
+            folder_ignore_patterns=f_ignores,
+        )
+        # fresh.txt (root_a) + distro.iso (root_b) are eligible; linux.iso ignored; stale.txt max_age
+        assert prev["eligible_files"] == 2
+        assert prev["filtered_reasons"]["ignored"] == 1
+        assert prev["filtered_reasons"]["max_age"] == 1
+
+        pend = collect_pending_files(
+            [str(root_a), str(root_b)],
+            age_filter,
+            tg_enabled=True,
+            drive_enabled=False,
+            folder_ignore_patterns=f_ignores,
+        )
+        pend_names = sorted(item["name"] for item in pend["items"])
+        assert pend_names == ["distro.iso", "fresh.txt"]
+
+        cov_a = compute_folder_coverage(str(root_a), age_filter, folder_ignore_patterns=f_ignores)
+        cov_b = compute_folder_coverage(str(root_b), age_filter, folder_ignore_patterns=f_ignores)
+        assert cov_a["eligible_files"] == 1 and cov_b["eligible_files"] == 1
+
+        footprint = analyze_storage_footprint([str(root_a), str(root_b)], age_filter, folder_ignore_patterns=f_ignores)
+        assert footprint["eligible_files"] == 2 and footprint["filtered_files"] == 2
+
+        dup_rep = scan_duplicate_files([str(root_a), str(root_b)], age_filter, folder_ignore_patterns=f_ignores)
+        assert dup_rep["scanned_files"] == 2 and dup_rep["total_groups"] == 1
+
+        out_zip = Path(tmp) / "dl.zip"
+        zip_res = create_folder_archive(str(root_a), str(out_zip), file_filter=age_filter, folder_ignore_patterns=f_ignores)
+        assert zip_res["files_added"] == 1
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            assert zf.namelist() == ["Downloads/fresh.txt"]
+
+        sink = Sink()
+        fw = FolderWatcher(
+            [sink],
+            [],
+            lambda *_: None,
+            stability_enabled=False,
+            file_filter=age_filter,
+            folder_path=str(root_a),
+            folder_ignore_patterns=f_ignores,
+        )
+        fw.on_created(type("E", (), {"is_directory": False, "src_path": str(iso_dl)})())
+        fw.on_created(type("E", (), {"is_directory": False, "src_path": str(fresh_doc)})())
+        time.sleep(0.1)
+        assert sink.items == [str(fresh_doc)]
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -1555,4 +1698,5 @@ if __name__ == "__main__":
     test_v511_priority_queue_recent_transfers_and_audit_report()
     test_v512_daily_quota_and_filtered_archive()
     test_v513_large_file_split_and_timed_snooze()
+    test_v514_folder_rules_topic_routing_and_file_age()
     print("core tests passed")
