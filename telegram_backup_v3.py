@@ -4704,11 +4704,15 @@ class App(tk.Tk):
         self._bind_shortcuts()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        start_min = bool(self.cur_step == 8 and (self.v_start_minimized.get() or self._start_minimized_arg))
         if self.cur_step == 8:
             self.after(400, self._start_backup)
-            if self.v_start_minimized.get() or self._start_minimized_arg:
+            if start_min:
                 self.after(150, self._apply_start_minimized)
-        self._refresh_fc()
+        if start_min:
+            self.after(300000, self._refresh_fc)
+        else:
+            self._refresh_fc()
         threading.Thread(
             target=lambda: (cleanup_stale_archives(self._archive_staging_dir, 24.0), cleanup_stale_splits(self._split_staging_dir, 24.0)),
             daemon=True,
@@ -12197,9 +12201,18 @@ class App(tk.Tk):
     def _update_fc(self):
         self._update_fc_async()
 
+    def _is_window_visible(self) -> bool:
+        try:
+            return self.state() not in ("withdrawn", "iconic")
+        except tk.TclError:
+            return False
+
     def _refresh_fc(self):
-        self._update_fc_async()
-        self.after(20000, self._refresh_fc)
+        if self._quitting:
+            return
+        if self._is_window_visible():
+            self._update_fc_async()
+        self.after(300000, self._refresh_fc)
 
     # ── System Tray (uses bundled app_icon.ico with Pillow fallback) ──────────
 
@@ -12263,7 +12276,7 @@ class App(tk.Tk):
             print(f"Tray: {e}")
 
     def _tray_open(self, _i=None, _it=None):
-        self.after(0, lambda: (self.deiconify(), self.lift(), self.focus_force()))
+        self.after(0, lambda: (self.deiconify(), self.lift(), self.focus_force(), self._update_fc_async()))
 
     def _tray_quit(self, _i=None, _it=None):
         self._quitting = True
