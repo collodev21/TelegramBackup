@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v5.14-00e5b0?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.15-00e5b0?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -54,6 +54,7 @@
 | 🛡️ **Daily Quota Guard & Filtered Folder Zip** | Configurable Daily Upload Quota (`Off`–`10 GB` or custom MB/GB) with automatic pause at limit, one-click **Override Today**, and live Dashboard/Statistics quota capsule meters; off-thread Filtered Folder Archive & Upload (`Ctrl+Shift+Z`) respecting `FileFilter` pruning; dynamic Hero accent bar, 3×2 Policy Grid, live `SpeedGraph` terminal dot, and `F1` Keyboard Shortcuts modal |
 | 🧩 **Large-File Auto-Split & Timed Snooze** | Optional Telegram Auto-Split (`>50 MB` files split into `20–49 MB` `.part001`/`.part002` chunks off-thread with shared throttling, auto-cleanup, MD5 deduplication, and built-in Split File Reassembler); Timed Backup Snooze (`15m`, `30m`, `1h`, `2h`) with live countdown & auto-resume from Dashboard, Tray, or `Ctrl+K`; Hero telemetry badges, Destinations reliability cards, `SpeedGraph` avg reference line, and 3 px Settings card accent bars |
 | 🎛️ **Per-Folder Rules, Topic Routing & File Age Cutoff** | Configure per-folder ignore patterns (`folder_ignore_patterns`) & Telegram Supergroup Forum Topic routing (`telegram_thread_id` / `folder_threads` supporting numeric IDs and `t.me/c/...` links) via **Backup Sources → Rules**; skip legacy files older than N days (`max_age_days` with `1d`/`7d`/`30d`/`90d`/`1y` presets) across `FileFilter`, watchers, scans & archives; live Dashboard overall coverage capsule bar, real-time speed-limit telemetry sync, and unified 3 px card accent bars across File Filters & Settings |
+| 🗂️ **Drive Folder Mirroring & Auto-Retry Recovery** | Optional Google Drive folder hierarchy mirroring (`drive_mirror_folders`, `compute_drive_relative_dirs`, `GoogleDriveClient.ensure_folder_path`) with thread-safe Drive folder caching; automatic failed-upload recovery sweep (`auto_retry_failed_minutes` from `5m`–`1h`); visual progress glyphs in Activity & Queue, unified 3 px accent bars across Statistics & Activity cards, and Dashboard Live Activity `Errors Only` quick filter |
 | 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---

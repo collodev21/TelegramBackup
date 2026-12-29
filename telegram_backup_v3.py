@@ -1,28 +1,29 @@
 """
-TelegramBackup v5.14
+TelegramBackup v5.15
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.14
+Version : 5.15
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.14 Highlights:
-  - Per-Folder Custom Ignore Rules & Telegram Forum Topic Routing
-    (folder_ignore_patterns, telegram_thread_id, folder_threads,
-    parse_telegram_thread_id, resolve_folder_thread, resolve_folder_filter):
-    set folder-specific ignore patterns and route uploads to specific Telegram
-    Supergroup Forum Topics globally or per watched folder via Backup Sources
-    -> Rules, respected across watchers, scans, and all analyzers.
-  - File Age Cutoff Filter (max_age_days, parse_max_age_days, format_max_age_days):
-    skip legacy files older than N days (Off, 1d, 7d, 30d, 90d, 365d, or custom)
-    in FileFilter, live watchers, Dry-Run Preview, Pending Explorer, and Zip.
-  - Modern UI Upgrades: live Dashboard overall backup coverage capsule meter,
-    real-time speed-limit telemetry sync, Hero age/topic mode pills, Folder Rules
-    modal & badges in Backup Sources, and unified 3 px card accent stripes across
-    File Filters & Settings in Dark and Light themes.
+v5.15 Highlights:
+  - Google Drive Folder Hierarchy Mirroring (drive_mirror_folders,
+    compute_drive_relative_dirs, GoogleDriveClient.ensure_folder_path):
+    optionally preserve watched root and subfolder trees inside Google Drive
+    with thread-safe Drive folder ID caching (default OFF for 100% backward
+    compatibility).
+  - Automatic Failed-Upload Recovery Sweep (auto_retry_failed_minutes,
+    parse_auto_retry_minutes, format_auto_retry_interval,
+    collect_retryable_failed_items, should_auto_retry_failed): periodically
+    re-queue failed uploads automatically when online and unpaused (Off, 5m,
+    15m, 30m, 1h).
+  - Modern UI Upgrades: visual progress glyphs in Activity & Queue, unified
+    3 px card accent stripes across Statistics & Activity & Queue, Destinations
+    Drive Mirroring card, Hero mode badges, and Dashboard Live Activity quick
+    Errors-only filter & Copy bar across Dark and Light themes.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -101,7 +102,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.14"
+VERSION      = "v5.15"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -940,6 +941,19 @@ def sort_queue_items(
     return sorted(items, key=key_fn, reverse=bool(descending))
 
 
+def format_queue_progress_cell(progress, status: str = "") -> str:
+    """Render a compact visual block progress gauge + percentage for Activity & Queue rows."""
+    if progress is None:
+        return "—"
+    pct = max(0.0, min(1.0, float(progress or 0.0)))
+    st = str(status or "")
+    if st in {"Uploading", "Completed", "Duplicate"} or pct > 0.0:
+        filled = max(0, min(6, int(round(pct * 6))))
+        bar = "█" * filled + "░" * (6 - filled)
+        return f"{bar} {pct * 100:.0f}%"
+    return "0%"
+
+
 def summarize_queue_items(queue_items: dict) -> dict:
     """Compute live counts and pending bytes across queue items."""
     summary = {
@@ -1201,6 +1215,104 @@ def should_run_auto_rescan(
         return False
     now = time.monotonic() if now_ts is None else float(now_ts)
     return (now - float(last_scan_ts or 0.0)) >= mins * 60.0
+
+
+AUTO_RETRY_FAILED_CHOICES = [
+    ("Off", 0),
+    ("5 min", 5),
+    ("15 min", 15),
+    ("30 min", 30),
+    ("1 hour", 60),
+]
+
+
+def format_auto_retry_interval(minutes: int) -> str:
+    """Format an automatic failed-upload retry interval (minutes) for display."""
+    mins = max(0, int(minutes or 0))
+    if mins <= 0:
+        return "Off"
+    for label, val in AUTO_RETRY_FAILED_CHOICES:
+        if val == mins:
+            return label
+    if mins % 60 == 0:
+        hrs = mins // 60
+        return f"{hrs} hour" if hrs == 1 else f"{hrs} hours"
+    return f"{mins} min"
+
+
+def parse_auto_retry_minutes(value) -> int:
+    """Parse an automatic failed-upload retry label or numeric minutes value."""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    text = str(value or "").strip().lower()
+    if not text or text in {"off", "none", "disabled", "0"}:
+        return 0
+    for label, mins in AUTO_RETRY_FAILED_CHOICES:
+        if text == label.lower():
+            return mins
+    m = re.match(r"^(\d+)\s*(h|hr|hrs|hour|hours)$", text)
+    if m:
+        return max(0, int(m.group(1)) * 60)
+    m = re.match(r"^(\d+)\s*(m|min|mins|minute|minutes)?$", text)
+    if m:
+        return max(0, int(m.group(1)))
+    return 0
+
+
+def collect_retryable_failed_items(
+    queue_items: dict,
+    max_batch: int = 100,
+    check_exists: bool = True,
+) -> list[dict]:
+    """Collect unique failed queue items eligible for automatic retry."""
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    limit = max(1, int(max_batch or 100))
+    for _key, item in (queue_items or {}).items():
+        if not isinstance(item, dict) or item.get("status") != "Error":
+            continue
+        path = str(item.get("path", "") or "")
+        dest = str(item.get("destination", "") or "")
+        if not path or not dest:
+            continue
+        if check_exists and not os.path.isfile(path):
+            continue
+        sig = (dest, os.path.normcase(os.path.normpath(path)))
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def should_auto_retry_failed(
+    running: bool,
+    paused: bool,
+    quiet_paused: bool,
+    quota_paused: bool,
+    snooze_paused: bool,
+    network_ok: bool | None,
+    interval_minutes: int,
+    last_retry_ts: float,
+    failed_count: int,
+    now_ts: float | None = None,
+) -> bool:
+    """Return True when the periodic failed-upload recovery sweep should trigger."""
+    if not running or paused or quiet_paused or quota_paused or snooze_paused:
+        return False
+    if network_ok is False:
+        return False
+    if int(failed_count or 0) <= 0:
+        return False
+    mins = max(0, int(interval_minutes or 0))
+    if mins <= 0:
+        return False
+    now = time.monotonic() if now_ts is None else float(now_ts)
+    return (now - float(last_retry_ts or 0.0)) >= mins * 60.0
 
 
 def should_run_scheduled_scan(
@@ -1744,6 +1856,7 @@ def evaluate_backup_readiness(
     today_bytes: int = 0,
     quota_overridden_date: str | None = None,
     snooze_until: float | None = None,
+    auto_retry_failed_minutes: int = 0,
 ) -> dict:
     """Evaluate overall backup readiness and produce actionable diagnostic checks."""
     folders = list(watch_folders or [])
@@ -1910,11 +2023,13 @@ def evaluate_backup_readiness(
             "action": act,
         })
     else:
+        retry_m = parse_auto_retry_minutes(auto_retry_failed_minutes)
+        retry_note = f" Auto-retry failed: {format_auto_retry_interval(retry_m)}." if retry_m > 0 else ""
         checks.append({
             "id": "queue_engine",
             "title": "Engine & Queue",
             "status": "ok",
-            "detail": f"Watching live ({q_pend:,} pending, 0 failed).",
+            "detail": f"Watching live ({q_pend:,} pending, 0 failed).{retry_note}",
             "action": "",
         })
 
@@ -4513,6 +4628,7 @@ class App(tk.Tk):
         self.v_drive_credentials = tk.StringVar(value=cfg.get("drive_credentials", ""))
         self.v_drive_folder_id = tk.StringVar(value=cfg.get("drive_folder_id", ""))
         self.v_drive_folder_name = tk.StringVar(value=cfg.get("drive_folder_name", "TelegramBackup"))
+        self.v_drive_mirror_folders = tk.BooleanVar(value=bool(cfg.get("drive_mirror_folders", False)))
         self.v_drive_status = tk.StringVar(value="Ready" if cfg.get("drive_credentials") else "Not configured")
 
         self.v_sub = tk.BooleanVar(value=cfg.get("subfolders", True))
@@ -4555,6 +4671,9 @@ class App(tk.Tk):
         self.v_quiet_end = tk.StringVar(value=str(cfg.get("quiet_hours_end", "07:00")))
         self.v_auto_rescan_label = tk.StringVar(
             value=format_rescan_interval(parse_rescan_interval(cfg.get("auto_rescan_minutes", 0)))
+        )
+        self.v_auto_retry_label = tk.StringVar(
+            value=format_auto_retry_interval(parse_auto_retry_minutes(cfg.get("auto_retry_failed_minutes", 0)))
         )
         self.v_scan_on_startup = tk.BooleanVar(value=cfg.get("scan_on_startup", False))
         self.v_sched_scan_enabled = tk.BooleanVar(value=cfg.get("scheduled_scan_enabled", False))
@@ -4670,7 +4789,9 @@ class App(tk.Tk):
         self._max_age_trace_id = None
         self._tg_thread_trace_id = None
         self._last_auto_rescan = time.monotonic()
+        self._last_auto_retry_failed = time.monotonic()
         self._last_scheduled_scan_date = None
+        self._dash_log_errors_only = tk.BooleanVar(value=False)
         self._current_item_size = 0
         self._last_bps = 0.0
         self._stats_days = 7
@@ -6140,6 +6261,31 @@ class App(tk.Tk):
             )
             split_b.pack(side="left", padx=(0, 6))
             self._attach_tooltip(split_b, "Telegram Auto-Split is ON: files >50 MB are split into parts automatically")
+        if self.v_drive_mirror_folders.get() and self.v_drive_enabled.get():
+            mir_b = tk.Label(
+                hero_badges,
+                text="🗂️ Drive Tree",
+                font=("Consolas", 8, "bold"),
+                bg=C["tag"],
+                fg=C["accent2"],
+                padx=8,
+                pady=3,
+            )
+            mir_b.pack(side="left", padx=(0, 6))
+            self._attach_tooltip(mir_b, "Google Drive Folder Mirroring is ON: watched subfolders are preserved in Drive")
+        retry_m = parse_auto_retry_minutes(self.v_auto_retry_label.get())
+        if retry_m > 0:
+            ret_b = tk.Label(
+                hero_badges,
+                text=f"🩹 Retry {format_auto_retry_interval(retry_m)}",
+                font=("Consolas", 8, "bold"),
+                bg=C["tag"],
+                fg=C["warn"],
+                padx=8,
+                pady=3,
+            )
+            ret_b.pack(side="left", padx=(0, 6))
+            self._attach_tooltip(ret_b, f"Auto-retry failed uploads every {format_auto_retry_interval(retry_m)}")
         tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).pack(side="left")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
@@ -6482,7 +6628,22 @@ class App(tk.Tk):
         lh = tk.Frame(lf, bg=C["card"])
         lh.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
         tk.Label(lh, text="LIVE ACTIVITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
+        err_only = bool(self._dash_log_errors_only.get())
+        self._dash_log_err_btn = self._big_btn(
+            lh,
+            "⚠ Errors Only" if err_only else "All Events",
+            self._toggle_dash_log_errors,
+            bg=C["err"] if err_only else C["tag"],
+            fg="white" if err_only else C["sub"],
+            hover="#ef4444" if err_only else C["hover"],
+            padx=9,
+            pady=3,
+            font=("Segoe UI", 8, "bold" if err_only else "normal"),
+        )
+        self._dash_log_err_btn.pack(side="left", padx=(10, 0))
+        self._attach_tooltip(self._dash_log_err_btn, "Toggle between all live log events and warnings/errors only")
         self._big_btn(lh, "Clear", self._clear_log, bg=C["tag"], fg=C["sub"], padx=10, pady=3, font=("Segoe UI", 8)).pack(side="right")
+        self._big_btn(lh, "📋 Copy", self._copy_log, bg=C["tag"], fg=C["text"], padx=10, pady=3, font=("Segoe UI", 8)).pack(side="right", padx=(0, 6))
         self._big_btn(lh, "📋 Full Queue →", lambda: self._switch_tab("activity"), bg=C["tag"], fg=C["accent"], padx=10, pady=3, font=("Segoe UI", 8, "bold")).pack(side="right", padx=(0, 6))
         self.log_box = scrolledtext.ScrolledText(
             lf, bg=C["bg"], fg=C["text"], font=("Consolas", 9), relief="flat", bd=0, state="disabled", wrap="word"
@@ -6919,7 +7080,9 @@ class App(tk.Tk):
         by_dest = snap["data"].get("by_destination", {})
         split_on = bool(self.v_split_large_files.get())
         chunk_mb = clamp_split_chunk_mb(self.v_split_chunk_mb.get())
+        mirror_on = bool(self.v_drive_mirror_folders.get())
         tg_cap_txt = f"Auto-Split ≤{chunk_mb} MB / part • HTTPX pool" if split_on else "50 MB / file • HTTPX pool"
+        gd_cap_txt = "Unlimited size • 4 MB chunks • Folder tree" if mirror_on else "Unlimited size • 4 MB chunks"
         cards = [
             (
                 "📡  Telegram Backup", "telegram", "Telegram", self.v_telegram_enabled, C["accent"],
@@ -6929,7 +7092,7 @@ class App(tk.Tk):
             (
                 "☁️  Google Drive Backup", "drive", "Google Drive", self.v_drive_enabled, C["accent2"],
                 "Local desktop OAuth with adaptive 4 MB unlimited resumable chunks and unlimited file sizes.",
-                "Unlimited size • 4 MB chunks",
+                gd_cap_txt,
             ),
         ]
         for col, (title, which, dest_key, var, color, desc, cap_txt) in enumerate(cards):
@@ -7039,6 +7202,40 @@ class App(tk.Tk):
             self._open_split_reassembler,
             bg=C["tag"],
             fg=C["accent"],
+            padx=12,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+
+        # Google Drive Folder Hierarchy Mirroring Bar
+        mir_card = tk.Frame(outer, bg=C["card"], highlightbackground=C["accent2"] if mirror_on else C["border"], highlightthickness=1)
+        mir_card.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        mir_card.grid_columnconfigure(0, weight=1)
+        tk.Frame(mir_card, bg=C["accent2"] if mirror_on else C["border"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
+        mc_left = tk.Frame(mir_card, bg=C["card"])
+        mc_left.grid(row=1, column=0, sticky="ew", padx=16, pady=12)
+        tk.Label(
+            mc_left,
+            text=f"🗂️  Google Drive Folder Mirroring  •  {'ON' if mirror_on else 'OFF'}",
+            font=("Segoe UI", 10, "bold"),
+            bg=C["card"],
+            fg=C["accent2"] if mirror_on else C["text"],
+        ).pack(anchor="w")
+        tk.Label(
+            mc_left,
+            text="Preserves watched folder names and nested subfolders inside your Google Drive destination instead of uploading flat.",
+            font=("Segoe UI", 8),
+            bg=C["card"],
+            fg=C["sub"],
+        ).pack(anchor="w", pady=(2, 0))
+        mc_btns = tk.Frame(mir_card, bg=C["card"])
+        mc_btns.grid(row=1, column=1, sticky="e", padx=16, pady=12)
+        self._big_btn(
+            mc_btns,
+            "Disable Mirroring" if mirror_on else "Enable Mirroring",
+            self._toggle_drive_mirror_folders,
+            bg=C["accent2"] if mirror_on else C["tag"],
+            fg="white" if mirror_on else C["text"],
             padx=12,
             pady=7,
             font=("Segoe UI", 9, "bold"),
@@ -7312,15 +7509,16 @@ class App(tk.Tk):
         current = tk.Frame(outer, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
         current.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         current.grid_columnconfigure(0, weight=1)
+        tk.Frame(current, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
         c_top = tk.Frame(current, bg=C["card"])
-        c_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        c_top.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 4))
         c_top.grid_columnconfigure(0, weight=1)
         tk.Label(c_top, textvariable=self.v_current, font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
         tk.Label(c_top, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"]).grid(row=0, column=1, sticky="e", padx=(8, 6))
         tk.Label(c_top, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=2, sticky="e", padx=(2, 10))
         tk.Label(c_top, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent2"], padx=8, pady=2).grid(row=0, column=3, sticky="e")
         self.act_progress = LiveProgressBar(current, C, height=8)
-        self.act_progress.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 10))
+        self.act_progress.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 10))
         self.act_progress.set_progress(self.current_progress)
 
         # Queue Search + Destination Filter + Status Filter Pills + Live Summary
@@ -7537,7 +7735,8 @@ class App(tk.Tk):
             card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
             card.grid(row=idx, column=0, sticky="ew", pady=(0, 8))
             card.grid_columnconfigure((0, 1, 2, 3), weight=1)
-            tk.Label(card, text=title, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=accent_c).grid(row=0, column=0, columnspan=4, sticky="w", padx=16, pady=(10, 6))
+            tk.Frame(card, bg=accent_c, height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
+            tk.Label(card, text=title, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=accent_c).grid(row=1, column=0, columnspan=4, sticky="w", padx=16, pady=(10, 6))
             metrics = [
                 ("Uploaded", f"{bucket.get('uploaded', 0):,}", C["done"]),
                 ("Total Data", format_bytes(bucket.get("bytes", 0)), C["text"]),
@@ -7546,7 +7745,7 @@ class App(tk.Tk):
             ]
             for c_i, (m_lbl, m_val, m_clr) in enumerate(metrics):
                 box = tk.Frame(card, bg=C["card2"])
-                box.grid(row=1, column=c_i, sticky="ew", padx=(16 if c_i == 0 else 6, 16 if c_i == 3 else 6), pady=(0, 12))
+                box.grid(row=2, column=c_i, sticky="ew", padx=(16 if c_i == 0 else 6, 16 if c_i == 3 else 6), pady=(0, 12))
                 tk.Label(box, text=m_val, font=("Consolas", 14, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(8, 2))
                 tk.Label(box, text=m_lbl, font=("Segoe UI", 8), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 8))
             if idx == 0:
@@ -7557,7 +7756,7 @@ class App(tk.Tk):
                 )
                 if q_info["enabled"]:
                     q_box = tk.Frame(card, bg=C["card2"])
-                    q_box.grid(row=2, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 12))
+                    q_box.grid(row=3, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 12))
                     q_box.grid_columnconfigure(0, weight=1)
                     q_hdr = tk.Frame(q_box, bg=C["card2"])
                     q_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 3))
@@ -7578,8 +7777,9 @@ class App(tk.Tk):
         trend_card = tk.Frame(analytics, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         trend_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         trend_card.grid_columnconfigure(0, weight=1)
+        tk.Frame(trend_card, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
         trend_hdr = tk.Frame(trend_card, bg=C["card"])
-        trend_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 4))
+        trend_hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 4))
         tk.Label(trend_hdr, text="UPLOAD ACTIVITY TREND", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
 
         days_count = self._stats_days if getattr(self, "_stats_days", 7) in (7, 14) else 7
@@ -7602,7 +7802,7 @@ class App(tk.Tk):
                 )
 
         self.daily_chart = DailyTrendChart(trend_card, C, series, on_hover=_on_trend_hover, height=150)
-        self.daily_chart.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 12))
+        self.daily_chart.grid(row=2, column=0, sticky="ew", padx=10, pady=(2, 12))
 
         def _set_trend_days(n_days: int):
             self._stats_days = n_days
@@ -7644,7 +7844,8 @@ class App(tk.Tk):
         cat_card = tk.Frame(analytics, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         cat_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         cat_card.grid_columnconfigure(0, weight=1)
-        tk.Label(cat_card, text="STORAGE BY FILE CATEGORY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 8))
+        tk.Frame(cat_card, bg=C["accent2"], height=3).grid(row=0, column=0, sticky="ew")
+        tk.Label(cat_card, text="STORAGE BY FILE CATEGORY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 8))
         cats = self.stats.category_breakdown()
         if not cats:
             tk.Label(
@@ -7655,10 +7856,10 @@ class App(tk.Tk):
                 fg=C["sub"],
                 wraplength=300,
                 justify="left",
-            ).grid(row=1, column=0, sticky="w", padx=14, pady=(12, 24))
+            ).grid(row=2, column=0, sticky="w", padx=14, pady=(12, 24))
         else:
             palette = [C["accent"], C["accent2"], C["purple"], C["done"], C["warn"]]
-            for c_idx, cat_row in enumerate(cats[:6], start=1):
+            for c_idx, cat_row in enumerate(cats[:6], start=2):
                 bar_color = palette[(c_idx - 1) % len(palette)]
                 row_f = tk.Frame(cat_card, bg=C["card"])
                 row_f.grid(row=c_idx, column=0, sticky="ew", padx=14, pady=3)
@@ -7681,7 +7882,7 @@ class App(tk.Tk):
                         m, sh, tc, clr, width=e.width, height=e.height
                     ),
                 )
-            tk.Frame(cat_card, bg=C["card"], height=8).grid(row=len(cats[:6]) + 1, column=0)
+            tk.Frame(cat_card, bg=C["card"], height=8).grid(row=len(cats[:6]) + 2, column=0)
 
         # 2-column Destination Split & Backup Health row
         dest_health = tk.Frame(b, bg=C["bg"])
@@ -7692,7 +7893,8 @@ class App(tk.Tk):
         dest_card = tk.Frame(dest_health, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         dest_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         dest_card.grid_columnconfigure(0, weight=1)
-        tk.Label(dest_card, text="UPLOADS BY DESTINATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 8))
+        tk.Frame(dest_card, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
+        tk.Label(dest_card, text="UPLOADS BY DESTINATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 8))
         dest_rows = self.stats.destination_breakdown()
         if not dest_rows:
             tk.Label(
@@ -7703,11 +7905,11 @@ class App(tk.Tk):
                 fg=C["sub"],
                 wraplength=300,
                 justify="left",
-            ).grid(row=1, column=0, sticky="w", padx=14, pady=(8, 16))
+            ).grid(row=2, column=0, sticky="w", padx=14, pady=(8, 16))
         else:
             # Stacked multi-destination proportion bar
             stack_bar = tk.Canvas(dest_card, bg=C["prog_bg"], height=10, bd=0, highlightthickness=0)
-            stack_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 8))
+            stack_bar.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 8))
 
             def _draw_dest_stack(event, sb=stack_bar, rows=dest_rows):
                 try:
@@ -7727,7 +7929,7 @@ class App(tk.Tk):
                     pass
 
             stack_bar.bind("<Configure>", _draw_dest_stack)
-            for d_idx, d_row in enumerate(dest_rows, start=2):
+            for d_idx, d_row in enumerate(dest_rows, start=3):
                 d_clr = C["accent"] if d_row["destination"] == "Telegram" else C["accent2"]
                 row_f = tk.Frame(dest_card, bg=C["card"])
                 row_f.grid(row=d_idx, column=0, sticky="ew", padx=14, pady=4)
@@ -7752,12 +7954,13 @@ class App(tk.Tk):
                         m, sh, tc, clr, width=e.width, height=e.height
                     ),
                 )
-            tk.Frame(dest_card, bg=C["card"], height=8).grid(row=len(dest_rows) + 2, column=0)
+            tk.Frame(dest_card, bg=C["card"], height=8).grid(row=len(dest_rows) + 3, column=0)
 
         health_card = tk.Frame(dest_health, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         health_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         health_card.grid_columnconfigure((0, 1), weight=1)
-        tk.Label(health_card, text="TRANSFER RELIABILITY & HISTORY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 8))
+        tk.Frame(health_card, bg=C["purple"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
+        tk.Label(health_card, text="TRANSFER RELIABILITY & HISTORY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 8))
         all_up = int(all_time.get("uploaded", 0) or 0)
         all_err = int(all_time.get("errors", 0) or 0)
         all_bytes = int(all_time.get("bytes", 0) or 0)
@@ -7768,11 +7971,11 @@ class App(tk.Tk):
             ("AVG FILE SIZE", format_bytes(avg_sz) if avg_sz else "—", C["accent2"]),
         ]):
             hbox = tk.Frame(health_card, bg=C["card2"])
-            hbox.grid(row=1, column=h_col, sticky="ew", padx=(14 if h_col == 0 else 6, 14 if h_col == 1 else 6), pady=(0, 10))
+            hbox.grid(row=2, column=h_col, sticky="ew", padx=(14 if h_col == 0 else 6, 14 if h_col == 1 else 6), pady=(0, 10))
             tk.Label(hbox, text=h_val, font=("Consolas", 13, "bold"), bg=C["card2"], fg=h_clr).pack(pady=(8, 2))
             tk.Label(hbox, text=h_lbl, font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 8))
         h_actions = tk.Frame(health_card, bg=C["card"])
-        h_actions.grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 12))
+        h_actions.grid(row=3, column=0, columnspan=2, sticky="w", padx=14, pady=(0, 12))
         self._big_btn(
             h_actions,
             "🔍  Inspect & Prune History…",
@@ -7798,9 +8001,10 @@ class App(tk.Tk):
         recent_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         recent_card.grid(row=5, column=0, sticky="ew", pady=(0, 8))
         recent_card.grid_columnconfigure(0, weight=1)
+        tk.Frame(recent_card, bg=C["done"], height=3).grid(row=0, column=0, sticky="ew")
         rc_hdr = tk.Frame(recent_card, bg=C["card"])
-        rc_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
-        tk.Label(rc_hdr, text="RECENT BACKED-UP FILES (PERSISTENT)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        rc_hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 6))
+        tk.Label(rc_hdr, text="RECENT BACKED-UP FILES (PERSISTENT)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["done"]).pack(side="left")
         self._big_btn(
             rc_hdr,
             "📄  Full Timeline & Report →",
@@ -7820,9 +8024,9 @@ class App(tk.Tk):
                 bg=C["card"],
                 fg=C["sub"],
                 anchor="w",
-            ).grid(row=1, column=0, sticky="w", padx=14, pady=(4, 14))
+            ).grid(row=2, column=0, sticky="w", padx=14, pady=(4, 14))
         else:
-            for r_idx, rec in enumerate(recent_rows, start=1):
+            for r_idx, rec in enumerate(recent_rows, start=2):
                 r_bg = C["card2"] if (r_idx % 2) else C["card"]
                 rf = tk.Frame(recent_card, bg=r_bg)
                 rf.grid(row=r_idx, column=0, sticky="ew", padx=14, pady=1)
@@ -7833,7 +8037,7 @@ class App(tk.Tk):
                 tk.Label(rf, text=str(rec.get("name", "")), font=("Segoe UI", 9, "bold"), bg=r_bg, fg=C["text"], anchor="w").pack(side="left", fill="x", expand=True)
                 tk.Label(rf, text=format_bytes(rec.get("size", 0)), font=("Consolas", 8), bg=r_bg, fg=C["sub"], padx=10).pack(side="right")
                 tk.Label(rf, text=str(rec.get("timestamp", "")), font=("Consolas", 8), bg=r_bg, fg=C["sub"], padx=6).pack(side="right")
-            tk.Frame(recent_card, bg=C["card"], height=8).grid(row=len(recent_rows) + 1, column=0)
+            tk.Frame(recent_card, bg=C["card"], height=8).grid(row=len(recent_rows) + 2, column=0)
 
         foot = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         foot.grid(row=6, column=0, sticky="ew", pady=(2, 12))
@@ -8017,7 +8221,19 @@ class App(tk.Tk):
         self.fb_drive = self._wfb(drive, 6)
         self.fb_drive.grid_configure(padx=14)
         self._wentry(drive, "DRIVE FOLDER ID (optional; leave empty for My Drive root)", self.v_drive_folder_id, row=7, pad_x=14)
-        tk.Frame(drive, bg=C["card"], height=12).grid(row=9, column=0)
+        tk.Checkbutton(
+            drive,
+            text="  🗂️  Mirror watched folder & subfolder hierarchy inside Google Drive",
+            variable=self.v_drive_mirror_folders,
+            command=self._apply_s,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).grid(row=9, column=0, sticky="w", padx=14, pady=(8, 4))
+        tk.Frame(drive, bg=C["card"], height=10).grid(row=10, column=0)
         self._toggle_destination_controls()
 
         # 3. Network & Bandwidth Control
@@ -8127,13 +8343,22 @@ class App(tk.Tk):
             cursor="hand2",
         ).pack(side="left")
         prio_row = tk.Frame(backup, bg=C["card"])
-        prio_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        prio_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         tk.Label(prio_row, text="Upload queue order:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         prio_choices = [lbl for lbl, _ in QUEUE_PRIORITY_CHOICES]
         prio_menu = tk.OptionMenu(prio_row, self.v_queue_priority_label, *prio_choices, command=lambda _v: self._apply_s())
         self._style_option_menu(prio_menu)
         prio_menu.pack(side="left", padx=(10, 8))
         tk.Label(prio_row, text="Quick Upload & Prioritize Next always jump to the front", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
+
+        retry_row = tk.Frame(backup, bg=C["card"])
+        retry_row.grid(row=9, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        tk.Label(retry_row, text="Auto-retry failed uploads:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        retry_choices = [lbl for lbl, _ in AUTO_RETRY_FAILED_CHOICES]
+        retry_menu = tk.OptionMenu(retry_row, self.v_auto_retry_label, *retry_choices, command=lambda _v: self._apply_s())
+        self._style_option_menu(retry_menu)
+        retry_menu.pack(side="left", padx=(10, 8))
+        tk.Label(retry_row, text="Automatically re-queue failed items when online & unpaused", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
         # 6. System Options
         opts = [
@@ -8273,8 +8498,11 @@ class App(tk.Tk):
             self.uploader.split_chunk_mb = clamp_split_chunk_mb(self.v_split_chunk_mb.get())
             self.uploader.thread_id = parse_telegram_thread_id(self.v_telegram_thread_id.get())
             self.uploader.folder_threads = dict(self.folder_threads)
-        if self.drive_uploader and hasattr(self.drive_uploader, "set_priority_mode"):
-            self.drive_uploader.set_priority_mode(prio_mode)
+        if self.drive_uploader is not None:
+            if hasattr(self.drive_uploader, "set_priority_mode"):
+                self.drive_uploader.set_priority_mode(prio_mode)
+            self.drive_uploader.mirror_folders = bool(self.v_drive_mirror_folders.get())
+            self.drive_uploader.watch_folders = list(self.watch_folders)
         self._save()
         self._check_quiet_hours_now()
         self._check_daily_quota_now()
@@ -8336,6 +8564,7 @@ class App(tk.Tk):
         if "drive_credentials" in cfg: self.v_drive_credentials.set(str(cfg["drive_credentials"]))
         if "drive_folder_id" in cfg: self.v_drive_folder_id.set(str(cfg["drive_folder_id"]))
         if "drive_folder_name" in cfg: self.v_drive_folder_name.set(str(cfg["drive_folder_name"]))
+        if "drive_mirror_folders" in cfg: self.v_drive_mirror_folders.set(bool(cfg["drive_mirror_folders"]))
         if "watch_folders" in cfg and isinstance(cfg["watch_folders"], list):
             self.watch_folders = list(cfg["watch_folders"])
         if "paused_folders" in cfg and isinstance(cfg["paused_folders"], list):
@@ -8416,6 +8645,10 @@ class App(tk.Tk):
             self.v_sched_scan_weekdays.set(bool(cfg["scheduled_scan_weekdays_only"]))
         if "queue_priority" in cfg:
             self.v_queue_priority_label.set(format_queue_priority(cfg["queue_priority"]))
+        if "auto_retry_failed_minutes" in cfg:
+            self.v_auto_retry_label.set(
+                format_auto_retry_interval(parse_auto_retry_minutes(cfg["auto_retry_failed_minutes"]))
+            )
 
     # ── Backup engine & filtering helpers ─────────────────────────────────────
 
@@ -8627,6 +8860,38 @@ class App(tk.Tk):
         self._log(f"🧩  Telegram Large-File Auto-Split (>50 MB) {'enabled' if new_val else 'disabled'}.", "accent2")
         self._show_toast(f"Auto-Split >50 MB: {'ON' if new_val else 'OFF'}", "done" if new_val else "info")
         self._render_page()
+
+    def _toggle_drive_mirror_folders(self):
+        new_val = not bool(self.v_drive_mirror_folders.get())
+        self.v_drive_mirror_folders.set(new_val)
+        if self.drive_uploader is not None:
+            self.drive_uploader.mirror_folders = new_val
+            self.drive_uploader.watch_folders = list(self.watch_folders)
+        self._save()
+        self._log(f"🗂️  Google Drive Folder Mirroring {'enabled' if new_val else 'disabled'}.", "accent2")
+        self._show_toast(f"Drive Folder Mirroring: {'ON' if new_val else 'OFF'}", "done" if new_val else "info")
+        self._render_page()
+
+    def _toggle_dash_log_errors(self):
+        cur = not bool(self._dash_log_errors_only.get())
+        self._dash_log_errors_only.set(cur)
+        btn = getattr(self, "_dash_log_err_btn", None)
+        C = self.C
+        try:
+            if btn and btn.winfo_exists():
+                bg = C["err"] if cur else C["tag"]
+                fg = "white" if cur else C["sub"]
+                btn.configure(
+                    text="⚠ Errors Only" if cur else "All Events",
+                    bg=bg,
+                    fg=fg,
+                    font=("Segoe UI", 8, "bold" if cur else "normal"),
+                )
+                btn._base_bg = bg
+                btn._hover_bg = "#ef4444" if cur else C["hover"]
+        except tk.TclError:
+            pass
+        self._repopulate_log()
 
     def _sync_limiter_pause(self):
         effective = bool(self.paused or self._quiet_paused or self._quota_paused or self._snooze_paused)
@@ -9027,7 +9292,7 @@ class App(tk.Tk):
                     or self._queue_dest_filter.get() not in {"", "All", "All Destinations"}
                     or bool(self._queue_sort_col)
                 )
-                pct = "—" if progress is None else f"{progress * 100:.0f}%"
+                pct = format_queue_progress_cell(progress, status)
                 vals = (os.path.basename(path), format_bytes(size), item["source"], destination, status, pct, retries)
                 if trimmed or has_filter:
                     self._repopulate_queue()
@@ -9320,7 +9585,7 @@ class App(tk.Tk):
         )
         ordered = sort_queue_items(filtered, self._queue_sort_col, self._queue_sort_desc)
         for idx, (key, item) in enumerate(ordered):
-            pct = "—" if item["progress"] is None else f"{item['progress'] * 100:.0f}%"
+            pct = format_queue_progress_cell(item["progress"], item.get("status", ""))
             tree.insert(
                 "", "end", iid=key,
                 values=(
@@ -9337,11 +9602,11 @@ class App(tk.Tk):
         self._update_queue_empty_overlay(len(ordered))
         self._refresh_queue_summary(len(ordered))
 
-    def _retry_all_failed(self):
+    def _retry_all_failed(self, auto: bool = False):
+        self._last_auto_retry_failed = time.monotonic()
+        candidates = collect_retryable_failed_items(self.queue_items, check_exists=False)
         retried = 0
-        for key, item in list(self.queue_items.items()):
-            if item.get("status") != "Error":
-                continue
+        for item in candidates:
             self.cancelled_paths.discard(item["path"])
             sink = self.uploader if item["destination"] == "Telegram" else self.drive_uploader
             if sink:
@@ -9349,8 +9614,11 @@ class App(tk.Tk):
                 retried += 1
         if retried:
             self._recompute_health_status()
-            self._log(f"🔄  Re-queued {retried} failed upload(s).", "accent2")
-        else:
+            prefix = "🩹  Auto-retrying" if auto else "🔄  Re-queued"
+            self._log(f"{prefix} {retried} failed upload(s).", "accent2")
+            if auto:
+                self._show_toast(f"Auto-retrying {retried} failed upload(s)", "info")
+        elif not auto:
             self._log("ℹ️  No failed items to retry.", "sub")
 
     def _retry_selected(self):
@@ -10074,6 +10342,7 @@ class App(tk.Tk):
                     today_bytes=int(self.stats.snapshot().get("data", {}).get("today", {}).get("bytes", 0) or 0),
                     quota_overridden_date=self._quota_override_date,
                     snooze_until=self._snooze_until,
+                    auto_retry_failed_minutes=parse_auto_retry_minutes(self.v_auto_retry_label.get()),
                 )
                 if not stop_ev.is_set():
                     self._post_ui(_render_report, report)
@@ -11078,6 +11347,8 @@ class App(tk.Tk):
             {"title": "Quick Upload File…", "category": "Engine", "keywords": "send file upload manual", "shortcut": "Ctrl+U", "cmd": self._quick_upload_file},
             {"title": "Zip & Upload Folder…", "category": "Engine", "keywords": "archive compress folder zip upload", "shortcut": "Ctrl+Shift+Z", "cmd": self._zip_and_upload_folder},
             {"title": "Toggle Telegram Auto-Split (>50 MB)", "category": "Engine", "keywords": "split large files 50mb parts chunk", "shortcut": "", "cmd": self._toggle_split_large_files},
+            {"title": "Toggle Drive Folder Mirroring", "category": "Engine", "keywords": "google drive folder hierarchy tree mirror", "shortcut": "", "cmd": self._toggle_drive_mirror_folders},
+            {"title": "Retry All Failed Uploads", "category": "Engine", "keywords": "retry failed error recover queue", "shortcut": "", "cmd": self._retry_all_failed},
             {"title": "Upload Existing / Scan Now", "category": "Engine", "keywords": "scan upload all folders", "shortcut": "", "cmd": self._upload_all},
             {"title": "Cycle Upload Speed Limit", "category": "Engine", "keywords": "bandwidth throttle mbps kbps", "shortcut": "", "cmd": self._cycle_quick_speed},
             {"title": "Cycle Daily Upload Quota", "category": "Engine", "keywords": "quota cap daily mb gb limit", "shortcut": "", "cmd": self._cycle_daily_quota},
@@ -11536,6 +11807,8 @@ class App(tk.Tk):
                     self.limiter,
                     self.cancel_event,
                     priority_mode=prio_mode,
+                    mirror_folders=bool(self.v_drive_mirror_folders.get()),
+                    watch_folders=list(self.watch_folders),
                 )
                 self.drive_uploader.max_retries = safe_int(self.v_retry_count.get(), 4, 1)
                 self.drive_uploader.start()
@@ -11883,6 +12156,20 @@ class App(tk.Tk):
                     )
                 else:
                     self._last_auto_rescan = time.monotonic()
+            q_sum = summarize_queue_items(self.queue_items)
+            retry_mins = parse_auto_retry_minutes(self.v_auto_retry_label.get())
+            if should_auto_retry_failed(
+                self.running,
+                self.paused,
+                self._quiet_paused,
+                self._quota_paused,
+                self._snooze_paused,
+                self.network_last,
+                retry_mins,
+                self._last_auto_retry_failed,
+                q_sum["errors"],
+            ):
+                self._retry_all_failed(auto=True)
             self.after(30000, self._auto_rescan_tick)
         except tk.TclError:
             pass
@@ -12334,7 +12621,10 @@ class App(tk.Tk):
     def _append_log_ui(self, ts, msg, tag):
         if not hasattr(self, "log_box") or not self.log_box.winfo_exists():
             return
-        if self._log_search.get().strip() or self._log_filter.get() != "All":
+        if self._active_tab == "main" and self._dash_log_errors_only.get():
+            if tag not in {"err", "warn"}:
+                return
+        if self._active_tab != "main" and (self._log_search.get().strip() or self._log_filter.get() != "All"):
             self._repopulate_log()
             return
         self.log_box.config(state="normal")
@@ -12348,12 +12638,15 @@ class App(tk.Tk):
             return
         self.log_box.config(state="normal")
         self.log_box.delete("1.0", "end")
-        query = self._log_search.get().strip().lower()
-        severity = self._log_filter.get()
+        dash_err_only = self._active_tab == "main" and bool(self._dash_log_errors_only.get())
+        query = "" if self._active_tab == "main" else self._log_search.get().strip().lower()
+        severity = "All" if self._active_tab == "main" else self._log_filter.get()
         allowed = {"Info": "sub", "Success": "done", "Warning": "warn", "Error": "err"}
         with self.log_lock:
             lines = list(self._log_lines[-300:])
         for ts, msg, tag in lines:
+            if dash_err_only and tag not in {"err", "warn"}:
+                continue
             if query and query not in msg.lower():
                 continue
             if severity != "All" and tag != allowed.get(severity):
@@ -12429,6 +12722,7 @@ class App(tk.Tk):
             "drive_credentials": self.v_drive_credentials.get().strip(),
             "drive_folder_id": self.v_drive_folder_id.get().strip(),
             "drive_folder_name": self.v_drive_folder_name.get().strip() or "TelegramBackup",
+            "drive_mirror_folders": bool(self.v_drive_mirror_folders.get()),
             "watch_folders": list(self.watch_folders),
             "paused_folders": sorted(self.paused_folders),
             "folder_destinations": dict(self.folder_destinations),
@@ -12470,6 +12764,7 @@ class App(tk.Tk):
             "scheduled_scan_time": self.v_sched_scan_time.get().strip() or "21:00",
             "scheduled_scan_weekdays_only": self.v_sched_scan_weekdays.get(),
             "queue_priority": parse_queue_priority(self.v_queue_priority_label.get()),
+            "auto_retry_failed_minutes": parse_auto_retry_minutes(self.v_auto_retry_label.get()),
         }
 
     def _save(self):

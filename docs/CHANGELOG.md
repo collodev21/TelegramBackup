@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.15] — 2026-12-29
+
+### Added
+- **Google Drive Folder Hierarchy Mirroring (`drive_mirror_folders`, `compute_drive_relative_dirs`, `GoogleDriveClient.ensure_folder_path`, `_toggle_drive_mirror_folders`)**: Opt-in setting (default `OFF` for 100% backward compatibility) in **Destinations** and **Settings → Google Drive Connection** that preserves watched folder names and nested subdirectories inside Google Drive using thread-safe Drive folder ID caching.
+- **Automatic Failed-Upload Recovery Sweep (`auto_retry_failed_minutes`, `AUTO_RETRY_FAILED_CHOICES`, `parse_auto_retry_minutes`, `format_auto_retry_interval`, `collect_retryable_failed_items`, `should_auto_retry_failed`)**: Configure periodic automatic re-queueing of failed uploads (`Off`, `5 min`, `15 min`, `30 min`, `1 hour`) in **Settings → Reliability**; triggers cleanly only when running, online, and unpaused (respecting Quiet Hours, Daily Quota, and Snooze), with System Health Diagnostics and Command Palette integration.
+
+### UI Polish
+- **Visual Queue Progress Gauges & Unified 3 px Card Accent Bars**: Added crisp block progress bars (`format_queue_progress_cell`) in the **Activity & Queue** table, a 3 px accent bar on the Current Upload card, consistent 3 px color-coded top accent stripes across every **Statistics** card, and a dedicated **Google Drive Folder Mirroring** toggle card in **Destinations**.
+- **Dashboard Live Activity Quick Filter & Hero Mode Chips**: Added an inline `⚠ Errors Only` / `All Events` filter toggle and `📋 Copy` button to the Dashboard **LIVE ACTIVITY** header, plus live Hero header badges for `🗂️ Drive Tree` and `🩹 Retry Xm` across Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.14] — 2026-12-28
 
 ### Added

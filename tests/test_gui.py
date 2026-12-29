@@ -34,6 +34,11 @@ def _exercise_dashboard():
         assert hasattr(app, "_dash_status_card") and app._dash_status_card.winfo_exists()
         assert hasattr(app, "_dash_tools_bar") and app._dash_tools_bar.winfo_exists()
         assert hasattr(app, "_dash_cov_bar") and app._dash_cov_bar.winfo_exists()
+        assert hasattr(app, "_dash_log_err_btn") and app._dash_log_err_btn.winfo_exists()
+        app._toggle_dash_log_errors()
+        assert app._dash_log_errors_only.get() is True
+        app._toggle_dash_log_errors()
+        assert app._dash_log_errors_only.get() is False
         app._cycle_quick_speed()
         assert app.v_limit_label.get() == "512 KB/s"
         assert app.v_limit_badge.get() == "Limit: 512 KB/s"
@@ -227,6 +232,7 @@ def _exercise_dashboard():
         assert app.v_health.get() == "Attention"
         assert app.queue_tree.exists("Telegram::C:/tmp/sample.pdf")
         assert "st_Uploading" in app.queue_tree.item("Telegram::C:/tmp/sample.pdf", "tags")
+        assert "50%" in str(app.queue_tree.item("Telegram::C:/tmp/sample.pdf", "values")[5])
         assert "st_Error" in app.queue_tree.item("Google Drive::C:/tmp/fail.zip", "tags")
         assert "Showing 3/3" in app._queue_summary_var.get()
         assert app._queue_filter_btns["All"].cget("text") == "All (3)"
@@ -279,6 +285,8 @@ def _exercise_dashboard():
         assert "folder_ignore_patterns" in exported
         assert "folder_threads" in exported
         assert "max_file_age_days" in exported
+        assert "drive_mirror_folders" in exported
+        assert "auto_retry_failed_minutes" in exported
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
         assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Backup Audit Report & Recent Transfers" for e in app._get_command_palette_entries())
@@ -287,6 +295,8 @@ def _exercise_dashboard():
         assert any(e["title"] == "Snooze Backups for 15 Minutes" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Reassemble Split Telegram Parts…" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Configure Folder Rules & Telegram Topics" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Toggle Drive Folder Mirroring" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Retry All Failed Uploads" for e in app._get_command_palette_entries())
         # Exercise Command Palette (Ctrl+K) live filter & execution
         app._open_command_palette()
         app.update_idletasks()
@@ -320,9 +330,13 @@ def _exercise_dashboard():
         app._set_stats_trend_days(7)
         app.update_idletasks()
         app.daily_chart._handle_leave()
-        # Exercise Destinations tab per-destination stats
+        # Exercise Destinations tab per-destination stats & Drive Folder Mirroring toggle
         app._switch_tab("destinations")
         app.update_idletasks()
+        app._toggle_drive_mirror_folders()
+        assert app.v_drive_mirror_folders.get() is True
+        app._toggle_drive_mirror_folders()
+        assert app.v_drive_mirror_folders.get() is False
         # Exercise Dashboard interactive header pills, Quiet Hours override banner & Diagnostics dialog
         app._switch_tab("main")
         app.update_idletasks()

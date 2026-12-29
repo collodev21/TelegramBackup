@@ -101,6 +101,34 @@ def _save_history(values, path=DRIVE_HISTORY_FILE):
     _atomic_write_json(path, sorted(values))
 
 
+def compute_drive_relative_dirs(file_path, watch_folders=None) -> list[str]:
+    """Compute [watch_root_name, *subdirs] for mirroring a local path in Google Drive."""
+    if not file_path or not watch_folders:
+        return []
+    abs_file = os.path.abspath(str(file_path))
+    parent_dir = os.path.dirname(abs_file)
+    norm_parent = os.path.normcase(os.path.normpath(parent_dir))
+    best_len = -1
+    best_root = None
+    for raw_root in watch_folders:
+        if not raw_root:
+            continue
+        abs_root = os.path.abspath(str(raw_root))
+        norm_root = os.path.normcase(os.path.normpath(abs_root))
+        if norm_parent == norm_root or norm_parent.startswith(norm_root + os.sep):
+            if len(norm_root) > best_len:
+                best_len = len(norm_root)
+                best_root = abs_root
+    if best_root is None:
+        return []
+    root_name = os.path.basename(best_root.rstrip("\\/")) or "Backup"
+    rel = os.path.relpath(parent_dir, best_root)
+    parts = [root_name]
+    if rel and rel != ".":
+        parts.extend(p for p in Path(rel).parts if p and p not in {".", ".."})
+    return parts
+
+
 class GoogleDriveClient:
     """Small wrapper around Drive v3 using a local desktop OAuth flow."""
 
@@ -108,6 +136,8 @@ class GoogleDriveClient:
         self.credentials_path = os.path.abspath(os.path.expanduser(credentials_path or ""))
         self.token_path = os.path.abspath(os.path.expanduser(token_path))
         self.service = None
+        self._folder_cache = {}
+        self._folder_lock = threading.Lock()
 
     def authenticate(self):
         if not drive_available():
@@ -164,13 +194,61 @@ class GoogleDriveClient:
             metadata["parents"] = [parent_id.strip()]
         return service.files().create(body=metadata, fields="id,name").execute()
 
+    def ensure_folder_path(self, folder_parts, root_folder_id="", cancel_event=None) -> str:
+        """Find or create nested Drive folders under ``root_folder_id`` with thread-safe caching."""
+        parent_id = (root_folder_id or "").strip()
+        parts = [str(p).strip() for p in (folder_parts or ()) if str(p).strip()]
+        if not parts:
+            return parent_id
+        service = self.ensure_service()
+        for name in parts:
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("Upload paused or stopped")
+            cache_key = (parent_id, name)
+            with self._folder_lock:
+                cached = self._folder_cache.get(cache_key)
+            if cached:
+                parent_id = cached
+                continue
+            escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+            parent_clause = f"'{parent_id}' in parents" if parent_id else "'root' in parents"
+            query = (
+                f"name = '{escaped}' and "
+                "mimeType = 'application/vnd.google-apps.folder' and "
+                f"{parent_clause} and trashed = false"
+            )
+            found = service.files().list(
+                pageSize=1,
+                spaces="drive",
+                q=query,
+                fields="files(id,name)",
+            ).execute()
+            files = found.get("files", [])
+            if files:
+                folder_id = files[0]["id"]
+            else:
+                created = self.create_folder(name=name, parent_id=parent_id)
+                folder_id = created["id"]
+            with self._folder_lock:
+                self._folder_cache[cache_key] = folder_id
+            parent_id = folder_id
+        return parent_id
+
     def upload_file(self, file_path, folder_id="", progress_cb=None,
-                    limiter=None, cancel_event=None, speed_cb=None):
+                    limiter=None, cancel_event=None, speed_cb=None,
+                    relative_dirs=None):
         service = self.ensure_service()
         path = Path(file_path)
+        target_folder_id = (folder_id or "").strip()
+        if relative_dirs:
+            target_folder_id = self.ensure_folder_path(
+                relative_dirs,
+                root_folder_id=target_folder_id,
+                cancel_event=cancel_event,
+            )
         metadata = {"name": path.name}
-        if folder_id and folder_id.strip():
-            metadata["parents"] = [folder_id.strip()]
+        if target_folder_id:
+            metadata["parents"] = [target_folder_id]
         mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         chunksize = choose_drive_chunk_size(limiter)
         media = MediaFileUpload(
@@ -217,10 +295,13 @@ class DriveUploader(threading.Thread):
     HISTORY_DEBOUNCE_SECONDS = 3.0
 
     def __init__(self, client, folder_id, callbacks, limiter=None, cancel_event=None,
-                 history_path=DRIVE_HISTORY_FILE, priority_mode="fifo"):
+                 history_path=DRIVE_HISTORY_FILE, priority_mode="fifo",
+                 mirror_folders=False, watch_folders=None):
         super().__init__(daemon=True)
         self.client = client
         self.folder_id = (folder_id or "").strip()
+        self.mirror_folders = bool(mirror_folders)
+        self.watch_folders = list(watch_folders or [])
         self.on_log = callbacks["log"]
         self.on_stat = callbacks["stat"]
         self.on_success = callbacks["success"]
@@ -332,6 +413,11 @@ class DriveUploader(threading.Thread):
                             break
                         try:
                             self._emit_item(path, "Google Drive", "Uploading", 0.0, attempt - 1, f"Attempt {attempt}/{self.max_retries}")
+                            rel_dirs = (
+                                compute_drive_relative_dirs(path, self.watch_folders)
+                                if self.mirror_folders
+                                else None
+                            )
                             self.client.upload_file(
                                 path,
                                 self.folder_id,
@@ -342,6 +428,7 @@ class DriveUploader(threading.Thread):
                                 limiter=self.limiter,
                                 cancel_event=self.cancel_event,
                                 speed_cb=self.on_speed,
+                                relative_dirs=rel_dirs,
                             )
                             with self._history_lock:
                                 self.uploaded.add(key)
@@ -383,6 +470,7 @@ __all__ = [
     "MIN_DRIVE_CHUNK",
     "UNLIMITED_DRIVE_CHUNK",
     "choose_drive_chunk_size",
+    "compute_drive_relative_dirs",
     "GoogleDriveClient",
     "DriveUploader",
     "drive_available",

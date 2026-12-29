@@ -17,7 +17,9 @@ from drive_backup import (
     MIN_DRIVE_CHUNK,
     UNLIMITED_DRIVE_CHUNK,
     DriveUploader,
+    GoogleDriveClient,
     choose_drive_chunk_size,
+    compute_drive_relative_dirs,
 )
 from telegram import InputFile
 from telegram_backup_v3 import (
@@ -39,6 +41,7 @@ from telegram_backup_v3 import (
     cleanup_stale_splits,
     clear_upload_history,
     collect_pending_files,
+    collect_retryable_failed_items,
     compute_folder_coverage,
     count_files,
     create_folder_archive,
@@ -71,8 +74,10 @@ from telegram_backup_v3 import (
     format_diagnostics_report,
     format_folder_dest_label,
     format_limit,
+    format_auto_retry_interval,
     format_max_age_days,
     format_queue_priority,
+    format_queue_progress_cell,
     format_rescan_interval,
     format_snooze_remaining,
     format_telegram_thread_id,
@@ -89,6 +94,7 @@ from telegram_backup_v3 import (
     parse_extensions,
     parse_history_record,
     parse_limit,
+    parse_auto_retry_minutes,
     parse_max_age_days,
     parse_queue_priority,
     parse_rescan_interval,
@@ -101,6 +107,7 @@ from telegram_backup_v3 import (
     resolve_folder_route,
     resolve_folder_thread,
     scan_duplicate_files,
+    should_auto_retry_failed,
     should_run_auto_rescan,
     should_run_scheduled_scan,
     sort_queue_items,
@@ -1543,7 +1550,7 @@ def test_v513_large_file_split_and_timed_snooze():
 
 
 def test_v514_folder_rules_topic_routing_and_file_age():
-    assert VERSION == "v5.14"
+    assert VERSION.startswith("v5.")
 
     # 1. Telegram Forum Topic / Thread ID parsing & folder routing
     assert parse_telegram_thread_id(42) == 42
@@ -1679,6 +1686,128 @@ def test_v514_folder_rules_topic_routing_and_file_age():
         assert sink.items == [str(fresh_doc)]
 
 
+def test_v515_drive_mirroring_and_auto_retry():
+    assert VERSION == "v5.15"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root_photos = Path(tmp) / "Photos"
+        nested = root_photos / "2026" / "Trips"
+        nested.mkdir(parents=True)
+        img = nested / "beach.jpg"
+        img.write_bytes(b"imgdata")
+
+        # 1. Drive relative folder tree computation
+        assert compute_drive_relative_dirs(str(img), [str(root_photos)]) == ["Photos", "2026", "Trips"]
+        assert compute_drive_relative_dirs(str(root_photos / "top.jpg"), [str(root_photos)]) == ["Photos"]
+        assert compute_drive_relative_dirs(str(img), [str(Path(tmp) / "Other")]) == []
+
+        # 2. GoogleDriveClient.ensure_folder_path with mock Drive service & caching
+        created_calls = []
+        list_calls = []
+        existing = {("root_id", "Photos"): "id_photos"}
+
+        class _MockExec:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def execute(self):
+                return self._payload
+
+        class _MockFiles:
+            def list(self, **kwargs):
+                q = kwargs.get("q", "")
+                list_calls.append(q)
+                for (parent, name), fid in existing.items():
+                    if f"name = '{name}'" in q and f"'{parent}' in parents" in q:
+                        return _MockExec({"files": [{"id": fid, "name": name}]})
+                return _MockExec({"files": []})
+
+            def create(self, **kwargs):
+                body = kwargs.get("body", {})
+                name = body.get("name", "")
+                parents = body.get("parents", ["root"])
+                fid = f"created_{len(created_calls) + 1}_{name}"
+                created_calls.append((parents[0], name, fid))
+                existing[(parents[0], name)] = fid
+                return _MockExec({"id": fid, "name": name})
+
+        class _MockService:
+            def files(self):
+                return _MockFiles()
+
+        client = GoogleDriveClient(str(Path(tmp) / "creds.json"), token_path=str(Path(tmp) / "tok.json"))
+        client.service = _MockService()
+        resolved_1 = client.ensure_folder_path(["Photos", "2026", "Trips"], root_folder_id="root_id")
+        assert resolved_1 == "created_2_Trips"
+        assert [c[1] for c in created_calls] == ["2026", "Trips"]  # Photos reused from existing
+
+        # Second call hits cache with zero extra list/create API calls
+        before_list = len(list_calls)
+        before_create = len(created_calls)
+        resolved_2 = client.ensure_folder_path(["Photos", "2026", "Trips"], root_folder_id="root_id")
+        assert resolved_2 == resolved_1
+        assert len(list_calls) == before_list and len(created_calls) == before_create
+
+        # DriveUploader backward-compatible default vs mirror_folders=True
+        cbs = {
+            "log": lambda *_: None,
+            "stat": lambda *_: None,
+            "success": lambda *_: None,
+            "skip": lambda *_: None,
+        }
+        du_def = DriveUploader(client, "root_id", cbs, history_path=str(Path(tmp) / "dh1.json"))
+        assert du_def.mirror_folders is False and du_def.watch_folders == []
+        du_mir = DriveUploader(
+            client,
+            "root_id",
+            cbs,
+            history_path=str(Path(tmp) / "dh2.json"),
+            mirror_folders=True,
+            watch_folders=[str(root_photos)],
+        )
+        assert du_mir.mirror_folders is True and du_mir.watch_folders == [str(root_photos)]
+
+        # 3. Auto-retry failed uploads parsing, formatting, trigger & candidate collection
+        assert parse_auto_retry_minutes(0) == 0
+        assert parse_auto_retry_minutes("Off") == 0
+        assert parse_auto_retry_minutes("15 min") == 15
+        assert parse_auto_retry_minutes("1 hour") == 60
+        assert parse_auto_retry_minutes("30m") == 30
+        assert format_auto_retry_interval(0) == "Off"
+        assert format_auto_retry_interval(15) == "15 min"
+        assert format_auto_retry_interval(60) == "1 hour"
+
+        assert should_auto_retry_failed(True, False, False, False, False, True, 15, 100.0, 2, now_ts=100.0 + 901) is True
+        assert should_auto_retry_failed(True, False, False, False, False, True, 15, 100.0, 2, now_ts=100.0 + 300) is False
+        assert should_auto_retry_failed(True, False, False, False, False, False, 15, 100.0, 2, now_ts=100.0 + 901) is False
+        assert should_auto_retry_failed(True, False, False, True, False, True, 15, 100.0, 2, now_ts=100.0 + 901) is False
+        assert should_auto_retry_failed(True, False, False, False, False, True, 15, 100.0, 0, now_ts=100.0 + 901) is False
+
+        q_items = {
+            f"Telegram::{img}": {"path": str(img), "destination": "Telegram", "status": "Error"},
+            f"Google Drive::{tmp}/gone.txt": {"path": f"{tmp}/gone.txt", "destination": "Google Drive", "status": "Error"},
+            "Telegram::ok.txt": {"path": "ok.txt", "destination": "Telegram", "status": "Completed"},
+        }
+        retryable = collect_retryable_failed_items(q_items, check_exists=True)
+        assert len(retryable) == 1 and retryable[0]["path"] == str(img)
+
+        # 4. Queue progress visual gauge & Diagnostics integration
+        assert format_queue_progress_cell(None, "Uploading") == "—"
+        assert format_queue_progress_cell(0.5, "Uploading") == "███░░░ 50%"
+        assert format_queue_progress_cell(1.0, "Completed") == "██████ 100%"
+        assert format_queue_progress_cell(0.0, "Waiting") == "0%"
+
+        diag = evaluate_backup_readiness(
+            watch_folders=[str(root_photos)],
+            tg_enabled=True,
+            tg_configured=True,
+            running=True,
+            auto_retry_failed_minutes=15,
+        )
+        eng_chk = [c for c in diag["checks"] if c["id"] == "queue_engine"]
+        assert len(eng_chk) == 1 and "15 min" in eng_chk[0]["detail"]
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -1699,4 +1828,5 @@ if __name__ == "__main__":
     test_v512_daily_quota_and_filtered_archive()
     test_v513_large_file_split_and_timed_snooze()
     test_v514_folder_rules_topic_routing_and_file_age()
+    test_v515_drive_mirroring_and_auto_retry()
     print("core tests passed")
