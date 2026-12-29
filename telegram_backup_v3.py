@@ -941,6 +941,17 @@ def sort_queue_items(
     return sorted(items, key=key_fn, reverse=bool(descending))
 
 
+def truncate_middle(text: str, max_len: int = 48) -> str:
+    """Shorten long filenames/labels in the middle so extensions stay visible without resizing widgets."""
+    s = str(text or "")
+    limit = max(8, int(max_len or 48))
+    if len(s) <= limit:
+        return s
+    keep_left = max(4, (limit - 1) // 2)
+    keep_right = max(3, limit - 1 - keep_left)
+    return f"{s[:keep_left]}…{s[-keep_right:]}"
+
+
 def format_queue_progress_cell(progress, status: str = "") -> str:
     """Render a compact visual block progress gauge + percentage for Activity & Queue rows."""
     if progress is None:
@@ -4793,6 +4804,7 @@ class App(tk.Tk):
         self._last_scheduled_scan_date = None
         self._dash_log_errors_only = tk.BooleanVar(value=False)
         self._current_item_size = 0
+        self._current_upload_path = ""
         self._last_bps = 0.0
         self._stats_days = 7
         self._toast_frame = None
@@ -5342,8 +5354,10 @@ class App(tk.Tk):
         self.sidebar = tk.Frame(self, bg=C["sidebar"], width=256)
         self.sidebar.grid(row=0, column=0, sticky="nsew")
         self.sidebar.grid_propagate(False)
+        self.sidebar.pack_propagate(False)
         self.content = tk.Frame(self, bg=C["bg"])
         self.content.grid(row=0, column=1, sticky="nsew")
+        self.content.grid_propagate(False)
         self.content.grid_rowconfigure(0, weight=1)
         self.content.grid_columnconfigure(0, weight=1)
         self._build_sidebar()
@@ -5467,7 +5481,8 @@ class App(tk.Tk):
             font=("Segoe UI", 9, "bold"),
             bg=C["sidebar"],
             fg=C["done"] if (self.running and not self.paused and not self._quiet_paused) else C["warn"],
-            anchor="w",
+            anchor="nw",
+            height=2,
             wraplength=228,
             justify="left",
         )
@@ -6219,8 +6234,11 @@ class App(tk.Tk):
         top_row.grid_columnconfigure(1, weight=1)
         self._dash_status_dot = tk.Label(top_row, text="●", font=("Segoe UI", 12, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
         self._dash_status_dot.grid(row=0, column=0, sticky="w", padx=(0, 6))
-        self._dash_status_lbl = tk.Label(top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
-        self._dash_status_lbl.grid(row=0, column=1, sticky="w")
+        self._dash_status_lbl = tk.Label(
+            top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"),
+            bg=C["card"], fg=C["done"] if self.running else C["sub"], anchor="w", width=1,
+        )
+        self._dash_status_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 8))
         hero_badges = tk.Frame(top_row, bg=C["card"])
         hero_badges.grid(row=0, column=2, sticky="e")
         age_days = parse_max_age_days(self.v_max_age_days.get())
@@ -6286,14 +6304,14 @@ class App(tk.Tk):
             )
             ret_b.pack(side="left", padx=(0, 6))
             self._attach_tooltip(ret_b, f"Auto-retry failed uploads every {format_auto_retry_interval(retry_m)}")
-        tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3).pack(side="left")
+        tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3, width=12, anchor="center").pack(side="left")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
         mid_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 6))
         mid_row.grid_columnconfigure(0, weight=1)
-        tk.Label(mid_row, textvariable=self.v_current, font=("Segoe UI", 10), bg=C["card"], fg=C["text"], anchor="w").grid(row=0, column=0, sticky="w")
-        tk.Label(mid_row, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"]).grid(row=0, column=1, sticky="e", padx=(10, 6))
-        tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=2, sticky="e")
+        tk.Label(mid_row, textvariable=self.v_current, font=("Segoe UI", 10), bg=C["card"], fg=C["text"], anchor="w", width=1).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        tk.Label(mid_row, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"], width=12, anchor="e").grid(row=0, column=1, sticky="e", padx=(4, 6))
+        tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"], width=4, anchor="e").grid(row=0, column=2, sticky="e")
 
         self.dash_progress = LiveProgressBar(status_card, C, height=10)
         self.dash_progress.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
@@ -7513,10 +7531,10 @@ class App(tk.Tk):
         c_top = tk.Frame(current, bg=C["card"])
         c_top.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 4))
         c_top.grid_columnconfigure(0, weight=1)
-        tk.Label(c_top, textvariable=self.v_current, font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
-        tk.Label(c_top, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"]).grid(row=0, column=1, sticky="e", padx=(8, 6))
-        tk.Label(c_top, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).grid(row=0, column=2, sticky="e", padx=(2, 10))
-        tk.Label(c_top, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent2"], padx=8, pady=2).grid(row=0, column=3, sticky="e")
+        tk.Label(c_top, textvariable=self.v_current, font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["text"], anchor="w", width=1).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        tk.Label(c_top, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"], width=12, anchor="e").grid(row=0, column=1, sticky="e", padx=(4, 6))
+        tk.Label(c_top, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"], width=4, anchor="e").grid(row=0, column=2, sticky="e", padx=(2, 10))
+        tk.Label(c_top, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent2"], padx=8, pady=2, width=12, anchor="center").grid(row=0, column=3, sticky="e")
         self.act_progress = LiveProgressBar(current, C, height=8)
         self.act_progress.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 10))
         self.act_progress.set_progress(self.current_progress)
@@ -9170,7 +9188,7 @@ class App(tk.Tk):
     def _set_status_ui(self, text):
         if self._quiet_paused or self._quota_paused or self._snooze_paused:
             return
-        self.v_status.set(("🟢  " + str(text))[:68])
+        self.v_status.set("🟢  " + truncate_middle(str(text), 44))
 
     def _notify(self, title, message):
         if not self.v_notifications.get():
@@ -9233,7 +9251,8 @@ class App(tk.Tk):
             trimmed = True
 
         if status == "Uploading":
-            self.v_current.set(os.path.basename(path))
+            self._current_upload_path = path
+            self.v_current.set(truncate_middle(os.path.basename(path), 48))
             self.v_destination.set(destination)
             self._current_item_size = size
             self._update_progress_bars(progress)
@@ -9242,7 +9261,7 @@ class App(tk.Tk):
         elif status == "Completed":
             if old.get("status") != "Completed":
                 self.stats.record_upload(item["size"], filename=path, destination=destination, file_path=path)
-            if self.v_current.get() == os.path.basename(path):
+            if self._current_upload_path == path or self.v_current.get() == os.path.basename(path):
                 self._update_progress_bars(1.0)
                 self.v_eta.set("")
         elif status == "Error":
@@ -9271,6 +9290,7 @@ class App(tk.Tk):
         if status != "Error":
             self._recompute_health_status()
         if pending == 0 and status in {"Completed", "Error", "Duplicate", "Skipped", "Removed"}:
+            self._current_upload_path = ""
             self.v_current.set("Idle — watching for new files" if self.running else "Idle")
             self._current_item_size = 0
             self.v_eta.set("")

@@ -39,6 +39,22 @@ def _exercise_dashboard():
         assert app._dash_log_errors_only.get() is True
         app._toggle_dash_log_errors()
         assert app._dash_log_errors_only.get() is False
+        # Verify window size never flickers/grows when active upload filenames change length
+        app.update()
+        w0, h0 = app.winfo_width(), app.winfo_height()
+        long_up = "C:/tmp/" + ("very_long_filename_" * 10) + "final_report.pdf"
+        app._queue_item_ui(long_up, "Telegram", "Uploading", 0.42, 0, "Uploading (42%)")
+        app._set_status_ui("Telegram 42%: " + ("very_long_filename_" * 10) + "final_report.pdf")
+        app.update_idletasks()
+        assert app.winfo_width() == w0 and app.winfo_height() == h0
+        assert len(app.v_current.get()) <= 48 and app.v_current.get().endswith("report.pdf")
+        assert len(app.v_status.get()) <= 50
+        app._queue_item_ui(long_up, "Telegram", "Completed", 1.0, 0, "Uploaded to Telegram")
+        app._set_status_ui("Watching…")
+        app.update_idletasks()
+        assert app.winfo_width() == w0 and app.winfo_height() == h0
+        app.queue_items.pop(f"Telegram::{long_up}", None)
+        app.queue_order = [k for k in app.queue_order if k != f"Telegram::{long_up}"]
         app._cycle_quick_speed()
         assert app.v_limit_label.get() == "512 KB/s"
         assert app.v_limit_badge.get() == "Limit: 512 KB/s"

@@ -113,6 +113,7 @@ from telegram_backup_v3 import (
     sort_queue_items,
     split_file_into_chunks,
     summarize_queue_items,
+    truncate_middle,
 )
 
 
@@ -1791,7 +1792,11 @@ def test_v515_drive_mirroring_and_auto_retry():
         retryable = collect_retryable_failed_items(q_items, check_exists=True)
         assert len(retryable) == 1 and retryable[0]["path"] == str(img)
 
-        # 4. Queue progress visual gauge & Diagnostics integration
+        # 4. Queue progress visual gauge, middle truncation & Diagnostics integration
+        assert truncate_middle("short.pdf", 48) == "short.pdf"
+        long_name = "quarterly_financial_report_2026_12_29_final_approved_signed_copy_v12.pdf"
+        trunc = truncate_middle(long_name, 32)
+        assert len(trunc) == 32 and "…" in trunc and trunc.endswith(".pdf") and trunc.startswith("quarterly")
         assert format_queue_progress_cell(None, "Uploading") == "—"
         assert format_queue_progress_cell(0.5, "Uploading") == "███░░░ 50%"
         assert format_queue_progress_cell(1.0, "Completed") == "██████ 100%"

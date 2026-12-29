@@ -14,6 +14,9 @@ All notable changes to this project are documented here.
 - **Visual Queue Progress Gauges & Unified 3 px Card Accent Bars**: Added crisp block progress bars (`format_queue_progress_cell`) in the **Activity & Queue** table, a 3 px accent bar on the Current Upload card, consistent 3 px color-coded top accent stripes across every **Statistics** card, and a dedicated **Google Drive Folder Mirroring** toggle card in **Destinations**.
 - **Dashboard Live Activity Quick Filter & Hero Mode Chips**: Added an inline `⚠ Errors Only` / `All Events` filter toggle and `📋 Copy` button to the Dashboard **LIVE ACTIVITY** header, plus live Hero header badges for `🗂️ Drive Tree` and `🩹 Retry Xm` across Dark and Light themes.
 
+### Fixed
+- **Zero-Flicker Window Geometry During Uploads (`truncate_middle`, layout propagation lock)**: Prevented the application window from resizing or flickering as active upload filenames and status strings change length by locking `sidebar` (`pack_propagate(False)`) and `content` (`grid_propagate(False)`), stabilizing dynamic Hero/Activity/Sidebar label widths, and middle-truncating long active filenames while keeping file extensions visible.
+
 ### Compatibility
 - 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
 
