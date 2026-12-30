@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 _tmp_home = tempfile.mkdtemp(prefix="telegrambackup-test-home-")
 os.environ["HOME"] = _tmp_home
 os.environ["USERPROFILE"] = _tmp_home
+os.environ["TELEGRAMBACKUP_NO_AUTO_UPDATE_CHECK"] = "1"
 
 from telegram_backup_v3 import App
 
@@ -303,7 +304,13 @@ def _exercise_dashboard():
         assert "max_file_age_days" in exported
         assert "drive_mirror_folders" in exported
         assert "auto_retry_failed_minutes" in exported
+        assert "upload_delay_seconds" in exported
+        assert exported["upload_delay_seconds"] == 180
+        assert "auto_check_updates" in exported
+        assert "skipped_update_version" in exported
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
+        assert any(e["title"] == "Check for Updates (GitHub)" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Cycle New-File Upload Grace Delay" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Backup Audit Report & Recent Transfers" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Zip & Upload Folder…" for e in app._get_command_palette_entries())
@@ -484,6 +491,36 @@ def _exercise_dashboard():
         assert app._active_tab == "activity"
         assert app._queue_status_filter.get() == "Errors"
         # Exercise Light & Dark theme toggle & segmented setter (also refreshes stats & activity cleanly)
+        app._switch_tab("main")
+        app.update_idletasks()
+        # Exercise In-App Update Notification Banner, Update Modal & Upload Delay Cycler
+        app._update_info = {
+            "ok": True,
+            "latest_version": "v5.99",
+            "current_version": "v5.16",
+            "update_available": True,
+            "release_notes": "Test release notes for v5.99",
+            "release_url": "https://github.com/collodev21/TelegramBackup/releases",
+            "source_zip_url": "https://github.com/collodev21/TelegramBackup/archive/refs/heads/main.zip",
+            "exe_url": "",
+            "checksum_url": "",
+        }
+        app._refresh_update_banner()
+        app.update_idletasks()
+        assert bool(app._dash_update_bar.winfo_children())
+        app._open_update_modal()
+        app.update_idletasks()
+        udlg = getattr(app, "_last_update_dlg", None)
+        assert udlg is not None and udlg.winfo_exists()
+        assert "v5.99" in udlg._update_title_var.get()
+        udlg.destroy()
+        app._dismiss_update_banner(skip_version=True)
+        assert app._skipped_update_version == "v5.99"
+        app._skipped_update_version = ""
+        app._update_info = None
+        app._refresh_update_banner()
+        app._cycle_upload_delay()
+        assert app.v_upload_delay_label.get() == "5 min"
         app._set_theme("light")
         app.update_idletasks()
         assert app.theme_name.get() == "light"

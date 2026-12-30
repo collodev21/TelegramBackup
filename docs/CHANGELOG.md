@@ -4,6 +4,24 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.16] — 2026-12-30
+
+### Added
+- **In-App GitHub Auto-Update Notifications & Safe One-Click Updater (`updater.py`, `check_for_updates`, `prepare_and_launch_update`, `backup_user_settings`, `apply_source_zip_update`, `build_windows_exe_swap_script`, `_open_update_modal`)**: Automatically checks `collodev21/TelegramBackup` releases off the Tk main thread (configurable via `auto_check_updates` and `skipped_update_version`), displays a non-intrusive Dashboard update banner and Sidebar pill when a newer release ships, snapshots `.tgbackup_v3_config.json` before applying, verifies SHA-256 checksums + PE `MZ` signatures on Windows EXE updates with post-exit `.cmd` swap/rollback and automatic relaunch (and safe whitelist extraction for Python source installs), and publishes tagged GitHub Releases (`TelegramBackup.exe` + `SHA256SUMS.txt`) from CI without ever touching or losing user settings or backup history.
+- **New-File Upload Grace Delay (`upload_delay_seconds`, `DEFAULT_UPLOAD_DELAY_SECONDS=180`, `UPLOAD_DELAY_CHOICES`, `parse_upload_delay_seconds`, `format_upload_delay`, `FolderWatcher(..., upload_delay=...)`)**: Waits a configurable grace period (default `3 min`; choices `Off (Instant)`, `30 sec`, `1 min`, `3 min`, `5 min`, `10 min`, `15 min`) before opening or uploading newly created files in watched folders without holding any file handle open. Automatically resets the countdown if you edit the file and cancels quietly if you rename or delete it — eliminating Windows `"file is open in another process"` lock errors while keeping manual Quick Upload and Scan Now instant.
+
+### UI Redesign
+- **Complete Modern GUI Overhaul (Dark & Light Themes)**:
+  - **Windows 11 Native Dark/Light Titlebar Sync (`apply_windows_titlebar_theme`)** + refined **Obsidian / Emerald Dark** (`#0b0f17` / `#141c2b` / `#10b981`) and **Fluent Light** (`#f4f6fa` / `#ffffff` / `#059669`) palettes.
+  - **Zero-Clipping Sidebar**: Redesigned compact brand header with fixed-width geometric navigation icons (`▦`, `◫`, `⇄`, `⛨`, `≡`, `◔`, `⚙`) and balanced footer spacing so Quick Jump and the Dark/Light theme switcher are 100% visible at default window size (`1180×760`).
+  - **Dashboard Proportions & Telemetry**: Balanced vertical layout so **LIVE ACTIVITY** is always prominently visible above the fold with flat themed scrollbars (`_make_themed_log_box`), removed overlapping `SpeedGraph` footer text, and added clickable `⏳ Xm delay` Hero badge + Dashboard Update Banner.
+  - **Readable Backup Sources, Destinations, File Filters, Activity, Statistics & Settings**: Upgraded Backup Sources header with a compact `Tools ▾` menu and 3-row folder cards so full folder paths are never squashed; wrapped Destinations in a smooth `ScrollableFrame` with proper text wrapping; fixed dark-mode disabled `Entry` backgrounds (`disabledbackground`/`disabledforeground`) in File Filters; fixed Activity & Queue column widths, filter bar, and action bar (`Export CSV` + `Retries` never clip); arranged Statistics `Today` / `Current Session` / `All Time` side-by-side in a 3-column KPI deck so trend charts render above the fold; and added a Software Updates card plus a balanced 4×2 Backup & Restore button grid in Settings.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.15] — 2026-12-29
 
 ### Added

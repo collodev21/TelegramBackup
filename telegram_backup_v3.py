@@ -1,29 +1,26 @@
 """
-TelegramBackup v5.15
+TelegramBackup v5.16
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected instantly via filesystem watching and uploaded automatically.
 
 Author  : 3ala
-Version : 5.15
+Version : 5.16
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.15 Highlights:
-  - Google Drive Folder Hierarchy Mirroring (drive_mirror_folders,
-    compute_drive_relative_dirs, GoogleDriveClient.ensure_folder_path):
-    optionally preserve watched root and subfolder trees inside Google Drive
-    with thread-safe Drive folder ID caching (default OFF for 100% backward
-    compatibility).
-  - Automatic Failed-Upload Recovery Sweep (auto_retry_failed_minutes,
-    parse_auto_retry_minutes, format_auto_retry_interval,
-    collect_retryable_failed_items, should_auto_retry_failed): periodically
-    re-queue failed uploads automatically when online and unpaused (Off, 5m,
-    15m, 30m, 1h).
-  - Modern UI Upgrades: visual progress glyphs in Activity & Queue, unified
-    3 px card accent stripes across Statistics & Activity & Queue, Destinations
-    Drive Mirroring card, Hero mode badges, and Dashboard Live Activity quick
-    Errors-only filter & Copy bar across Dark and Light themes.
+v5.16 Highlights:
+  - In-App GitHub Auto-Update Notifications & Safe One-Click Updater (updater.py):
+    silently checks GitHub Releases off the Tk main thread, shows a non-intrusive
+    Dashboard banner & Sidebar badge when a new version ships, downloads with live
+    progress, verifies SHA-256 checksums for Windows EXEs, snapshots user config
+    before applying, and restarts cleanly without ever losing settings or history.
+  - Complete Modern GUI Redesign (Dark & Light Themes):
+    Windows 11 native dark/light titlebar sync, refined Obsidian/Emerald & Fluent
+    Light palettes, zero-clipping Sidebar fitting all controls & theme toggle,
+    Dashboard proportioned so Live Activity is always visible with non-overlapping
+    telemetry, 2-row readable Backup Sources cards, side-by-side Statistics KPIs,
+    dark-safe disabled inputs, and flat themed scrollbars across all logs & views.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -56,6 +53,13 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from bandwidth import BandwidthLimiter, PriorityPathQueue, ThrottledReader, normalize_priority_mode
+from updater import (
+    GITHUB_REPO,
+    RELEASES_PAGE_URL,
+    check_for_updates,
+    is_newer_version,
+    prepare_and_launch_update,
+)
 from telegram import Bot, InputFile
 from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
@@ -102,7 +106,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.15"
+VERSION      = "v5.16"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -162,58 +166,58 @@ DEFAULT_SMART_IGNORE_PATTERNS = [
 
 THEMES = {
     "dark": {
-        "bg": "#080c14",
-        "sidebar": "#0d1320",
-        "card": "#121a29",
-        "card2": "#162033",
-        "border": "#22324a",
-        "accent": "#00e5b0",
-        "accent_hover": "#19f5c2",
-        "accent2": "#2596ff",
-        "accent2_hover": "#49a8ff",
+        "bg": "#0b0f17",
+        "sidebar": "#0f1520",
+        "card": "#141c2b",
+        "card2": "#1a2436",
+        "border": "#233046",
+        "accent": "#10b981",
+        "accent_hover": "#34d399",
+        "accent2": "#3b82f6",
+        "accent2_hover": "#60a5fa",
         "purple": "#a78bfa",
-        "warn": "#fbbf24",
-        "err": "#f87171",
-        "text": "#eef4fc",
-        "sub": "#7a95b5",
+        "warn": "#f59e0b",
+        "err": "#ef4444",
+        "text": "#f1f5f9",
+        "sub": "#8b9cb6",
         "done": "#34d399",
-        "inp": "#0a101b",
-        "tag": "#192538",
-        "hover": "#1d2c44",
-        "active_nav": "#152a38",
-        "graph_bg": "#070c14",
-        "graph_ln": "#00e5b0",
-        "graph_fi": "#0d3d2f",
-        "prog_bg": "#1a2639",
-        "btn_fg_dark": "#07111a",
-        "odd_row": "#0e1726",
+        "inp": "#0d131f",
+        "tag": "#1e293b",
+        "hover": "#25334a",
+        "active_nav": "#152b2b",
+        "graph_bg": "#0c121d",
+        "graph_ln": "#10b981",
+        "graph_fi": "#0f352c",
+        "prog_bg": "#1e293b",
+        "btn_fg_dark": "#041510",
+        "odd_row": "#111827",
     },
     "light": {
-        "bg": "#f1f5f9",
-        "sidebar": "#e6edf5",
+        "bg": "#f4f6fa",
+        "sidebar": "#edf1f7",
         "card": "#ffffff",
         "card2": "#f8fafc",
-        "border": "#cbd5e1",
-        "accent": "#0891b2",
-        "accent_hover": "#0e7490",
+        "border": "#dce3ed",
+        "accent": "#059669",
+        "accent_hover": "#047857",
         "accent2": "#2563eb",
         "accent2_hover": "#1d4ed8",
         "purple": "#7c3aed",
         "warn": "#d97706",
         "err": "#dc2626",
         "text": "#0f172a",
-        "sub": "#475569",
+        "sub": "#64748b",
         "done": "#059669",
         "inp": "#f8fafc",
-        "tag": "#e2e8f0",
-        "hover": "#dbeafe",
-        "active_nav": "#cffafe",
+        "tag": "#e8eef5",
+        "hover": "#dde7f3",
+        "active_nav": "#d1fae5",
         "graph_bg": "#f8fafc",
-        "graph_ln": "#0891b2",
-        "graph_fi": "#bae6fd",
+        "graph_ln": "#059669",
+        "graph_fi": "#d1fae5",
         "prog_bg": "#e2e8f0",
         "btn_fg_dark": "#ffffff",
-        "odd_row": "#e8eef5",
+        "odd_row": "#f1f5f9",
     },
 }
 
@@ -258,6 +262,27 @@ def enable_high_dpi():
         pass
     try:
         ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def apply_windows_titlebar_theme(window, dark: bool = True):
+    """Sync Windows 10/11 native title bar dark/light chrome via DwmSetWindowAttribute."""
+    if sys.platform != "win32" or window is None:
+        return
+    try:
+        window.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):
+            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_int(attr),
+                ctypes.byref(val),
+                ctypes.sizeof(val),
+            )
+            if res == 0:
+                break
     except Exception:
         pass
 
@@ -1226,6 +1251,72 @@ def should_run_auto_rescan(
         return False
     now = time.monotonic() if now_ts is None else float(now_ts)
     return (now - float(last_scan_ts or 0.0)) >= mins * 60.0
+
+
+DEFAULT_UPLOAD_DELAY_SECONDS = 180
+
+UPLOAD_DELAY_CHOICES = [
+    ("Off (Instant)", 0),
+    ("30 sec", 30),
+    ("1 min", 60),
+    ("3 min", 180),
+    ("5 min", 300),
+    ("10 min", 600),
+    ("15 min", 900),
+]
+
+
+def format_upload_delay(seconds: int) -> str:
+    """Format a new-file upload grace delay (seconds) for Settings dropdown display."""
+    secs = max(0, min(3600, int(seconds or 0)))
+    if secs <= 0:
+        return "Off (Instant)"
+    for label, val in UPLOAD_DELAY_CHOICES:
+        if val == secs:
+            return label
+    if secs < 60:
+        return f"{secs} sec"
+    if secs % 60 == 0:
+        return f"{secs // 60} min"
+    return f"{secs // 60}m {secs % 60}s"
+
+
+def format_upload_delay_compact(seconds: int) -> str:
+    """Compact badge label for upload grace delay (e.g. 'Off', '30s', '3m', '5m')."""
+    secs = max(0, min(3600, int(seconds or 0)))
+    if secs <= 0:
+        return "Off"
+    if secs < 60:
+        return f"{secs}s"
+    if secs % 60 == 0:
+        return f"{secs // 60}m"
+    return f"{secs // 60}m{secs % 60}s"
+
+
+def parse_upload_delay_seconds(value, default: int = 0) -> int:
+    """Parse an upload grace delay label or numeric seconds value (clamped to 0..3600)."""
+    if isinstance(value, bool):
+        return max(0, min(3600, int(default or 0)))
+    if isinstance(value, (int, float)):
+        return max(0, min(3600, int(round(value))))
+    text = str(value or "").strip().lower()
+    if not text:
+        return max(0, min(3600, int(default or 0)))
+    if text in {"off", "off (instant)", "instant", "none", "disabled", "0", "0s"}:
+        return 0
+    for label, secs in UPLOAD_DELAY_CHOICES:
+        if text == label.lower():
+            return secs
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours)$", text)
+    if m:
+        return max(0, min(3600, int(round(float(m.group(1)) * 3600))))
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes)$", text)
+    if m:
+        return max(0, min(3600, int(round(float(m.group(1)) * 60))))
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds)?$", text)
+    if m:
+        return max(0, min(3600, int(round(float(m.group(1))))))
+    return max(0, min(3600, int(default or 0)))
 
 
 AUTO_RETRY_FAILED_CHOICES = [
@@ -4080,12 +4171,16 @@ class FolderWatcher(FileSystemEventHandler):
         tg_enabled: bool = True,
         drive_enabled: bool = False,
         folder_ignore_patterns: dict | None = None,
+        upload_delay: float = 0.0,
+        stop_event: threading.Event | None = None,
     ):
         self.sinks = sinks
         self.exts = {e.lower() for e in (exts or [])}
         self.log = log_cb
         self.stability_enabled = stability_enabled
         self.stability_delay = max(0.2, float(stability_delay or 2.0))
+        self.upload_delay = max(0.0, float(upload_delay or 0.0))
+        self.stop_event = stop_event or threading.Event()
         base_filter = file_filter or FileFilter(exts=self.exts, smart_ignore=True)
         self.folder_ignore_patterns = dict(folder_ignore_patterns) if isinstance(folder_ignore_patterns, dict) else None
         self.folder_path = str(folder_path or "")
@@ -4123,7 +4218,7 @@ class FolderWatcher(FileSystemEventHandler):
         return list(self.sinks)
 
     def _handle_path(self, path: str, label: str = "New"):
-        if not path or self.is_paused_cb():
+        if not path or self.is_paused_cb() or self.stop_event.is_set():
             return
         ok, _reason = self._effective_filter(path).should_include_path(path)
         if not ok:
@@ -4132,7 +4227,14 @@ class FolderWatcher(FileSystemEventHandler):
             if path in self._pending:
                 return
             self._pending.add(path)
-        self.log(f"📄  {label}: {os.path.basename(path)}", "accent2")
+        delay_s = max(0.0, float(self.upload_delay or 0.0))
+        if delay_s > 0:
+            self.log(
+                f"⏳  {label} (waiting {format_upload_delay_compact(int(round(delay_s)))} for edits/renames): {os.path.basename(path)}",
+                "accent2",
+            )
+        else:
+            self.log(f"📄  {label}: {os.path.basename(path)}", "accent2")
         threading.Thread(target=self._wait_and_enqueue, args=(path,), daemon=True).start()
 
     def on_created(self, event):
@@ -4165,20 +4267,56 @@ class FolderWatcher(FileSystemEventHandler):
                 self._recent_mod = {k: v for k, v in self._recent_mod.items() if v >= cutoff}
         self._handle_path(path, "Modified")
 
+    @staticmethod
+    def _file_stat_sig(path: str):
+        try:
+            st = os.stat(path)
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
     def _wait_and_enqueue(self, p):
         try:
+            # 1. Grace period before opening/uploading so the user can freely rename or edit new files
+            #    without Windows "file is open in another process" locks. Never opens a file handle!
+            delay_s = max(0.0, float(self.upload_delay or 0.0))
+            if delay_s > 0.0:
+                last_sig = self._file_stat_sig(p)
+                deadline = time.monotonic() + delay_s
+                while True:
+                    if self.stop_event.is_set() or self.is_paused_cb():
+                        return
+                    if not os.path.exists(p):
+                        # File was renamed or deleted during the grace window — exit quietly
+                        return
+                    cur_sig = self._file_stat_sig(p)
+                    if cur_sig is not None and last_sig is not None and cur_sig != last_sig:
+                        # File was edited during the grace window — restart countdown from latest edit
+                        last_sig = cur_sig
+                        cur_delay = max(0.0, float(self.upload_delay or 0.0))
+                        deadline = time.monotonic() + cur_delay
+                    elif last_sig is None and cur_sig is not None:
+                        last_sig = cur_sig
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    if self.stop_event.wait(min(0.5, remaining)):
+                        return
+
+            # 2. Short write-stability check
             if self.stability_enabled:
                 last = None
                 while os.path.exists(p):
-                    try:
-                        state = (os.path.getsize(p), os.path.getmtime(p))
-                    except OSError:
-                        state = None
+                    if self.stop_event.is_set():
+                        return
+                    state = self._file_stat_sig(p)
                     if state and state == last:
                         break
                     last = state
-                    time.sleep(self.stability_delay)
-            if os.path.exists(p) and not self.is_paused_cb():
+                    if self.stop_event.wait(self.stability_delay):
+                        return
+
+            if not self.stop_event.is_set() and os.path.exists(p) and not self.is_paused_cb():
                 ok, reason = self._effective_filter(p).should_include_file(p)
                 if not ok:
                     if reason in {"min_size", "max_size", "max_age"}:
@@ -4612,8 +4750,8 @@ class App(tk.Tk):
         enable_high_dpi()
         super().__init__()
         self.title(f"TelegramBackup {VERSION}  •  {AUTHOR}")
-        self.geometry("1120x740")
-        self.minsize(920, 620)
+        self.geometry("1180x760")
+        self.minsize(960, 640)
         self.resizable(True, True)
         self._start_minimized_arg = bool(start_minimized_arg)
 
@@ -4649,6 +4787,12 @@ class App(tk.Tk):
         self.v_all_files = tk.BooleanVar(value=cfg.get("all_files", True))
         self.v_start_minimized = tk.BooleanVar(value=cfg.get("start_minimized", False))
         self.v_notifications = tk.BooleanVar(value=cfg.get("notifications", True))
+        self.v_auto_check_updates = tk.BooleanVar(value=cfg.get("auto_check_updates", True))
+        self._skipped_update_version = str(cfg.get("skipped_update_version", "") or "")
+        self.v_update_status = tk.StringVar(value=f"Running {VERSION} — not checked yet")
+        self._update_info: dict | None = None
+        self._checking_updates = False
+        self._last_update_dlg = None
         self.v_stability_enabled = tk.BooleanVar(value=cfg.get("stability_enabled", True))
         self.v_stability_delay = tk.StringVar(value=str(cfg.get("stability_delay", 2)))
         self.v_retry_count = tk.StringVar(value=str(cfg.get("retry_count", 5)))
@@ -4686,6 +4830,13 @@ class App(tk.Tk):
         self.v_auto_retry_label = tk.StringVar(
             value=format_auto_retry_interval(parse_auto_retry_minutes(cfg.get("auto_retry_failed_minutes", 0)))
         )
+        init_delay_s = parse_upload_delay_seconds(
+            cfg.get("upload_delay_seconds", DEFAULT_UPLOAD_DELAY_SECONDS),
+            default=DEFAULT_UPLOAD_DELAY_SECONDS,
+        )
+        self.v_upload_delay_label = tk.StringVar(value=format_upload_delay(init_delay_s))
+        self._watchers = []
+        self._watcher_stop = threading.Event()
         self.v_scan_on_startup = tk.BooleanVar(value=cfg.get("scan_on_startup", False))
         self.v_sched_scan_enabled = tk.BooleanVar(value=cfg.get("scheduled_scan_enabled", False))
         self.v_sched_scan_time = tk.StringVar(value=str(cfg.get("scheduled_scan_time", "21:00")))
@@ -4693,7 +4844,7 @@ class App(tk.Tk):
         self.v_queue_priority_label = tk.StringVar(value=format_queue_priority(cfg.get("queue_priority", "fifo")))
 
         # Live UI StringVars
-        self.v_status = tk.StringVar(value="⏹  Stopped")
+        self.v_status = tk.StringVar(value="Stopped")
         self.v_current = tk.StringVar(value="Idle — ready for new files")
         self.v_destination = tk.StringVar(value="—")
         self.v_progress_pct = tk.StringVar(value="0%")
@@ -4853,6 +5004,9 @@ class App(tk.Tk):
         self.after(100, self._poll_ui_events)
         self.after(5000, self._quiet_hours_tick)
         self.after(30000, self._auto_rescan_tick)
+        self.after(120, lambda: apply_windows_titlebar_theme(self, self.theme_name.get() == "dark"))
+        if self.v_auto_check_updates.get() and not os.environ.get("TELEGRAMBACKUP_NO_AUTO_UPDATE_CHECK"):
+            self.after(4500, lambda: self._check_updates_async(silent=True))
 
     # ── Window icon & ttk styling ─────────────────────────────────────────────
 
@@ -4910,10 +5064,13 @@ class App(tk.Tk):
             style.configure(
                 sb_style,
                 background=C["tag"],
-                troughcolor=C["bg"],
-                bordercolor=C["bg"],
+                troughcolor=C["card"],
+                bordercolor=C["card"],
+                lightcolor=C["tag"],
+                darkcolor=C["tag"],
                 arrowcolor=C["sub"],
                 relief="flat",
+                borderwidth=0,
             )
             style.map(
                 sb_style,
@@ -4937,6 +5094,7 @@ class App(tk.Tk):
         self.C = THEMES[self.theme_name.get()]
         self._configure_ttk_styles()
         self.configure(bg=self.C["bg"])
+        apply_windows_titlebar_theme(self, self.theme_name.get() == "dark")
 
     def _set_theme(self, mode: str):
         if mode not in THEMES or mode == self.theme_name.get():
@@ -5097,7 +5255,7 @@ class App(tk.Tk):
             clr = C["done"]
             border_clr = C["accent"]
             hero_bar_clr = C["accent"]
-        for attr in ("_status_lbl", "_dash_status_lbl", "_dash_status_dot"):
+        for attr in ("_status_lbl", "_sidebar_status_dot", "_dash_status_lbl", "_dash_status_dot"):
             lbl = getattr(self, attr, None)
             try:
                 if lbl and lbl.winfo_exists():
@@ -5127,7 +5285,7 @@ class App(tk.Tk):
         self._refresh_dashboard_context()
 
     def _style_entry(self, entry):
-        """Attach subtle accent focus border highlights to tk.Entry widgets."""
+        """Attach subtle accent focus border highlights and dark-safe disabled styling to tk.Entry."""
         C = self.C
         try:
             entry.configure(
@@ -5135,12 +5293,47 @@ class App(tk.Tk):
                 highlightcolor=C["accent"],
                 highlightthickness=1,
                 insertbackground=C["text"],
+                disabledbackground=C["card2"],
+                disabledforeground=C["sub"],
+                selectbackground=C["accent2"],
+                selectforeground="white",
             )
             entry.bind("<FocusIn>", lambda _e, w=entry: w.configure(highlightbackground=self.C["accent"]), add="+")
             entry.bind("<FocusOut>", lambda _e, w=entry: w.configure(highlightbackground=self.C["border"]), add="+")
         except tk.TclError:
             pass
         return entry
+
+    def _make_themed_log_box(self, parent, font=("Consolas", 9), height=None):
+        """Create a flat tk.Text + themed ttk.Scrollbar log widget matching Dark/Light mode."""
+        C = self.C
+        wrap = tk.Frame(parent, bg=C["bg"])
+        wrap.grid_rowconfigure(0, weight=1)
+        wrap.grid_columnconfigure(0, weight=1)
+        kw = dict(
+            bg=C["bg"],
+            fg=C["text"],
+            font=font,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            state="disabled",
+            wrap="word",
+            padx=8,
+            pady=6,
+            selectbackground=C["accent2"],
+            selectforeground="white",
+        )
+        if height is not None:
+            kw["height"] = height
+        txt = tk.Text(wrap, **kw)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        for tg, cl in [("done", C["done"]), ("accent2", C["accent2"]), ("warn", C["warn"]), ("err", C["err"]), ("sub", C["sub"]), ("accent", C["accent"])]:
+            txt.tag_configure(tg, foreground=cl)
+        return wrap, txt
 
     def _make_search_box(self, parent, textvariable, width=22, font=("Segoe UI", 9), icon="🔍"):
         """Create a modern framed search input with focus highlight and clear button."""
@@ -5351,7 +5544,7 @@ class App(tk.Tk):
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=0)
         self.grid_columnconfigure(1, weight=1)
-        self.sidebar = tk.Frame(self, bg=C["sidebar"], width=256)
+        self.sidebar = tk.Frame(self, bg=C["sidebar"], width=232)
         self.sidebar.grid(row=0, column=0, sticky="nsew")
         self.sidebar.grid_propagate(False)
         self.sidebar.pack_propagate(False)
@@ -5370,23 +5563,42 @@ class App(tk.Tk):
 
         tk.Frame(self.sidebar, bg=C["accent"], height=3).pack(fill="x")
 
-        # Brand header
+        # Compact modern brand header
         top = tk.Frame(self.sidebar, bg=C["sidebar"])
-        top.pack(fill="x", pady=(16, 10), padx=14)
-        tk.Label(top, text="📡", font=("Segoe UI Emoji", 26), bg=C["sidebar"], fg=C["accent"]).pack()
-        tk.Label(top, text="TelegramBackup", font=("Segoe UI", 13, "bold"), bg=C["sidebar"], fg=C["text"]).pack()
+        top.pack(fill="x", pady=(12, 8), padx=14)
+        brand_row = tk.Frame(top, bg=C["sidebar"])
+        brand_row.pack(fill="x")
         tk.Label(
-            top,
-            text=f"{VERSION}  •  {AUTHOR}",
-            font=("Segoe UI", 8, "bold"),
-            bg=C["tag"],
+            brand_row,
+            text="◉",
+            font=("Segoe UI", 16, "bold"),
+            bg=C["sidebar"],
             fg=C["accent"],
-            padx=10,
-            pady=2,
-            highlightbackground=C["border"],
-            highlightthickness=1,
-        ).pack(pady=(4, 0))
-        tk.Label(top, text=f"PC ID: {get_machine_id()}", font=("Consolas", 8), bg=C["sidebar"], fg=C["sub"]).pack(pady=(4, 0))
+        ).pack(side="left", padx=(0, 8))
+        b_col = tk.Frame(brand_row, bg=C["sidebar"])
+        b_col.pack(side="left", fill="x", expand=True)
+        tk.Label(b_col, text="TelegramBackup", font=("Segoe UI", 11, "bold"), bg=C["sidebar"], fg=C["text"], anchor="w").pack(fill="x")
+        tk.Label(b_col, text=f"{VERSION}  •  PC {get_machine_id()[:8]}", font=("Consolas", 8), bg=C["sidebar"], fg=C["sub"], anchor="w").pack(fill="x")
+
+        upd = getattr(self, "_update_info", None)
+        if (
+            self.cur_step == 8
+            and isinstance(upd, dict)
+            and upd.get("update_available")
+            and upd.get("latest_version") != self._skipped_update_version
+        ):
+            upd_pill = self._big_btn(
+                top,
+                f"↑  Update {upd.get('latest_version', '')} Ready",
+                self._open_update_modal,
+                bg=C["accent"],
+                fg=C["btn_fg_dark"],
+                hover=C["accent_hover"],
+                padx=8,
+                pady=4,
+                font=("Segoe UI", 8, "bold"),
+            )
+            upd_pill.pack(fill="x", pady=(8, 0))
         self._sdiv()
 
         if self.cur_step < 8:
@@ -5405,21 +5617,21 @@ class App(tk.Tk):
                     row.configure(cursor="hand2")
                     row.bind("<Button-1>", lambda _e, x=i: self._goto(x))
                 b_lbl = tk.Label(row, text=dt, width=2, font=("Segoe UI", 8, "bold"), bg=dbg, fg=dfg, pady=2)
-                b_lbl.pack(side="left", padx=(8, 8), pady=6)
-                t_lbl = tk.Label(row, text=f"{icon}  {title}", font=("Segoe UI", 9, "bold" if ic else "normal"), bg=bg, fg=fg)
-                t_lbl.pack(side="left", pady=6)
+                b_lbl.pack(side="left", padx=(8, 8), pady=5)
+                t_lbl = tk.Label(row, text=f"{title}", font=("Segoe UI", 9, "bold" if ic else "normal"), bg=bg, fg=fg)
+                t_lbl.pack(side="left", pady=5)
                 if not il:
                     b_lbl.bind("<Button-1>", lambda _e, x=i: self._goto(x))
                     t_lbl.bind("<Button-1>", lambda _e, x=i: self._goto(x))
         else:
             nav_items = [
-                ("Dashboard", "main", "📊"),
-                ("Backup Sources", "folders", "📁"),
-                ("Destinations", "destinations", "☁️"),
-                ("File Filters", "filetypes", "🗂️"),
-                ("Activity & Queue", "activity", "📋"),
-                ("Statistics", "stats", "📈"),
-                ("Settings", "settings", "⚙️"),
+                ("Dashboard", "main", "▦"),
+                ("Backup Sources", "folders", "◫"),
+                ("Destinations", "destinations", "⇄"),
+                ("File Filters", "filetypes", "⛨"),
+                ("Activity & Queue", "activity", "≡"),
+                ("Statistics", "stats", "◔"),
+                ("Settings", "settings", "⚙"),
             ]
             for lbl, tab, icon in nav_items:
                 act = self._active_tab == tab
@@ -5427,17 +5639,27 @@ class App(tk.Tk):
                 fg = C["accent"] if act else C["text"]
                 row = tk.Frame(self.sidebar, bg=bg, cursor="hand2")
                 row.pack(fill="x", padx=10, pady=2)
-                stripe = tk.Frame(row, bg=C["accent"] if act else bg, width=4)
+                stripe = tk.Frame(row, bg=C["accent"] if act else bg, width=3)
                 stripe.pack(side="left", fill="y")
+                ico_lbl = tk.Label(
+                    row,
+                    text=icon,
+                    width=2,
+                    font=("Segoe UI", 10, "bold"),
+                    bg=bg,
+                    fg=C["accent"] if act else C["sub"],
+                    anchor="center",
+                )
+                ico_lbl.pack(side="left", padx=(8, 4), pady=7)
                 text_lbl = tk.Label(
                     row,
-                    text=f"{icon}   {lbl}",
-                    font=("Segoe UI", 10, "bold" if act else "normal"),
+                    text=lbl,
+                    font=("Segoe UI", 9, "bold" if act else "normal"),
                     bg=bg,
                     fg=fg,
                     anchor="w",
                 )
-                text_lbl.pack(side="left", fill="x", expand=True, padx=(10, 4), pady=10)
+                text_lbl.pack(side="left", fill="x", expand=True, padx=(2, 4), pady=7)
                 badge_var = self.v_folders_badge if tab == "folders" else (self.v_queue_badge if tab == "activity" else None)
                 badge_lbl = None
                 if badge_var is not None:
@@ -5451,63 +5673,67 @@ class App(tk.Tk):
                         pady=1,
                     )
                     if badge_var.get():
-                        badge_lbl.pack(side="right", padx=(0, 10))
+                        badge_lbl.pack(side="right", padx=(0, 8))
                 cmd = lambda _e=None, x=tab: self._switch_tab(x)
-                for w in (row, stripe, text_lbl):
+                for w in (row, stripe, ico_lbl, text_lbl):
                     w.bind("<Button-1>", cmd)
                 if badge_lbl is not None:
                     badge_lbl.bind("<Button-1>", cmd)
                 if not act:
-                    def _on_in(_e, r=row, s=stripe, l=text_lbl):
+                    def _on_in(_e, r=row, s=stripe, ic_l=ico_lbl, l=text_lbl):
                         r.configure(bg=C["hover"])
                         s.configure(bg=C["accent2"])
+                        ic_l.configure(bg=C["hover"], fg=C["text"])
                         l.configure(bg=C["hover"])
-                    def _on_out(_e, r=row, s=stripe, l=text_lbl, ob=bg):
+                    def _on_out(_e, r=row, s=stripe, ic_l=ico_lbl, l=text_lbl, ob=bg):
                         r.configure(bg=ob)
                         s.configure(bg=ob)
+                        ic_l.configure(bg=ob, fg=C["sub"])
                         l.configure(bg=ob)
-                    for w in (row, stripe, text_lbl):
+                    for w in (row, stripe, ico_lbl, text_lbl):
                         w.bind("<Enter>", _on_in)
                         w.bind("<Leave>", _on_out)
 
-        # Push footer to bottom
+        # Push footer to bottom (fits 100% comfortably with zero clipping)
         spacer = tk.Frame(self.sidebar, bg=C["sidebar"])
         spacer.pack(fill="both", expand=True)
 
         self._sdiv()
+        s_row = tk.Frame(self.sidebar, bg=C["sidebar"])
+        s_row.pack(fill="x", padx=12, pady=(2, 4))
+        s_clr = C["done"] if (self.running and not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused) else (C["warn"] if self.running else C["sub"])
+        self._sidebar_status_dot = tk.Label(s_row, text="●", font=("Segoe UI", 8, "bold"), bg=C["sidebar"], fg=s_clr)
+        self._sidebar_status_dot.pack(side="left", padx=(0, 5))
         self._status_lbl = tk.Label(
-            self.sidebar,
+            s_row,
             textvariable=self.v_status,
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 8, "bold"),
             bg=C["sidebar"],
-            fg=C["done"] if (self.running and not self.paused and not self._quiet_paused) else C["warn"],
-            anchor="nw",
-            height=2,
-            wraplength=228,
-            justify="left",
+            fg=s_clr,
+            anchor="w",
+            height=1,
         )
-        self._status_lbl.pack(fill="x", padx=14, pady=(4, 6))
+        self._status_lbl.pack(side="left", fill="x", expand=True)
 
         rw = tk.Frame(self.sidebar, bg=C["sidebar"])
         rw.pack(fill="x", padx=10, pady=(0, 6))
         for var, lbl, clr in [(self.v_uploaded, "Uploaded", C["done"]), (self.v_skipped, "Skipped", C["warn"])]:
-            card = tk.Frame(rw, bg=C["tag"])
-            card.pack(side="left", expand=True, fill="x", padx=3)
-            tk.Label(card, textvariable=var, font=("Consolas", 12, "bold"), bg=C["tag"], fg=clr).pack(pady=(5, 0))
-            tk.Label(card, text=lbl, font=("Segoe UI", 8), bg=C["tag"], fg=C["sub"]).pack(pady=(0, 5))
+            card = tk.Frame(rw, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.pack(side="left", expand=True, fill="x", padx=2)
+            tk.Label(card, textvariable=var, font=("Consolas", 11, "bold"), bg=C["card"], fg=clr).pack(pady=(4, 0))
+            tk.Label(card, text=lbl, font=("Segoe UI", 7), bg=C["card"], fg=C["sub"]).pack(pady=(0, 4))
 
         if self.cur_step == 8:
-            # Live destination & priority status strip in sidebar footer
             dest_strip = tk.Frame(self.sidebar, bg=C["sidebar"])
-            dest_strip.pack(fill="x", padx=12, pady=(0, 5))
+            dest_strip.pack(fill="x", padx=10, pady=(0, 6))
             tg_on = self.v_telegram_enabled.get()
             gd_on = self.v_drive_enabled.get()
             prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
-            prio_short = {"fifo": "FIFO", "smallest": "Small 1st", "largest": "Large 1st"}.get(prio_mode, "FIFO")
+            prio_short = {"fifo": "FIFO", "smallest": "Small", "largest": "Large"}.get(prio_mode, "FIFO")
             for p_txt, p_fg, p_cmd in [
-                ("📡 TG" if tg_on else "📡 Off", C["accent"] if tg_on else C["sub"], lambda: self._switch_tab("destinations")),
-                ("☁️ Drive" if gd_on else "☁️ Off", C["accent2"] if gd_on else C["sub"], lambda: self._switch_tab("destinations")),
-                (f"📶 {prio_short}", C["purple"], self._cycle_queue_priority),
+                ("TG" if tg_on else "TG Off", C["accent"] if tg_on else C["sub"], lambda: self._switch_tab("destinations")),
+                ("Drive" if gd_on else "Drv Off", C["accent2"] if gd_on else C["sub"], lambda: self._switch_tab("destinations")),
+                (prio_short, C["purple"], self._cycle_queue_priority),
             ]:
                 pill = tk.Label(
                     dest_strip,
@@ -5515,8 +5741,8 @@ class App(tk.Tk):
                     font=("Segoe UI", 7, "bold"),
                     bg=C["tag"],
                     fg=p_fg,
-                    padx=6,
-                    pady=2,
+                    padx=5,
+                    pady=3,
                     cursor="hand2",
                 )
                 pill.pack(side="left", expand=True, fill="x", padx=2)
@@ -5528,22 +5754,23 @@ class App(tk.Tk):
         if self.cur_step == 8:
             pal_btn = self._big_btn(
                 self.sidebar,
-                "⌘  Quick Jump     Ctrl+K",
+                "⌘  Quick Jump   Ctrl+K",
                 self._open_command_palette,
-                bg=C["tag"],
+                bg=C["card"],
                 fg=C["sub"],
                 hover=C["hover"],
-                padx=10,
-                pady=6,
+                padx=8,
+                pady=5,
                 font=("Segoe UI", 8, "bold"),
             )
-            pal_btn.pack(fill="x", padx=12, pady=(2, 4))
-        seg = tk.Frame(self.sidebar, bg=C["tag"], highlightbackground=C["border"], highlightthickness=1)
-        seg.pack(fill="x", padx=12, pady=(4, 14))
+            pal_btn.configure(highlightbackground=C["border"], highlightthickness=1)
+            pal_btn.pack(fill="x", padx=12, pady=(0, 6))
+        seg = tk.Frame(self.sidebar, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        seg.pack(fill="x", padx=12, pady=(0, 12))
         seg.grid_columnconfigure((0, 1), weight=1)
-        for col_idx, (mode_key, mode_lbl) in enumerate([("dark", "🌙  Dark"), ("light", "☀️  Light")]):
+        for col_idx, (mode_key, mode_lbl) in enumerate([("dark", "☾  Dark"), ("light", "☀  Light")]):
             active_m = (mode_key == "dark") if is_dark else (mode_key == "light")
-            m_bg = C["accent"] if active_m else C["tag"]
+            m_bg = C["accent"] if active_m else C["card"]
             m_fg = C["btn_fg_dark"] if active_m else C["sub"]
             m_btn = self._big_btn(
                 seg,
@@ -5552,9 +5779,9 @@ class App(tk.Tk):
                 bg=m_bg,
                 fg=m_fg,
                 hover=C["accent_hover"] if active_m else C["hover"],
-                padx=6,
-                pady=7,
-                font=("Segoe UI", 9, "bold" if active_m else "normal"),
+                padx=4,
+                pady=5,
+                font=("Segoe UI", 8, "bold" if active_m else "normal"),
             )
             m_btn.grid(row=0, column=col_idx, sticky="ew", padx=2, pady=2)
 
@@ -6172,21 +6399,26 @@ class App(tk.Tk):
     def _page_header(self, parent, title, subtitle="", row=0):
         C = self.C
         hdr = tk.Frame(parent, bg=C["bg"])
-        hdr.grid(row=row, column=0, sticky="ew", pady=(0, 12))
+        hdr.grid(row=row, column=0, sticky="ew", pady=(0, 8))
         hdr.grid_columnconfigure(0, weight=1)
-        tk.Label(hdr, text=title, font=("Segoe UI", 18, "bold"), bg=C["bg"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+        tk.Label(hdr, text=title, font=("Segoe UI", 16, "bold"), bg=C["bg"], fg=C["text"]).grid(row=0, column=0, sticky="w")
         if subtitle:
-            tk.Label(hdr, text=subtitle, font=("Segoe UI", 9), bg=C["bg"], fg=C["sub"]).grid(row=1, column=0, sticky="w", pady=(2, 0))
+            tk.Label(hdr, text=subtitle, font=("Segoe UI", 9), bg=C["bg"], fg=C["sub"]).grid(row=1, column=0, sticky="w", pady=(1, 0))
         return hdr
 
     # ── Tab: Main Dashboard ───────────────────────────────────────────────────
 
     def _tab_main(self, outer):
         C = self.C
-        outer.grid_rowconfigure(5, weight=1)
+        outer.grid_rowconfigure(6, weight=1, minsize=110)
+
+        # Optional In-App Update Notification Banner (row 0, hidden when up to date)
+        self._dash_update_bar = tk.Frame(outer, bg=C["card2"], highlightbackground=C["accent"], highlightthickness=1)
+        self._refresh_update_banner()
 
         # Header + Interactive Status Pill Bar (Queue / Speed / Health Diagnostics)
-        hdr = self._page_header(outer, "Dashboard", "Real-time multi-destination backup overview", row=0)
+        hdr = self._page_header(outer, "Dashboard", "Real-time multi-destination backup overview", row=1)
+        hdr.grid_configure(pady=(0, 8))
         pill_bar = tk.Frame(hdr, bg=C["bg"])
         pill_bar.grid(row=0, column=1, rowspan=2, sticky="e")
 
@@ -6194,11 +6426,11 @@ class App(tk.Tk):
             lbl = tk.Label(
                 pill_bar,
                 textvariable=var,
-                font=("Segoe UI", 9, "bold"),
-                bg=C["tag"],
+                font=("Segoe UI", 8, "bold"),
+                bg=C["card"],
                 fg=fg_clr,
-                padx=11,
-                pady=6,
+                padx=10,
+                pady=5,
                 highlightbackground=C["border"],
                 highlightthickness=1,
                 cursor="hand2",
@@ -6206,7 +6438,7 @@ class App(tk.Tk):
             lbl.pack(side="left", padx=(6, 0))
             lbl.bind("<Button-1>", lambda _e: cmd())
             lbl.bind("<Enter>", lambda _e, w=lbl: w.configure(bg=self.C["hover"]))
-            lbl.bind("<Leave>", lambda _e, w=lbl: w.configure(bg=self.C["tag"]))
+            lbl.bind("<Leave>", lambda _e, w=lbl: w.configure(bg=self.C["card"]))
             self._attach_tooltip(lbl, tip)
             return lbl
 
@@ -6223,19 +6455,19 @@ class App(tk.Tk):
         # Hero Status + Live Progress Bar card
         status_card = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         self._dash_status_card = status_card
-        status_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        status_card.grid(row=2, column=0, sticky="ew", pady=(0, 6))
         status_card.grid_columnconfigure(0, weight=1)
 
         self._dash_hero_accent = tk.Frame(status_card, bg=C["border"], height=3)
         self._dash_hero_accent.grid(row=0, column=0, sticky="ew")
 
         top_row = tk.Frame(status_card, bg=C["card"])
-        top_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(10, 4))
+        top_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(6, 2))
         top_row.grid_columnconfigure(1, weight=1)
-        self._dash_status_dot = tk.Label(top_row, text="●", font=("Segoe UI", 12, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
+        self._dash_status_dot = tk.Label(top_row, text="●", font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["done"] if self.running else C["sub"])
         self._dash_status_dot.grid(row=0, column=0, sticky="w", padx=(0, 6))
         self._dash_status_lbl = tk.Label(
-            top_row, textvariable=self.v_status, font=("Segoe UI", 13, "bold"),
+            top_row, textvariable=self.v_status, font=("Segoe UI", 12, "bold"),
             bg=C["card"], fg=C["done"] if self.running else C["sub"], anchor="w", width=1,
         )
         self._dash_status_lbl.grid(row=0, column=1, sticky="ew", padx=(0, 8))
@@ -6244,84 +6476,78 @@ class App(tk.Tk):
         age_days = parse_max_age_days(self.v_max_age_days.get())
         if age_days > 0:
             age_b = tk.Label(
-                hero_badges,
-                text=f"📅 ≤{age_days}d",
-                font=("Consolas", 8, "bold"),
-                bg=C["tag"],
-                fg=C["accent2"],
-                padx=8,
-                pady=3,
+                hero_badges, text=f"≤{age_days}d", font=("Consolas", 8, "bold"),
+                bg=C["tag"], fg=C["accent2"], padx=7, pady=2,
             )
-            age_b.pack(side="left", padx=(0, 6))
+            age_b.pack(side="left", padx=(0, 5))
             self._attach_tooltip(age_b, f"File Age Cutoff active: ignoring files older than {format_max_age_days(age_days)}")
         def_tid = parse_telegram_thread_id(self.v_telegram_thread_id.get())
         if def_tid is not None and self.v_telegram_enabled.get():
             tid_b = tk.Label(
-                hero_badges,
-                text=f"💬 Topic #{def_tid}",
-                font=("Consolas", 8, "bold"),
-                bg=C["tag"],
-                fg=C["accent"],
-                padx=8,
-                pady=3,
+                hero_badges, text=f"Topic #{def_tid}", font=("Consolas", 8, "bold"),
+                bg=C["tag"], fg=C["accent"], padx=7, pady=2,
             )
-            tid_b.pack(side="left", padx=(0, 6))
+            tid_b.pack(side="left", padx=(0, 5))
             self._attach_tooltip(tid_b, f"Telegram Supergroup Forum Topic #{def_tid} active")
         if self.v_split_large_files.get() and self.v_telegram_enabled.get():
             split_b = tk.Label(
-                hero_badges,
-                text=f"🧩 Split ≤{clamp_split_chunk_mb(self.v_split_chunk_mb.get())} MB",
-                font=("Consolas", 8, "bold"),
-                bg=C["tag"],
-                fg=C["purple"],
-                padx=8,
-                pady=3,
+                hero_badges, text=f"Split ≤{clamp_split_chunk_mb(self.v_split_chunk_mb.get())}M",
+                font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["purple"], padx=7, pady=2,
             )
-            split_b.pack(side="left", padx=(0, 6))
+            split_b.pack(side="left", padx=(0, 5))
             self._attach_tooltip(split_b, "Telegram Auto-Split is ON: files >50 MB are split into parts automatically")
         if self.v_drive_mirror_folders.get() and self.v_drive_enabled.get():
             mir_b = tk.Label(
+                hero_badges, text="Drive Tree", font=("Consolas", 8, "bold"),
+                bg=C["tag"], fg=C["accent2"], padx=7, pady=2,
+            )
+            mir_b.pack(side="left", padx=(0, 5))
+            self._attach_tooltip(mir_b, "Google Drive Folder Mirroring is ON: watched subfolders are preserved in Drive")
+        delay_s = parse_upload_delay_seconds(self.v_upload_delay_label.get())
+        if delay_s > 0:
+            del_b = tk.Label(
                 hero_badges,
-                text="🗂️ Drive Tree",
+                text=f"⏳ {format_upload_delay_compact(delay_s)} delay",
                 font=("Consolas", 8, "bold"),
                 bg=C["tag"],
-                fg=C["accent2"],
-                padx=8,
-                pady=3,
+                fg=C["accent"],
+                padx=7,
+                pady=2,
+                cursor="hand2",
             )
-            mir_b.pack(side="left", padx=(0, 6))
-            self._attach_tooltip(mir_b, "Google Drive Folder Mirroring is ON: watched subfolders are preserved in Drive")
+            del_b.pack(side="left", padx=(0, 5))
+            del_b.bind("<Button-1>", lambda _e: self._cycle_upload_delay())
+            self._dash_delay_badge = del_b
+            self._attach_tooltip(
+                del_b,
+                f"New files wait {format_upload_delay(delay_s)} before uploading so you can rename or edit them freely (click to cycle)",
+            )
         retry_m = parse_auto_retry_minutes(self.v_auto_retry_label.get())
         if retry_m > 0:
             ret_b = tk.Label(
-                hero_badges,
-                text=f"🩹 Retry {format_auto_retry_interval(retry_m)}",
-                font=("Consolas", 8, "bold"),
-                bg=C["tag"],
-                fg=C["warn"],
-                padx=8,
-                pady=3,
+                hero_badges, text=f"Retry {format_auto_retry_interval(retry_m)}",
+                font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["warn"], padx=7, pady=2,
             )
-            ret_b.pack(side="left", padx=(0, 6))
+            ret_b.pack(side="left", padx=(0, 5))
             self._attach_tooltip(ret_b, f"Auto-retry failed uploads every {format_auto_retry_interval(retry_m)}")
-        tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=10, pady=3, width=12, anchor="center").pack(side="left")
+        tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 8, "bold"), bg=C["tag"], fg=C["accent"], padx=8, pady=2, width=11, anchor="center").pack(side="left")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
-        mid_row.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 6))
+        mid_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 4))
         mid_row.grid_columnconfigure(0, weight=1)
-        tk.Label(mid_row, textvariable=self.v_current, font=("Segoe UI", 10), bg=C["card"], fg=C["text"], anchor="w", width=1).grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        tk.Label(mid_row, textvariable=self.v_eta, font=("Consolas", 9), bg=C["card"], fg=C["sub"], width=12, anchor="e").grid(row=0, column=1, sticky="e", padx=(4, 6))
-        tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"], width=4, anchor="e").grid(row=0, column=2, sticky="e")
+        tk.Label(mid_row, textvariable=self.v_current, font=("Segoe UI", 9), bg=C["card"], fg=C["text"], anchor="w", width=1).grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        tk.Label(mid_row, textvariable=self.v_eta, font=("Consolas", 8), bg=C["card"], fg=C["sub"], width=12, anchor="e").grid(row=0, column=1, sticky="e", padx=(4, 6))
+        tk.Label(mid_row, textvariable=self.v_progress_pct, font=("Consolas", 9, "bold"), bg=C["card"], fg=C["accent"], width=4, anchor="e").grid(row=0, column=2, sticky="e")
 
-        self.dash_progress = LiveProgressBar(status_card, C, height=10)
-        self.dash_progress.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.dash_progress = LiveProgressBar(status_card, C, height=6)
+        self.dash_progress.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 7))
         self.dash_progress.set_progress(self.current_progress)
         self._dash_context_bar = tk.Frame(status_card, bg=C["card2"])
         self._refresh_status_colors()
 
-        # Big Primary Action Controls
+        # Primary Action Controls
         ctrl = tk.Frame(outer, bg=C["bg"])
-        ctrl.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ctrl.grid(row=3, column=0, sticky="ew", pady=(0, 6))
         ctrl.grid_columnconfigure((0, 1, 2, 3), weight=1)
 
         self.btn_start_stop = self._big_btn(
@@ -6331,42 +6557,45 @@ class App(tk.Tk):
             bg=C["err"] if self.running else C["accent"],
             fg="white" if self.running else C["btn_fg_dark"],
             hover="#ef4444" if self.running else C["accent_hover"],
-            padx=16,
-            pady=12,
-            font=("Segoe UI", 11, "bold"),
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
         )
-        self.btn_start_stop.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.btn_start_stop.grid(row=0, column=0, sticky="ew", padx=(0, 5))
 
         pause_wrap = tk.Frame(ctrl, bg=C["bg"])
-        pause_wrap.grid(row=0, column=1, sticky="ew", padx=6)
+        pause_wrap.grid(row=0, column=1, sticky="ew", padx=5)
         pause_wrap.grid_columnconfigure(0, weight=1)
         self.btn_pause = self._big_btn(
             pause_wrap,
             "▶  Resume" if self.paused else "⏸  Pause",
             self._pause_resume,
-            bg=C["warn"] if self.paused else C["tag"],
+            bg=C["warn"] if self.paused else C["card"],
             fg=C["btn_fg_dark"] if self.paused else C["text"],
             hover=C["hover"],
             padx=10,
-            pady=12,
-            font=("Segoe UI", 10, "bold"),
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
             state="normal" if self.running else "disabled",
         )
+        self.btn_pause.configure(highlightbackground=C["border"], highlightthickness=1)
         self.btn_pause.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self._attach_tooltip(self.btn_pause, "Pause or resume active transfers (Ctrl+P)")
 
         self.btn_snooze = tk.Menubutton(
             pause_wrap,
-            text="⏱️ Snooze ▾",
-            bg=C["warn"] if self._snooze_paused else C["tag"],
+            text="Snooze ▾",
+            bg=C["warn"] if self._snooze_paused else C["card"],
             fg=C["btn_fg_dark"] if self._snooze_paused else C["text"],
             activebackground=C["hover"],
             activeforeground=C["text"],
             font=("Segoe UI", 9, "bold"),
             relief="flat",
             bd=0,
+            highlightbackground=C["border"],
+            highlightthickness=1,
             padx=10,
-            pady=12,
+            pady=6,
             cursor="hand2",
             direction="below",
         )
@@ -6381,44 +6610,45 @@ class App(tk.Tk):
             bd=0,
         )
         for s_lbl, s_mins in SNOOZE_CHOICES:
-            snooze_menu.add_command(label=f"⏱️  Snooze {s_lbl}", command=lambda m=s_mins: self._snooze_backup(m))
+            snooze_menu.add_command(label=f"Snooze {s_lbl}", command=lambda m=s_mins: self._snooze_backup(m))
         snooze_menu.add_separator()
-        snooze_menu.add_command(label="▶  Resume Now", command=self._cancel_snooze)
+        snooze_menu.add_command(label="Resume Now", command=self._cancel_snooze)
         self.btn_snooze.configure(menu=snooze_menu)
         self.btn_snooze.grid(row=0, column=1, sticky="ns")
         self._attach_tooltip(self.btn_snooze, "Temporarily snooze uploads with automatic resume countdown")
 
         btn_quick = self._big_btn(
             ctrl,
-            "⚡  Quick Upload File",
+            "↑  Quick Upload",
             self._quick_upload_file,
             bg=C["accent2"],
             fg="white",
             hover=C["accent2_hover"],
-            padx=14,
-            pady=12,
-            font=("Segoe UI", 10, "bold"),
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
         )
-        btn_quick.grid(row=0, column=2, sticky="ew", padx=6)
+        btn_quick.grid(row=0, column=2, sticky="ew", padx=5)
         self._attach_tooltip(btn_quick, "Pick one or more files to upload immediately (Ctrl+U)")
 
         btn_existing = self._big_btn(
             ctrl,
-            "📤  Upload Existing",
+            "↻  Scan Existing",
             self._upload_all,
-            bg=C["card2"],
+            bg=C["card"],
             fg=C["text"],
             hover=C["hover"],
-            padx=14,
-            pady=12,
-            font=("Segoe UI", 10, "bold"),
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9, "bold"),
         )
-        btn_existing.grid(row=0, column=3, sticky="ew", padx=(6, 0))
+        btn_existing.configure(highlightbackground=C["border"], highlightthickness=1)
+        btn_existing.grid(row=0, column=3, sticky="ew", padx=(5, 0))
         self._attach_tooltip(btn_existing, "Scan watched folders and queue unbacked files")
 
-        # Stat cards (interactive shortcuts to Activity & Queue / Statistics)
+        # Compact KPI Stat Strip
         sc = tk.Frame(outer, bg=C["bg"])
-        sc.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        sc.grid(row=4, column=0, sticky="ew", pady=(0, 6))
         sc.grid_columnconfigure((0, 1, 2, 3, 4, 5), weight=1)
         stat_specs = [
             ("UPLOADED", self.v_uploaded, C["done"], lambda: self._jump_to_queue_filter("Completed"), "Click to view completed uploads in Activity & Queue"),
@@ -6430,186 +6660,145 @@ class App(tk.Tk):
         ]
         for col, (lbl, var, clr, click_cmd, tip_text) in enumerate(stat_specs):
             f = tk.Frame(sc, bg=C["card"], highlightbackground=C["border"], highlightthickness=1, cursor="hand2")
-            f.grid(row=0, column=col, padx=(0 if col == 0 else 4, 0), sticky="ew")
-            top_bar = tk.Frame(f, bg=clr, height=3)
+            f.grid(row=0, column=col, padx=(0 if col == 0 else 5, 0), sticky="ew")
+            top_bar = tk.Frame(f, bg=clr, height=2)
             top_bar.pack(fill="x")
-            v_lbl = tk.Label(f, textvariable=var, font=("Consolas", 17, "bold"), bg=C["card"], fg=clr, cursor="hand2")
-            v_lbl.pack(pady=(8, 2))
+            v_lbl = tk.Label(f, textvariable=var, font=("Consolas", 13, "bold"), bg=C["card"], fg=clr, cursor="hand2")
+            v_lbl.pack(pady=(4, 0))
             t_lbl = tk.Label(f, text=lbl, font=("Segoe UI", 7, "bold"), bg=C["card"], fg=C["sub"], cursor="hand2")
-            t_lbl.pack(pady=(0, 10))
+            t_lbl.pack(pady=(0, 4))
             for w in (f, top_bar, v_lbl, t_lbl):
                 w.bind("<Button-1>", lambda _e, cmd=click_cmd: cmd())
                 w.bind("<Enter>", lambda _e, card=f, hc=clr: card.configure(highlightbackground=hc))
                 w.bind("<Leave>", lambda _e, card=f: card.configure(highlightbackground=self.C["border"]))
             self._attach_tooltip(f, tip_text)
 
-        # Middle row: Watching summary + Destination quick toggles + Speed Graph
+        # Middle row: Watching + Policy + Quick Tools  |  Upload Speed Graph
         mid = tk.Frame(outer, bg=C["bg"])
-        mid.grid(row=4, column=0, sticky="ew", pady=(0, 10))
-        mid.grid_columnconfigure(0, weight=1)
-        mid.grid_columnconfigure(1, weight=2)
+        mid.grid(row=5, column=0, sticky="ew", pady=(0, 6))
+        mid.grid_columnconfigure(0, weight=5)
+        mid.grid_columnconfigure(1, weight=6)
 
         left_col = tk.Frame(mid, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         watch_hdr = tk.Frame(left_col, bg=C["card"])
-        watch_hdr.pack(fill="x", padx=14, pady=(10, 2))
+        watch_hdr.pack(fill="x", padx=12, pady=(6, 1))
         tk.Label(watch_hdr, text="WATCHING", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
         btn_prev = self._big_btn(
-            watch_hdr,
-            "🔎 Preview Scan",
-            self._open_preview_scan,
-            bg=C["tag"],
-            fg=C["accent"],
-            padx=8,
-            pady=2,
-            font=("Segoe UI", 8, "bold"),
+            watch_hdr, "Preview Scan", self._open_preview_scan,
+            bg=C["tag"], fg=C["accent"], padx=8, pady=2, font=("Segoe UI", 8, "bold"),
         )
         btn_prev.pack(side="right")
         self._attach_tooltip(btn_prev, "Dry-run scan: see eligible, duplicate, and filtered files without uploading")
-        tk.Label(left_col, textvariable=self.v_folders_n, font=("Segoe UI", 15, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14)
-        tk.Label(left_col, textvariable=self.v_files_n, font=("Segoe UI", 10), bg=C["card"], fg=C["text"]).pack(anchor="w", padx=14, pady=(0, 2))
-        tk.Label(left_col, textvariable=self.v_coverage_n, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 4))
-        self._dash_cov_bar = tk.Canvas(left_col, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
-        self._dash_cov_bar.pack(fill="x", padx=14, pady=(0, 8))
+
+        sum_line = tk.Frame(left_col, bg=C["card"])
+        sum_line.pack(fill="x", padx=12, pady=(0, 1))
+        tk.Label(sum_line, textvariable=self.v_folders_n, font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        tk.Label(sum_line, text="  •  ", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack(side="left")
+        tk.Label(sum_line, textvariable=self.v_files_n, font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+        tk.Label(left_col, textvariable=self.v_coverage_n, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=12, pady=(0, 2))
+        self._dash_cov_bar = tk.Canvas(left_col, bg=C["prog_bg"], height=4, bd=0, highlightthickness=0)
+        self._dash_cov_bar.pack(fill="x", padx=12, pady=(0, 4))
         self._dash_cov_bar.bind("<Configure>", lambda _e: self._refresh_dash_coverage_bar())
         self._attach_tooltip(self._dash_cov_bar, "Overall backup coverage across all watched folders")
         self._refresh_dash_coverage_bar()
 
         dest_bar = tk.Frame(left_col, bg=C["card"])
-        dest_bar.pack(fill="x", padx=12, pady=(0, 10))
+        dest_bar.pack(fill="x", padx=10, pady=(0, 4))
         tg_on = self.v_telegram_enabled.get()
         gd_on = self.v_drive_enabled.get()
         self._big_btn(
             dest_bar,
-            "📡 Telegram: " + ("ON" if tg_on else "OFF"),
+            "Telegram: " + ("ON" if tg_on else "OFF"),
             lambda: self._toggle_destination("telegram"),
             bg=C["accent"] if tg_on else C["tag"],
             fg=C["btn_fg_dark"] if tg_on else C["sub"],
             hover=C["accent_hover"] if tg_on else C["hover"],
-            padx=8,
-            pady=6,
+            padx=6,
+            pady=3,
             font=("Segoe UI", 8, "bold"),
-        ).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        ).pack(side="left", expand=True, fill="x", padx=(0, 3))
         self._big_btn(
             dest_bar,
-            "☁️ Drive: " + ("ON" if gd_on else "OFF"),
+            "Drive: " + ("ON" if gd_on else "OFF"),
             lambda: self._toggle_destination("drive"),
             bg=C["accent2"] if gd_on else C["tag"],
             fg="white" if gd_on else C["sub"],
             hover=C["accent2_hover"] if gd_on else C["hover"],
-            padx=8,
-            pady=6,
+            padx=6,
+            pady=3,
             font=("Segoe UI", 8, "bold"),
-        ).pack(side="left", expand=True, fill="x", padx=(4, 0))
+        ).pack(side="left", expand=True, fill="x", padx=(3, 0))
 
-        # Active Policy Grid (3x2): Speed / Daily Quota / Priority / Quiet Hours / Auto-Rescan / Daily Schedule
+        # Active Policy Grid (3x2)
         pol_bar = tk.Frame(left_col, bg=C["card"])
-        pol_bar.pack(fill="x", padx=12, pady=(0, 6))
+        pol_bar.pack(fill="x", padx=10, pady=(0, 4))
         pol_bar.grid_columnconfigure((0, 1, 2), weight=1)
         cur_lim_txt = format_limit(self._current_limit())
         self._dash_speed_btn = self._big_btn(
-            pol_bar,
-            f"⚡ {cur_lim_txt}",
-            self._cycle_quick_speed,
-            bg=C["tag"],
-            fg=C["accent"] if self._current_limit() > 0 else C["text"],
-            padx=6,
-            pady=4,
-            font=("Segoe UI", 8, "bold"),
+            pol_bar, f"⚡ {cur_lim_txt}", self._cycle_quick_speed,
+            bg=C["tag"], fg=C["accent"] if self._current_limit() > 0 else C["text"],
+            padx=4, pady=3, font=("Segoe UI", 8, "bold"),
         )
-        self._dash_speed_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=(0, 4))
-        self._attach_tooltip(self._dash_speed_btn, "Click to cycle speed limit (Unlimited → 512 KB/s → 1 → 2 → 5 MB/s)")
+        self._dash_speed_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3), pady=(0, 3))
+        self._attach_tooltip(self._dash_speed_btn, "Click to cycle speed limit")
 
         cur_quota_mb = self._current_quota_mb()
-        q_lbl_txt = f"📊 Quota: {format_data_quota(cur_quota_mb)}"
         self._dash_quota_btn = self._big_btn(
-            pol_bar,
-            q_lbl_txt,
-            self._cycle_daily_quota,
-            bg=C["tag"],
-            fg=C["warn"] if cur_quota_mb > 0 else C["sub"],
-            padx=6,
-            pady=4,
-            font=("Segoe UI", 8, "bold" if cur_quota_mb > 0 else "normal"),
+            pol_bar, f"Quota: {format_data_quota(cur_quota_mb)}", self._cycle_daily_quota,
+            bg=C["tag"], fg=C["warn"] if cur_quota_mb > 0 else C["sub"],
+            padx=4, pady=3, font=("Segoe UI", 8, "bold" if cur_quota_mb > 0 else "normal"),
         )
-        self._dash_quota_btn.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 4))
-        self._attach_tooltip(self._dash_quota_btn, "Click to cycle Daily Upload Quota (Off → 250 MB → 500 MB → 1 → 2 → 5 → 10 GB)")
+        self._dash_quota_btn.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 3))
+        self._attach_tooltip(self._dash_quota_btn, "Click to cycle Daily Upload Quota")
 
         prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
-        prio_tag = {"fifo": "📶 FIFO", "smallest": "📶 Smallest", "largest": "📶 Largest"}.get(prio_mode, "📶 FIFO")
+        prio_tag = {"fifo": "FIFO", "smallest": "Smallest", "largest": "Largest"}.get(prio_mode, "FIFO")
         self._dash_prio_btn = self._big_btn(
-            pol_bar,
-            prio_tag,
-            self._cycle_queue_priority,
-            bg=C["tag"],
-            fg=C["purple"] if prio_mode != "fifo" else C["sub"],
-            padx=6,
-            pady=4,
-            font=("Segoe UI", 8, "bold" if prio_mode != "fifo" else "normal"),
+            pol_bar, prio_tag, self._cycle_queue_priority,
+            bg=C["tag"], fg=C["purple"] if prio_mode != "fifo" else C["sub"],
+            padx=4, pady=3, font=("Segoe UI", 8, "bold" if prio_mode != "fifo" else "normal"),
         )
-        self._dash_prio_btn.grid(row=0, column=2, sticky="ew", padx=(3, 0), pady=(0, 4))
-        self._attach_tooltip(self._dash_prio_btn, "Click to cycle upload queue order: FIFO → Smallest First → Largest First")
+        self._dash_prio_btn.grid(row=0, column=2, sticky="ew", padx=(3, 0), pady=(0, 3))
+        self._attach_tooltip(self._dash_prio_btn, "Click to cycle queue priority order")
 
-        qh_txt = f"🌙 {self.v_quiet_start.get()}–{self.v_quiet_end.get()}" if self.v_quiet_enabled.get() else "🌙 Quiet: Off"
-        qh_btn = self._big_btn(
-            pol_bar,
-            qh_txt,
-            lambda: self._switch_tab("settings"),
-            bg=C["tag"],
-            fg=C["purple"] if self.v_quiet_enabled.get() else C["sub"],
-            padx=6,
-            pady=4,
-            font=("Segoe UI", 8),
-        )
-        qh_btn.grid(row=1, column=0, sticky="ew", padx=(0, 3))
-        rescan_mins = parse_rescan_interval(self.v_auto_rescan_label.get())
-        rs_txt = f"🔄 {format_rescan_interval(rescan_mins)}" if rescan_mins > 0 else "🔄 Rescan: Off"
+        qh_txt = f"Quiet {self.v_quiet_start.get()}–{self.v_quiet_end.get()}" if self.v_quiet_enabled.get() else "Quiet: Off"
         self._big_btn(
-            pol_bar,
-            rs_txt,
-            lambda: self._switch_tab("settings"),
-            bg=C["tag"],
-            fg=C["accent2"] if rescan_mins > 0 else C["sub"],
-            padx=6,
-            pady=4,
-            font=("Segoe UI", 8),
+            pol_bar, qh_txt, lambda: self._switch_tab("settings"),
+            bg=C["tag"], fg=C["purple"] if self.v_quiet_enabled.get() else C["sub"],
+            padx=4, pady=3, font=("Segoe UI", 8),
+        ).grid(row=1, column=0, sticky="ew", padx=(0, 3))
+        rescan_mins = parse_rescan_interval(self.v_auto_rescan_label.get())
+        rs_txt = f"Scan {format_rescan_interval(rescan_mins)}" if rescan_mins > 0 else "Rescan: Off"
+        self._big_btn(
+            pol_bar, rs_txt, lambda: self._switch_tab("settings"),
+            bg=C["tag"], fg=C["accent2"] if rescan_mins > 0 else C["sub"],
+            padx=4, pady=3, font=("Segoe UI", 8),
         ).grid(row=1, column=1, sticky="ew", padx=2)
         sched_on = self.v_sched_scan_enabled.get() and parse_hhmm(self.v_sched_scan_time.get()) is not None
-        sched_txt = f"🗓️ {self.v_sched_scan_time.get().strip()}" if sched_on else "🗓️ Daily: Off"
+        sched_txt = f"Daily {self.v_sched_scan_time.get().strip()}" if sched_on else "Daily: Off"
         sched_btn = self._big_btn(
-            pol_bar,
-            sched_txt,
-            lambda: self._switch_tab("settings"),
-            bg=C["tag"],
-            fg=C["done"] if sched_on else C["sub"],
-            padx=6,
-            pady=4,
-            font=("Segoe UI", 8, "bold" if sched_on else "normal"),
+            pol_bar, sched_txt, lambda: self._switch_tab("settings"),
+            bg=C["tag"], fg=C["done"] if sched_on else C["sub"],
+            padx=4, pady=3, font=("Segoe UI", 8, "bold" if sched_on else "normal"),
         )
         sched_btn.grid(row=1, column=2, sticky="ew", padx=(3, 0))
         self._attach_tooltip(sched_btn, "Daily scheduled auto-scan time — click to configure in Settings")
 
-        # Dashboard Quick Tools Strip (instant access to core analyzers & Filtered Zip)
+        # Compact Quick Tools Strip
         tools_bar = tk.Frame(left_col, bg=C["card"])
-        tools_bar.pack(fill="x", padx=12, pady=(0, 10))
+        tools_bar.pack(fill="x", padx=10, pady=(0, 6))
         self._dash_tools_bar = tools_bar
         for idx_t, (t_lbl, t_cmd, t_fg, t_tip) in enumerate([
-            ("📋 Pending", self._open_pending_explorer, C["accent"], "Inspect unbacked pending files"),
-            ("🔄 Modified", self._open_modified_detector, C["warn"], "Detect tracked files modified since backup (Ctrl+M)"),
-            ("🧬 Dupes", self._open_duplicate_finder, C["purple"], "Find local duplicate files"),
-            ("📊 Storage", self._open_storage_analyzer, C["accent2"], "Analyze disk footprint & >50 MB files"),
-            ("📦 Zip", self._zip_and_upload_folder, C["done"], "Compress a folder (respecting filters) & upload immediately (Ctrl+Shift+Z)"),
+            ("Pending", self._open_pending_explorer, C["accent"], "Inspect unbacked pending files"),
+            ("Modified", self._open_modified_detector, C["warn"], "Detect tracked files modified since backup (Ctrl+M)"),
+            ("Dupes", self._open_duplicate_finder, C["purple"], "Find local duplicate files"),
+            ("Storage", self._open_storage_analyzer, C["accent2"], "Analyze disk footprint & >50 MB files"),
+            ("Zip", self._zip_and_upload_folder, C["done"], "Compress a folder (respecting filters) & upload (Ctrl+Shift+Z)"),
         ]):
             tb = self._big_btn(
-                tools_bar,
-                t_lbl,
-                t_cmd,
-                bg=C["card2"],
-                fg=t_fg,
-                hover=C["hover"],
-                padx=5,
-                pady=4,
-                font=("Segoe UI", 8, "bold"),
+                tools_bar, t_lbl, t_cmd, bg=C["card2"], fg=t_fg, hover=C["hover"],
+                padx=4, pady=3, font=("Segoe UI", 8, "bold"),
             )
             tb.pack(side="left", expand=True, fill="x", padx=(0 if idx_t == 0 else 3, 0))
             self._attach_tooltip(tb, t_tip)
@@ -6617,58 +6806,52 @@ class App(tk.Tk):
         gc = tk.Frame(mid, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         gc.grid(row=0, column=1, sticky="nsew")
         gh = tk.Frame(gc, bg=C["card"])
-        gh.pack(fill="x", padx=14, pady=(10, 2))
+        gh.pack(fill="x", padx=12, pady=(8, 2))
         tk.Label(gh, text="UPLOAD SPEED", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
         tk.Label(gh, textvariable=self.v_speed, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["accent"]).pack(side="right")
-        self.graph = SpeedGraph(gc, C, height=88)
+        self.graph = SpeedGraph(gc, C, height=78)
         self.graph.pack(fill="both", expand=True, padx=10, pady=(2, 4))
         for v in self.speed_hist:
             self.graph.push(v)
         g_foot = tk.Frame(gc, bg=C["card2"])
-        g_foot.pack(fill="x", padx=10, pady=(0, 10))
-        tk.Label(g_foot, text="AVG:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(8, 2), pady=4)
-        tk.Label(g_foot, textvariable=self.v_avg_speed, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["text"]).pack(side="left", padx=(0, 12), pady=4)
-        tk.Label(g_foot, text="PEAK:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(0, 2), pady=4)
-        tk.Label(g_foot, textvariable=self.v_peak_speed, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["accent2"]).pack(side="left", padx=(0, 12), pady=4)
-        tk.Label(g_foot, text="TODAY:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(0, 2), pady=4)
-        tk.Label(g_foot, textvariable=self.v_today_data, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["purple"]).pack(side="left", pady=4)
+        g_foot.pack(fill="x", padx=10, pady=(0, 6))
+        tk.Label(g_foot, text="AVG", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(8, 3), pady=4)
+        tk.Label(g_foot, textvariable=self.v_avg_speed, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["text"]).pack(side="left", padx=(0, 14), pady=4)
+        tk.Label(g_foot, text="PEAK", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(0, 3), pady=4)
+        tk.Label(g_foot, textvariable=self.v_peak_speed, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["accent2"]).pack(side="left", pady=4)
         self.v_limit_badge.set(f"Limit: {cur_lim_txt}")
-        tk.Label(g_foot, textvariable=self.v_limit_badge, font=("Consolas", 8), bg=C["card2"], fg=C["sub"]).pack(side="right", padx=(0, 8), pady=4)
+        tk.Label(g_foot, textvariable=self.v_limit_badge, font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="right", padx=(8, 8), pady=4)
 
         self._dash_quota_row = tk.Frame(gc, bg=C["card"])
         self._refresh_dashboard_quota_meter()
 
-        # Live Activity Log
+        # Live Activity Log (guaranteed visible above the fold with themed scrollbar)
         lf = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        lf.grid(row=5, column=0, sticky="nsew")
+        lf.grid(row=6, column=0, sticky="nsew")
         lf.grid_rowconfigure(1, weight=1)
         lf.grid_columnconfigure(0, weight=1)
         lh = tk.Frame(lf, bg=C["card"])
-        lh.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        lh.grid(row=0, column=0, sticky="ew", padx=12, pady=(7, 4))
         tk.Label(lh, text="LIVE ACTIVITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="left")
         err_only = bool(self._dash_log_errors_only.get())
         self._dash_log_err_btn = self._big_btn(
             lh,
-            "⚠ Errors Only" if err_only else "All Events",
+            "Errors Only" if err_only else "All Events",
             self._toggle_dash_log_errors,
             bg=C["err"] if err_only else C["tag"],
             fg="white" if err_only else C["sub"],
             hover="#ef4444" if err_only else C["hover"],
-            padx=9,
-            pady=3,
+            padx=8,
+            pady=2,
             font=("Segoe UI", 8, "bold" if err_only else "normal"),
         )
         self._dash_log_err_btn.pack(side="left", padx=(10, 0))
         self._attach_tooltip(self._dash_log_err_btn, "Toggle between all live log events and warnings/errors only")
-        self._big_btn(lh, "Clear", self._clear_log, bg=C["tag"], fg=C["sub"], padx=10, pady=3, font=("Segoe UI", 8)).pack(side="right")
-        self._big_btn(lh, "📋 Copy", self._copy_log, bg=C["tag"], fg=C["text"], padx=10, pady=3, font=("Segoe UI", 8)).pack(side="right", padx=(0, 6))
-        self._big_btn(lh, "📋 Full Queue →", lambda: self._switch_tab("activity"), bg=C["tag"], fg=C["accent"], padx=10, pady=3, font=("Segoe UI", 8, "bold")).pack(side="right", padx=(0, 6))
-        self.log_box = scrolledtext.ScrolledText(
-            lf, bg=C["bg"], fg=C["text"], font=("Consolas", 9), relief="flat", bd=0, state="disabled", wrap="word"
-        )
-        self.log_box.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
-        for tg, cl in [("done", C["done"]), ("accent2", C["accent2"]), ("warn", C["warn"]), ("err", C["err"]), ("sub", C["sub"]), ("accent", C["accent"])]:
-            self.log_box.tag_configure(tg, foreground=cl)
+        self._big_btn(lh, "Clear", self._clear_log, bg=C["tag"], fg=C["sub"], padx=8, pady=2, font=("Segoe UI", 8)).pack(side="right")
+        self._big_btn(lh, "Copy", self._copy_log, bg=C["tag"], fg=C["text"], padx=8, pady=2, font=("Segoe UI", 8)).pack(side="right", padx=(0, 5))
+        self._big_btn(lh, "Full Queue →", lambda: self._switch_tab("activity"), bg=C["tag"], fg=C["accent"], padx=9, pady=2, font=("Segoe UI", 8, "bold")).pack(side="right", padx=(0, 5))
+        log_wrap, self.log_box = self._make_themed_log_box(lf, font=("Consolas", 9), height=5)
+        log_wrap.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
         self._repopulate_log()
 
     # ── Tab: Backup Sources (Scrollable + Per-folder Pause/Explorer/Scan) ─────
@@ -6676,37 +6859,47 @@ class App(tk.Tk):
     def _tab_folders(self, outer):
         C = self.C
         outer.grid_rowconfigure(1, weight=1)
-        hdr = self._page_header(outer, "Backup Sources", "Manage watched folders — pause, open in Explorer, or scan individually", row=0)
+        hdr = self._page_header(outer, "Backup Sources", "Manage watched folders, routing, ignore rules, and live coverage", row=0)
         btn_bar = tk.Frame(hdr, bg=C["bg"])
         btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
+
+        tools_mb = tk.Menubutton(
+            btn_bar,
+            text="Tools ▾",
+            bg=C["card"],
+            fg=C["text"],
+            activebackground=C["hover"],
+            activeforeground=C["text"],
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            bd=0,
+            highlightbackground=C["border"],
+            highlightthickness=1,
+            padx=12,
+            pady=7,
+            cursor="hand2",
+            direction="below",
+        )
+        t_menu = tk.Menu(
+            tools_mb, tearoff=0, bg=C["card"], fg=C["text"],
+            activebackground=C["active_nav"], activeforeground=C["accent"], relief="flat", bd=0,
+        )
+        t_menu.add_command(label="Preview Scan (Dry Run)", command=self._open_preview_scan)
+        t_menu.add_command(label="Pending Files Explorer", command=self._open_pending_explorer)
+        t_menu.add_command(label="Detect Modified Files (Ctrl+M)", command=self._open_modified_detector)
+        t_menu.add_command(label="Duplicate Files Finder", command=self._open_duplicate_finder)
+        t_menu.add_command(label="Storage Footprint Map", command=self._open_storage_analyzer)
+        tools_mb.configure(menu=t_menu)
+        tools_mb.pack(side="left", padx=(0, 6))
+
         self._big_btn(
-            btn_bar, "📊  Storage Map", self._open_storage_analyzer,
-            bg=C["tag"], fg=C["accent2"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 5))
-        self._big_btn(
-            btn_bar, "🔄  Modified", self._open_modified_detector,
-            bg=C["tag"], fg=C["warn"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 5))
-        self._big_btn(
-            btn_bar, "🧬  Duplicates", self._open_duplicate_finder,
-            bg=C["tag"], fg=C["purple"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 5))
-        self._big_btn(
-            btn_bar, "📋  Pending", self._open_pending_explorer,
-            bg=C["tag"], fg=C["accent"], hover=C["hover"], padx=10, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 5))
-        self._big_btn(
-            btn_bar, "🔎  Preview Scan", self._open_preview_scan,
-            bg=C["tag"], fg=C["text"], hover=C["hover"], padx=12, pady=9, font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 6))
-        self._big_btn(
-            btn_bar, "➕  Add Folder", self._add_folder_dash,
-            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=9, font=("Segoe UI", 10, "bold"),
-        ).pack(side="left", padx=(0, 6))
+            btn_bar, "＋  Add Folder", self._add_folder_dash,
+            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=7, font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=(0, 6 if self.running else 0))
         if self.running:
             self._big_btn(
-                btn_bar, "🔄  Restart Watchers", self._restart_backup,
-                bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=9, font=("Segoe UI", 9, "bold"),
+                btn_bar, "↻  Restart", self._restart_backup,
+                bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=7, font=("Segoe UI", 9, "bold"),
             ).pack(side="left")
 
         sf = ScrollableFrame(outer, bg=C["bg"])
@@ -6721,7 +6914,7 @@ class App(tk.Tk):
         if not self.watch_folders:
             empty = tk.Frame(frame, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
             empty.grid(row=0, column=0, sticky="ew", pady=8)
-            tk.Label(empty, text="📁  No folders added yet. Click 'Add Folder' to begin backing up.", font=("Segoe UI", 11), bg=C["card"], fg=C["sub"], pady=30).pack()
+            tk.Label(empty, text="No folders added yet. Click 'Add Folder' to start watching.", font=("Segoe UI", 11), bg=C["card"], fg=C["sub"], pady=32).pack()
             return
         sum_card = tk.Frame(frame, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
         sum_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
@@ -6731,19 +6924,14 @@ class App(tk.Tk):
         tk.Label(sum_left, text=f"{self.v_folders_n.get()}  •  {self.v_files_n.get()}", font=("Segoe UI", 10, "bold"), bg=C["card2"], fg=C["text"]).pack(side="left")
         tk.Label(sum_left, textvariable=self.v_coverage_n, font=("Segoe UI", 9, "bold"), bg=C["card2"], fg=C["accent"]).pack(side="left", padx=(12, 0))
         self._big_btn(
-            sum_card,
-            "📋  Inspect All Pending",
-            self._open_pending_explorer,
-            bg=C["tag"],
-            fg=C["accent"],
-            padx=10,
-            pady=4,
-            font=("Segoe UI", 8, "bold"),
+            sum_card, "Inspect All Pending", self._open_pending_explorer,
+            bg=C["tag"], fg=C["accent"], padx=10, pady=4, font=("Segoe UI", 8, "bold"),
         ).grid(row=0, column=1, sticky="e", padx=12, pady=6)
 
         for i, folder in enumerate(self.watch_folders, start=1):
             is_paused = folder in self.paused_folders
             exists = os.path.isdir(folder)
+            accent_c = C["warn"] if is_paused else (C["done"] if exists else C["err"])
             card = tk.Frame(
                 frame,
                 bg=C["card"],
@@ -6751,58 +6939,50 @@ class App(tk.Tk):
                 highlightthickness=1,
             )
             card.grid(row=i, column=0, sticky="ew", pady=5)
-            card.grid_columnconfigure(1, weight=1)
+            card.grid_columnconfigure(0, weight=1)
 
-            tk.Label(card, text="⏸️" if is_paused else ("📁" if exists else "⚠️"), font=("Segoe UI Emoji", 18), bg=C["card"]).grid(row=0, column=0, padx=(14, 10), pady=14)
+            tk.Frame(card, bg=accent_c, height=3).grid(row=0, column=0, sticky="ew")
 
-            info = tk.Frame(card, bg=C["card"])
-            info.grid(row=0, column=1, sticky="ew", pady=10)
-            tk.Label(info, text=folder, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["text"], anchor="w").pack(anchor="w")
+            # Row 1: Full readable folder path + status badge
+            r1 = tk.Frame(card, bg=C["card"])
+            r1.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 2))
+            r1.grid_columnconfigure(0, weight=1)
+            tk.Label(r1, text=folder, font=("Consolas", 10, "bold"), bg=C["card"], fg=C["text"], anchor="w", width=1).grid(row=0, column=0, sticky="ew", padx=(0, 10))
+            st_txt = "Paused" if is_paused else ("Active" if exists else "Folder missing")
+            tk.Label(r1, text=f"●  {st_txt}", font=("Segoe UI", 8, "bold"), bg=C["tag"], fg=accent_c, padx=8, pady=2).grid(row=0, column=1, sticky="e")
+
+            # Row 2: Metadata, rules/topic badges, and coverage meter
             fc_val = self.folder_counts.get(folder)
             fc_txt = f"{fc_val:,} files" if isinstance(fc_val, int) else "Counting…"
             cov = self.folder_coverage.get(folder)
-            st_txt = "Paused" if is_paused else ("Active" if exists else "Folder missing")
-            st_clr = C["warn"] if is_paused else (C["done"] if exists else C["err"])
-            meta = tk.Frame(info, bg=C["card"])
-            meta.pack(anchor="w", pady=(3, 0))
-            tk.Label(meta, text=f"● {st_txt}", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=st_clr).pack(side="left", padx=(0, 10))
+            meta = tk.Frame(card, bg=C["card"])
+            meta.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 4))
             tk.Label(meta, text=fc_txt, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
-            f_tid = parse_telegram_thread_id(self.folder_threads.get(folder))
-            if f_tid is not None:
-                tk.Label(
-                    meta,
-                    text=f"💬 Topic #{f_tid}",
-                    font=("Consolas", 8, "bold"),
-                    bg=C["tag"],
-                    fg=C["accent"],
-                    padx=6,
-                    pady=1,
-                ).pack(side="left", padx=(8, 0))
-            f_rules = parse_ignore_patterns(self.folder_ignore_patterns.get(folder, []))
-            if f_rules:
-                tk.Label(
-                    meta,
-                    text=f"🛡️ {len(f_rules)} rule{'s' if len(f_rules) != 1 else ''}",
-                    font=("Consolas", 8, "bold"),
-                    bg=C["tag"],
-                    fg=C["purple"],
-                    padx=6,
-                    pady=1,
-                ).pack(side="left", padx=(6, 0))
             if isinstance(cov, dict) and exists:
                 elig = cov.get("eligible_files", 0)
                 backed = cov.get("backed_up_files", 0)
                 pend = cov.get("pending_files", 0)
                 pct = float(cov.get("coverage_pct", 0.0))
                 if elig > 0:
-                    cov_txt = f"•  {backed:,}/{elig:,} backed up ({pct:.0f}%)" + (f" • {pend:,} pending" if pend else "")
+                    cov_txt = f"  •  {backed:,}/{elig:,} backed up ({pct:.0f}%)" + (f" • {pend:,} pending" if pend else "")
                     cov_clr = C["done"] if pend == 0 else C["accent2"]
                 else:
-                    cov_txt = "•  0 eligible files"
+                    cov_txt = "  •  0 eligible files"
                     cov_clr = C["sub"]
-                tk.Label(meta, text=cov_txt, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=cov_clr).pack(side="left", padx=(10, 0))
-                cov_bar = tk.Canvas(info, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
-                cov_bar.pack(fill="x", pady=(6, 0), padx=(0, 16))
+                tk.Label(meta, text=cov_txt, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=cov_clr).pack(side="left")
+            f_tid = parse_telegram_thread_id(self.folder_threads.get(folder))
+            if f_tid is not None:
+                tk.Label(meta, text=f"Topic #{f_tid}", font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["accent"], padx=6, pady=1).pack(side="left", padx=(8, 0))
+            f_rules = parse_ignore_patterns(self.folder_ignore_patterns.get(folder, []))
+            if f_rules:
+                tk.Label(meta, text=f"{len(f_rules)} ignore rule{'s' if len(f_rules) != 1 else ''}", font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["purple"], padx=6, pady=1).pack(side="left", padx=(6, 0))
+
+            if isinstance(cov, dict) and exists:
+                elig = cov.get("eligible_files", 0)
+                pend = cov.get("pending_files", 0)
+                pct = float(cov.get("coverage_pct", 0.0))
+                cov_bar = tk.Canvas(card, bg=C["prog_bg"], height=5, bd=0, highlightthickness=0)
+                cov_bar.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 8))
                 fill_clr = C["done"] if (elig > 0 and pend == 0) else (C["accent2"] if elig > 0 else C["border"])
                 ratio = max(0.0, min(1.0, pct / 100.0)) if elig > 0 else 0.0
                 cov_bar.bind(
@@ -6812,8 +6992,9 @@ class App(tk.Tk):
                     ),
                 )
 
-            actions = tk.Frame(card, bg=C["card"])
-            actions.grid(row=0, column=2, sticky="e", padx=12, pady=10)
+            # Row 3: Clean full-width action toolbar (never squeezes folder path!)
+            actions = tk.Frame(card, bg=C["card2"])
+            actions.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 10))
             dest_mode = normalize_folder_dest_mode(self.folder_destinations.get(folder, "both"))
             f_tg, f_gd = resolve_folder_route(
                 folder,
@@ -6821,85 +7002,54 @@ class App(tk.Tk):
                 tg_enabled=self.v_telegram_enabled.get(),
                 drive_enabled=self.v_drive_enabled.get(),
             )
-            dest_icon = "📡+☁️" if dest_mode == "both" else ("📡" if dest_mode == "telegram" else "☁️")
             dest_fg = C["warn"] if (not f_tg and not f_gd) else (C["accent"] if dest_mode == "telegram" else (C["accent2"] if dest_mode == "drive" else C["text"]))
             dest_btn = self._big_btn(
                 actions,
-                f"{dest_icon} {format_folder_dest_label(dest_mode)}",
+                format_folder_dest_label(dest_mode),
                 lambda f=folder: self._cycle_folder_dest(f),
-                bg=C["tag"],
-                fg=dest_fg,
-                padx=9,
-                pady=6,
-                font=("Segoe UI", 8, "bold"),
+                bg=C["tag"], fg=dest_fg, padx=10, pady=5, font=("Segoe UI", 8, "bold"),
             )
-            dest_btn.pack(side="left", padx=3)
-            self._attach_tooltip(dest_btn, "Click to cycle per-folder destination: TG + Drive → Telegram Only → Drive Only")
+            dest_btn.pack(side="left", padx=(6, 4), pady=5)
+            self._attach_tooltip(dest_btn, "Click to cycle destination: TG + Drive → Telegram Only → Drive Only")
             rules_btn = self._big_btn(
                 actions,
-                "⚙️ Rules",
+                "⚙ Rules",
                 lambda f=folder: self._open_folder_rules(f),
-                bg=C["tag"],
-                fg=C["purple"] if (f_rules or f_tid is not None) else C["text"],
-                padx=9,
-                pady=6,
-                font=("Segoe UI", 8, "bold" if (f_rules or f_tid is not None) else "normal"),
+                bg=C["tag"], fg=C["purple"] if (f_rules or f_tid is not None) else C["text"],
+                padx=10, pady=5, font=("Segoe UI", 8, "bold" if (f_rules or f_tid is not None) else "normal"),
             )
-            rules_btn.pack(side="left", padx=3)
-            self._attach_tooltip(rules_btn, "Configure folder-specific ignore rules, Telegram Topic ID, and destination routing")
+            rules_btn.pack(side="left", padx=4, pady=5)
+            self._attach_tooltip(rules_btn, "Configure folder ignore patterns, Telegram Topic ID, and routing")
             pend_n = int(cov.get("pending_files", 0)) if isinstance(cov, dict) else 0
-            pend_lbl = f"📋 Pending ({pend_n:,})" if pend_n > 0 else "📋 Pending"
+            pend_lbl = f"Pending ({pend_n:,})" if pend_n > 0 else "Pending"
             self._big_btn(
-                actions,
-                pend_lbl,
+                actions, pend_lbl,
                 lambda f=folder: self._open_pending_explorer([f], title=f"Pending Files — {os.path.basename(f) or f}"),
-                bg=C["tag"],
-                fg=C["accent"] if pend_n > 0 else C["text"],
-                padx=10,
-                pady=6,
-                font=("Segoe UI", 9, "bold" if pend_n > 0 else "normal"),
-            ).pack(side="left", padx=3)
+                bg=C["tag"], fg=C["accent"] if pend_n > 0 else C["text"],
+                padx=10, pady=5, font=("Segoe UI", 8, "bold" if pend_n > 0 else "normal"),
+            ).pack(side="left", padx=4, pady=5)
             self._big_btn(
-                actions,
-                "▶ Resume" if is_paused else "⏸ Pause",
+                actions, "▶ Resume" if is_paused else "⏸ Pause",
                 lambda f=folder: self._toggle_folder_pause(f),
                 bg=C["warn"] if is_paused else C["tag"],
                 fg=C["btn_fg_dark"] if is_paused else C["text"],
-                padx=10,
-                pady=6,
-                font=("Segoe UI", 9, "bold"),
-            ).pack(side="left", padx=3)
+                padx=10, pady=5, font=("Segoe UI", 8, "bold"),
+            ).pack(side="left", padx=4, pady=5)
             self._big_btn(
-                actions,
-                "📂 Explorer",
+                actions, "Explorer",
                 lambda f=folder: self._open_folder_explorer(f),
-                bg=C["tag"],
-                fg=C["text"],
-                padx=10,
-                pady=6,
-                font=("Segoe UI", 9),
-            ).pack(side="left", padx=3)
+                bg=C["tag"], fg=C["text"], padx=10, pady=5, font=("Segoe UI", 8),
+            ).pack(side="left", padx=4, pady=5)
             self._big_btn(
-                actions,
-                "🔍 Scan",
-                lambda f=folder: self._scan_single_folder(f),
-                bg=C["accent2"],
-                fg="white",
-                hover=C["accent2_hover"],
-                padx=10,
-                pady=6,
-                font=("Segoe UI", 9, "bold"),
-            ).pack(side="left", padx=3)
-            self._big_btn(
-                actions,
-                "✕",
+                actions, "✕",
                 lambda x=i - 1: self._rm_folder_dash(x),
-                bg=C["tag"],
-                fg=C["err"],
-                padx=10,
-                pady=6,
-                font=("Segoe UI", 9, "bold"),
-            ).pack(side="left", padx=(3, 0))
+                bg=C["tag"], fg=C["err"], padx=10, pady=5, font=("Segoe UI", 8, "bold"),
+            ).pack(side="right", padx=(4, 6), pady=5)
+            self._big_btn(
+                actions, "↻ Scan",
+                lambda f=folder: self._scan_single_folder(f),
+                bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=5, font=("Segoe UI", 8, "bold"),
+            ).pack(side="right", padx=4, pady=5)
 
     def _add_folder_dash(self):
         f = filedialog.askdirectory(title="Select folder to watch")
@@ -7090,9 +7240,14 @@ class App(tk.Tk):
 
     def _tab_destinations(self, outer):
         C = self.C
+        outer.grid_rowconfigure(1, weight=1)
         self._page_header(outer, "Destinations", "Enable Telegram, Google Drive, or both simultaneously", row=0)
-        holder = tk.Frame(outer, bg=C["bg"])
-        holder.grid(row=1, column=0, sticky="ew")
+        sf = ScrollableFrame(outer, bg=C["bg"])
+        sf.grid(row=1, column=0, sticky="nsew")
+        body = sf.inner
+
+        holder = tk.Frame(body, bg=C["bg"])
+        holder.grid(row=0, column=0, sticky="ew")
         holder.grid_columnconfigure((0, 1), weight=1)
         snap = self.stats.snapshot()
         by_dest = snap["data"].get("by_destination", {})
@@ -7103,40 +7258,35 @@ class App(tk.Tk):
         gd_cap_txt = "Unlimited size • 4 MB chunks • Folder tree" if mirror_on else "Unlimited size • 4 MB chunks"
         cards = [
             (
-                "📡  Telegram Backup", "telegram", "Telegram", self.v_telegram_enabled, C["accent"],
-                "Bot API with persistent HTTPX pooling, live streaming progress, HTML-escaped captions, and optional >50 MB auto-split.",
+                "Telegram Backup", "telegram", "Telegram", self.v_telegram_enabled, C["accent"],
+                "Bot API with persistent HTTPX pooling, live streaming progress, HTML captions, and optional >50 MB auto-split.",
                 tg_cap_txt,
             ),
             (
-                "☁️  Google Drive Backup", "drive", "Google Drive", self.v_drive_enabled, C["accent2"],
-                "Local desktop OAuth with adaptive 4 MB unlimited resumable chunks and unlimited file sizes.",
+                "Google Drive Backup", "drive", "Google Drive", self.v_drive_enabled, C["accent2"],
+                "Local desktop OAuth with adaptive 4 MB resumable chunks, unlimited file sizes, and optional folder mirroring.",
                 gd_cap_txt,
             ),
         ]
         for col, (title, which, dest_key, var, color, desc, cap_txt) in enumerate(cards):
             card = tk.Frame(holder, bg=C["card"], highlightbackground=color if var.get() else C["border"], highlightthickness=1)
-            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 8 if col == 0 else 0))
+            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 6, 6 if col == 0 else 0))
             card.grid_columnconfigure(0, weight=1)
             tk.Frame(card, bg=color if var.get() else C["border"], height=3).grid(row=0, column=0, sticky="ew")
             top_hdr = tk.Frame(card, bg=C["card"])
-            top_hdr.grid(row=1, column=0, sticky="ew", padx=16, pady=(14, 4))
+            top_hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(12, 4))
             top_hdr.grid_columnconfigure(0, weight=1)
-            tk.Label(top_hdr, text=title, font=("Segoe UI", 13, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
+            tk.Label(top_hdr, text=title, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=C["text"]).grid(row=0, column=0, sticky="w")
             configured = (which == "telegram" and bool(self.v_token.get().strip() and self.v_chat.get().strip())) or (which == "drive" and bool(self.v_drive_credentials.get().strip()))
-            status = "Connected & Enabled" if (var.get() and configured) else ("Disabled" if not var.get() else "Credentials required")
-            st_clr = C["done"] if status.startswith("Connected") else (C["sub"] if status == "Disabled" else C["warn"])
+            status = "Connected" if (var.get() and configured) else ("Disabled" if not var.get() else "Setup required")
+            st_clr = C["done"] if status == "Connected" else (C["sub"] if status == "Disabled" else C["warn"])
             tk.Label(
-                top_hdr,
-                text="●  " + status,
-                font=("Segoe UI", 8, "bold"),
-                bg=C["tag"],
-                fg=st_clr,
-                padx=10,
-                pady=3,
+                top_hdr, text="●  " + status, font=("Segoe UI", 8, "bold"),
+                bg=C["tag"], fg=st_clr, padx=8, pady=2,
             ).grid(row=0, column=1, sticky="e")
 
-            tk.Label(card, text=cap_txt, font=("Consolas", 8, "bold"), bg=C["card"], fg=color).grid(row=2, column=0, sticky="w", padx=16)
-            tk.Label(card, text=desc, font=("Segoe UI", 9), wraplength=340, justify="left", bg=C["card"], fg=C["sub"]).grid(row=3, column=0, sticky="w", padx=16, pady=(8, 12))
+            tk.Label(card, text=cap_txt, font=("Consolas", 8, "bold"), bg=C["card"], fg=color, anchor="w").grid(row=2, column=0, sticky="ew", padx=14)
+            tk.Label(card, text=desc, font=("Segoe UI", 9), wraplength=340, justify="left", anchor="w", bg=C["card"], fg=C["sub"]).grid(row=3, column=0, sticky="ew", padx=14, pady=(6, 12))
 
             dest_bucket = by_dest.get(dest_key, {}) if isinstance(by_dest, dict) else {}
             dest_up = int(dest_bucket.get("uploaded", 0) or 0)
@@ -7145,7 +7295,7 @@ class App(tk.Tk):
             dest_pending = self._destination_queue(which)
             rel_pct = (dest_up / max(1, dest_up + dest_errs)) * 100.0 if (dest_up + dest_errs) > 0 else 100.0
             metrics_row = tk.Frame(card, bg=C["card"])
-            metrics_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 14))
+            metrics_row.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
             metrics_row.grid_columnconfigure((0, 1, 2, 3), weight=1)
             for m_col, (m_lbl, m_val, m_clr) in enumerate([
                 ("UPLOADED", f"{dest_up:,}", C["done"]),
@@ -7155,108 +7305,77 @@ class App(tk.Tk):
             ]):
                 m_box = tk.Frame(metrics_row, bg=C["card2"])
                 m_box.grid(row=0, column=m_col, sticky="ew", padx=(0 if m_col == 0 else 3, 0 if m_col == 3 else 3))
-                tk.Label(m_box, text=m_val, font=("Consolas", 11, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(6, 1))
+                tk.Label(m_box, text=m_val, font=("Consolas", 10, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(6, 1))
                 tk.Label(m_box, text=m_lbl, font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 6))
 
             btn_row = tk.Frame(card, bg=C["card"])
-            btn_row.grid(row=5, column=0, sticky="w", padx=16, pady=(0, 16))
+            btn_row.grid(row=5, column=0, sticky="w", padx=14, pady=(0, 14))
             self._big_btn(
-                btn_row,
-                "Disable" if var.get() else "Enable",
+                btn_row, "Disable" if var.get() else "Enable",
                 lambda x=which: self._toggle_destination(x),
                 bg=color if var.get() else C["tag"],
                 fg=C["btn_fg_dark"] if (var.get() and which == "telegram") else ("white" if var.get() else C["text"]),
-                padx=16,
-                pady=8,
-                font=("Segoe UI", 10, "bold"),
+                padx=14, pady=7, font=("Segoe UI", 9, "bold"),
             ).pack(side="left", padx=(0, 8))
             self._big_btn(
-                btn_row,
-                "⚙️ Configure",
-                lambda: self._switch_tab("settings"),
-                bg=C["tag"],
-                fg=C["text"],
-                padx=12,
-                pady=8,
-                font=("Segoe UI", 9),
+                btn_row, "Configure", lambda: self._switch_tab("settings"),
+                bg=C["tag"], fg=C["text"], padx=12, pady=7, font=("Segoe UI", 9),
             ).pack(side="left")
 
-        # Large-File Auto-Split & Recovery Bar
-        split_card = tk.Frame(outer, bg=C["card"], highlightbackground=C["purple"] if split_on else C["border"], highlightthickness=1)
-        split_card.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        # Large-File Auto-Split & Recovery Bar (zero text clipping!)
+        split_card = tk.Frame(body, bg=C["card"], highlightbackground=C["purple"] if split_on else C["border"], highlightthickness=1)
+        split_card.grid(row=1, column=0, sticky="ew", pady=(12, 0))
         split_card.grid_columnconfigure(0, weight=1)
         tk.Frame(split_card, bg=C["purple"] if split_on else C["border"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
         sc_left = tk.Frame(split_card, bg=C["card"])
-        sc_left.grid(row=1, column=0, sticky="ew", padx=16, pady=12)
+        sc_left.grid(row=1, column=0, sticky="ew", padx=14, pady=12)
         tk.Label(
             sc_left,
-            text=f"🧩  Telegram Large-File Auto-Split  •  {'ON' if split_on else 'OFF'} ({chunk_mb} MB parts)",
-            font=("Segoe UI", 10, "bold"),
-            bg=C["card"],
-            fg=C["purple"] if split_on else C["text"],
-        ).pack(anchor="w")
+            text=f"Telegram Large-File Auto-Split  •  {'ON' if split_on else 'OFF'} ({chunk_mb} MB parts)",
+            font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["purple"] if split_on else C["text"], anchor="w",
+        ).pack(fill="x", anchor="w")
         tk.Label(
             sc_left,
-            text="Automatically splits files over 50 MB into .part001/.part002 chunks for Telegram so large videos and archives never get skipped.",
-            font=("Segoe UI", 8),
-            bg=C["card"],
-            fg=C["sub"],
-        ).pack(anchor="w", pady=(2, 0))
+            text="Splits files over 50 MB into .part001/.part002 chunks for Telegram so large videos and archives never get skipped.",
+            font=("Segoe UI", 8), bg=C["card"], fg=C["sub"], wraplength=480, justify="left", anchor="w",
+        ).pack(fill="x", anchor="w", pady=(3, 0))
         sc_btns = tk.Frame(split_card, bg=C["card"])
-        sc_btns.grid(row=1, column=1, sticky="e", padx=16, pady=12)
+        sc_btns.grid(row=1, column=1, sticky="e", padx=14, pady=12)
         self._big_btn(
-            sc_btns,
-            "Disable Auto-Split" if split_on else "Enable Auto-Split",
+            sc_btns, "Disable Auto-Split" if split_on else "Enable Auto-Split",
             self._toggle_split_large_files,
-            bg=C["purple"] if split_on else C["tag"],
-            fg="white" if split_on else C["text"],
-            padx=12,
-            pady=7,
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(0, 8))
+            bg=C["purple"] if split_on else C["tag"], fg="white" if split_on else C["text"],
+            padx=12, pady=7, font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 6))
         self._big_btn(
-            sc_btns,
-            "🧩  Reassemble Parts…",
-            self._open_split_reassembler,
-            bg=C["tag"],
-            fg=C["accent"],
-            padx=12,
-            pady=7,
-            font=("Segoe UI", 9, "bold"),
+            sc_btns, "Reassemble Parts…", self._open_split_reassembler,
+            bg=C["tag"], fg=C["accent"], padx=12, pady=7, font=("Segoe UI", 8, "bold"),
         ).pack(side="left")
 
         # Google Drive Folder Hierarchy Mirroring Bar
-        mir_card = tk.Frame(outer, bg=C["card"], highlightbackground=C["accent2"] if mirror_on else C["border"], highlightthickness=1)
-        mir_card.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        mir_card = tk.Frame(body, bg=C["card"], highlightbackground=C["accent2"] if mirror_on else C["border"], highlightthickness=1)
+        mir_card.grid(row=2, column=0, sticky="ew", pady=(10, 12))
         mir_card.grid_columnconfigure(0, weight=1)
         tk.Frame(mir_card, bg=C["accent2"] if mirror_on else C["border"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
         mc_left = tk.Frame(mir_card, bg=C["card"])
-        mc_left.grid(row=1, column=0, sticky="ew", padx=16, pady=12)
+        mc_left.grid(row=1, column=0, sticky="ew", padx=14, pady=12)
         tk.Label(
             mc_left,
-            text=f"🗂️  Google Drive Folder Mirroring  •  {'ON' if mirror_on else 'OFF'}",
-            font=("Segoe UI", 10, "bold"),
-            bg=C["card"],
-            fg=C["accent2"] if mirror_on else C["text"],
-        ).pack(anchor="w")
+            text=f"Google Drive Folder Mirroring  •  {'ON' if mirror_on else 'OFF'}",
+            font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["accent2"] if mirror_on else C["text"], anchor="w",
+        ).pack(fill="x", anchor="w")
         tk.Label(
             mc_left,
-            text="Preserves watched folder names and nested subfolders inside your Google Drive destination instead of uploading flat.",
-            font=("Segoe UI", 8),
-            bg=C["card"],
-            fg=C["sub"],
-        ).pack(anchor="w", pady=(2, 0))
+            text="Preserves watched folder names and nested subfolders inside Google Drive instead of uploading everything flat.",
+            font=("Segoe UI", 8), bg=C["card"], fg=C["sub"], wraplength=540, justify="left", anchor="w",
+        ).pack(fill="x", anchor="w", pady=(3, 0))
         mc_btns = tk.Frame(mir_card, bg=C["card"])
-        mc_btns.grid(row=1, column=1, sticky="e", padx=16, pady=12)
+        mc_btns.grid(row=1, column=1, sticky="e", padx=14, pady=12)
         self._big_btn(
-            mc_btns,
-            "Disable Mirroring" if mirror_on else "Enable Mirroring",
+            mc_btns, "Disable Mirroring" if mirror_on else "Enable Mirroring",
             self._toggle_drive_mirror_folders,
-            bg=C["accent2"] if mirror_on else C["tag"],
-            fg="white" if mirror_on else C["text"],
-            padx=12,
-            pady=7,
-            font=("Segoe UI", 9, "bold"),
+            bg=C["accent2"] if mirror_on else C["tag"], fg="white" if mirror_on else C["text"],
+            padx=12, pady=7, font=("Segoe UI", 8, "bold"),
         ).pack(side="left")
 
     def _destination_queue(self, which):
@@ -7348,13 +7467,15 @@ class App(tk.Tk):
         tk.Label(ign, text="SMART IGNORE & CUSTOM PATTERNS", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
         tk.Checkbutton(
             ign,
-            text="  🛡️  Smart Ignore — auto-skip ~$*, *.tmp, *.part, *.crdownload, Thumbs.db, desktop.ini, .DS_Store",
+            text="  Smart Ignore — auto-skip ~$*, *.tmp, *.part, *.crdownload, Thumbs.db, desktop.ini, .DS_Store",
             variable=self.v_smart_ignore,
             bg=C["card"],
             fg=C["text"],
             selectcolor=C["tag"],
             activebackground=C["card"],
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 9, "bold"),
+            wraplength=680,
+            justify="left",
             cursor="hand2",
         ).grid(row=2, column=0, sticky="w", padx=14, pady=(2, 6))
         self._wentry(ign, "CUSTOM IGNORE PATTERNS (comma-separated globs, e.g. *.log, *.bak, node_modules/*)", self.v_ignore_patterns, row=3, pad_x=14)
@@ -7420,13 +7541,15 @@ class App(tk.Tk):
 
         tk.Checkbutton(
             adv,
-            text="  ✏️  Re-upload modified files (watch on_modified events in addition to new & atomic-saved files)",
+            text="  Re-upload modified files (watch on_modified events in addition to new & atomic-saved files)",
             variable=self.v_watch_modified,
             bg=C["card"],
             fg=C["text"],
             selectcolor=C["tag"],
             activebackground=C["card"],
             font=("Segoe UI", 9),
+            wraplength=680,
+            justify="left",
             cursor="hand2",
         ).grid(row=4, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12))
 
@@ -7542,8 +7665,7 @@ class App(tk.Tk):
         # Queue Search + Destination Filter + Status Filter Pills + Live Summary
         qbar = tk.Frame(outer, bg=C["bg"])
         qbar.grid(row=2, column=0, sticky="ew", pady=(0, 6))
-        tk.Label(qbar, text="Filter:", font=("Segoe UI", 9, "bold"), bg=C["bg"], fg=C["sub"]).pack(side="left", padx=(0, 6))
-        q_box, q_entry = self._make_search_box(qbar, self._queue_search, width=18)
+        q_box, q_entry = self._make_search_box(qbar, self._queue_search, width=15)
         q_box.pack(side="left", padx=(0, 6))
         self._queue_search_entry = q_entry
         dest_om = tk.OptionMenu(
@@ -7567,13 +7689,13 @@ class App(tk.Tk):
                 bg=C["accent"] if active_pill else C["tag"],
                 fg=C["btn_fg_dark"] if active_pill else C["text"],
                 hover=C["accent_hover"] if active_pill else C["hover"],
-                padx=9,
+                padx=7,
                 pady=4,
                 font=("Segoe UI", 8, "bold" if active_pill else "normal"),
             )
             b.pack(side="left", padx=2)
             self._queue_filter_btns[pill] = b
-        tk.Label(qbar, textvariable=self._queue_summary_var, font=("Consolas", 8), bg=C["bg"], fg=C["sub"]).pack(side="right")
+        tk.Label(qbar, textvariable=self._queue_summary_var, font=("Consolas", 8), bg=C["bg"], fg=C["sub"]).pack(side="right", padx=(6, 0))
 
         # Queue Treeview (with sortable headers + empty-state overlay)
         frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
@@ -7583,10 +7705,16 @@ class App(tk.Tk):
         cols = ("file", "size", "source", "destination", "status", "progress", "retry")
         self.queue_tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="extended")
         self._queue_col_heads = {"file": "File", "size": "Size", "source": "Source", "destination": "Destination", "status": "Status", "progress": "Progress", "retry": "Retries"}
-        widths = {"file": 220, "size": 84, "source": 180, "destination": 100, "status": 92, "progress": 76, "retry": 64}
+        widths = {"file": 170, "size": 62, "source": 116, "destination": 102, "status": 80, "progress": 134, "retry": 56}
         for col in cols:
             self.queue_tree.heading(col, text=self._queue_heading_text(col), command=lambda c=col: self._sort_queue_column(c))
-            self.queue_tree.column(col, width=widths[col], anchor="w")
+            self.queue_tree.column(
+                col,
+                width=widths[col],
+                minwidth=48,
+                stretch=col in {"file", "source"},
+                anchor="w",
+            )
         self.queue_tree.grid(row=0, column=0, sticky="nsew")
         self._configure_queue_tags()
         self.queue_tree.bind("<Double-1>", lambda _e: self._open_selected_queue_folder())
@@ -7599,7 +7727,7 @@ class App(tk.Tk):
         self._queue_empty_overlay = tk.Frame(frame, bg=C["card"], highlightbackground=C["border"], highlightthickness=1, padx=24, pady=16)
         self._queue_empty_title_var = tk.StringVar(value="Queue is empty")
         self._queue_empty_sub_var = tk.StringVar(value="New, modified, or scanned files will appear here with live progress.")
-        tk.Label(self._queue_empty_overlay, text="📋", font=("Segoe UI Emoji", 20), bg=C["card"], fg=C["accent"]).pack()
+        tk.Label(self._queue_empty_overlay, text="≡", font=("Segoe UI", 22, "bold"), bg=C["card"], fg=C["accent"]).pack()
         tk.Label(self._queue_empty_overlay, textvariable=self._queue_empty_title_var, font=("Segoe UI", 11, "bold"), bg=C["card"], fg=C["text"]).pack(pady=(4, 2))
         tk.Label(self._queue_empty_overlay, textvariable=self._queue_empty_sub_var, font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack()
         self._queue_reset_btn = self._big_btn(
@@ -7619,41 +7747,39 @@ class App(tk.Tk):
         det_bar.grid(row=4, column=0, sticky="ew", pady=(4, 0))
         tk.Label(det_bar, textvariable=self._queue_detail_var, font=("Consolas", 8), bg=C["card2"], fg=C["sub"], anchor="w", padx=10, pady=5).pack(fill="x")
 
-        # Action bar including Retry All Failed
+        # Action bar including Retry All Failed (fits cleanly on one row with zero clipping)
         controls = tk.Frame(outer, bg=C["bg"])
         controls.grid(row=5, column=0, sticky="ew", pady=(8, 0))
-        self._big_btn(controls, "🔄  Retry All Failed", self._retry_all_failed, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=14, pady=7, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        self._big_btn(controls, "↻  Retry Failed", self._retry_all_failed, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=12, pady=6, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 6))
         for text, cmd in [
             ("Retry Selected", self._retry_selected),
-            ("Remove Selected", self._remove_selected),
-            ("Clear Completed", lambda: self._clear_queue_by_status("Completed")),
+            ("Remove", self._remove_selected),
+            ("Clear Done", lambda: self._clear_queue_by_status("Completed")),
             ("Clear Failed", lambda: self._clear_queue_by_status("Error")),
             ("Clear All", self._clear_all_activity),
-            ("📊 Export CSV", self._export_queue_csv_ui),
         ]:
-            self._big_btn(controls, text, cmd, bg=C["tag"], fg=C["text"], padx=11, pady=7, font=("Segoe UI", 9)).pack(side="left", padx=(0, 5))
+            self._big_btn(controls, text, cmd, bg=C["tag"], fg=C["text"], padx=10, pady=6, font=("Segoe UI", 8, "bold")).pack(side="left", padx=(0, 5))
+        self._big_btn(controls, "Export CSV", self._export_queue_csv_ui, bg=C["tag"], fg=C["accent2"], padx=10, pady=6, font=("Segoe UI", 8, "bold")).pack(side="right")
 
         # Log filter bar
         log_head = tk.Frame(outer, bg=C["bg"])
         log_head.grid(row=6, column=0, sticky="ew", pady=(10, 4))
-        tk.Label(log_head, text="Activity Log", font=("Segoe UI", 11, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
-        l_box, _l_entry = self._make_search_box(log_head, self._log_search, width=20)
+        tk.Label(log_head, text="Activity Log", font=("Segoe UI", 10, "bold"), bg=C["bg"], fg=C["text"]).pack(side="left")
+        l_box, _l_entry = self._make_search_box(log_head, self._log_search, width=18)
         l_box.pack(side="left", padx=(10, 8))
         om = tk.OptionMenu(log_head, self._log_filter, "All", "Info", "Success", "Warning", "Error", command=lambda _v: self._repopulate_log())
         self._style_option_menu(om)
         om.pack(side="left")
-        self._big_btn(log_head, "Copy", self._copy_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
-        self._big_btn(log_head, "Export .txt", self._export_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
-        self._big_btn(log_head, "Clear", self._clear_log, bg=C["tag"], fg=C["text"], padx=10, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=3)
+        self._big_btn(log_head, "Copy", self._copy_log, bg=C["tag"], fg=C["text"], padx=9, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=(4, 0))
+        self._big_btn(log_head, "Export .txt", self._export_log, bg=C["tag"], fg=C["text"], padx=9, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=(4, 0))
+        self._big_btn(log_head, "Clear", self._clear_log, bg=C["tag"], fg=C["text"], padx=9, pady=4, font=("Segoe UI", 8)).pack(side="right", padx=(4, 0))
 
         log_frame = tk.Frame(outer, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         log_frame.grid(row=7, column=0, sticky="nsew")
         log_frame.grid_rowconfigure(0, weight=1)
         log_frame.grid_columnconfigure(0, weight=1)
-        self.log_box = scrolledtext.ScrolledText(log_frame, bg=C["bg"], fg=C["text"], font=("Consolas", 8), relief="flat", bd=0, state="disabled", height=6, wrap="word")
-        self.log_box.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
-        for tg, cl in [("done", C["done"]), ("accent2", C["accent2"]), ("warn", C["warn"]), ("err", C["err"]), ("sub", C["sub"]), ("accent", C["accent"])]:
-            self.log_box.tag_configure(tg, foreground=cl)
+        log_wrap, self.log_box = self._make_themed_log_box(log_frame, font=("Consolas", 8), height=6)
+        log_wrap.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         if self._log_search_trace_id:
             try:
                 self._log_search.trace_remove("write", self._log_search_trace_id)
@@ -7748,47 +7874,59 @@ class App(tk.Tk):
         today = snap["data"].get("today", {})
         session = snap["session"]
         all_time = snap["data"].get("all_time", {})
-        sections = [("Today", today, C["accent"]), ("Current Session", session, C["accent2"]), ("All Time", all_time, C["purple"])]
+
+        # Compact 3-column KPI deck (Today / Current Session / All Time) so charts stay above the fold
+        kpi_deck = tk.Frame(b, bg=C["bg"])
+        kpi_deck.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        kpi_deck.grid_columnconfigure((0, 1, 2), weight=1, uniform="kpi")
+        sections = [("TODAY", today, C["accent"]), ("CURRENT SESSION", session, C["accent2"]), ("ALL TIME", all_time, C["purple"])]
         for idx, (title, bucket, accent_c) in enumerate(sections):
-            card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-            card.grid(row=idx, column=0, sticky="ew", pady=(0, 8))
-            card.grid_columnconfigure((0, 1, 2, 3), weight=1)
-            tk.Frame(card, bg=accent_c, height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
-            tk.Label(card, text=title, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=accent_c).grid(row=1, column=0, columnspan=4, sticky="w", padx=16, pady=(10, 6))
+            card = tk.Frame(kpi_deck, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 5, 0 if idx == 2 else 5))
+            card.grid_columnconfigure((0, 1), weight=1, uniform=f"m{idx}")
+            tk.Frame(card, bg=accent_c, height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
+            tk.Label(card, text=title, font=("Segoe UI", 8, "bold"), bg=C["card"], fg=accent_c).grid(row=1, column=0, columnspan=2, sticky="w", padx=12, pady=(8, 6))
             metrics = [
                 ("Uploaded", f"{bucket.get('uploaded', 0):,}", C["done"]),
                 ("Total Data", format_bytes(bucket.get("bytes", 0)), C["text"]),
                 ("Errors", f"{bucket.get('errors', 0):,}", C["err"]),
                 ("Skipped", f"{bucket.get('skipped', 0):,}", C["warn"]),
             ]
-            for c_i, (m_lbl, m_val, m_clr) in enumerate(metrics):
+            for m_i, (m_lbl, m_val, m_clr) in enumerate(metrics):
+                mr, mc = divmod(m_i, 2)
                 box = tk.Frame(card, bg=C["card2"])
-                box.grid(row=2, column=c_i, sticky="ew", padx=(16 if c_i == 0 else 6, 16 if c_i == 3 else 6), pady=(0, 12))
-                tk.Label(box, text=m_val, font=("Consolas", 14, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(8, 2))
-                tk.Label(box, text=m_lbl, font=("Segoe UI", 8), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 8))
-            if idx == 0:
-                q_info = evaluate_daily_quota(
-                    bucket.get("bytes", 0),
-                    self._current_quota_mb(),
-                    overridden_date=self._quota_override_date,
+                box.grid(
+                    row=2 + mr,
+                    column=mc,
+                    sticky="ew",
+                    padx=(12 if mc == 0 else 4, 4 if mc == 0 else 12),
+                    pady=(0, 6 if mr == 0 else 10),
                 )
-                if q_info["enabled"]:
-                    q_box = tk.Frame(card, bg=C["card2"])
-                    q_box.grid(row=3, column=0, columnspan=4, sticky="ew", padx=16, pady=(0, 12))
-                    q_box.grid_columnconfigure(0, weight=1)
-                    q_hdr = tk.Frame(q_box, bg=C["card2"])
-                    q_hdr.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 3))
-                    st_note = "Overridden today" if q_info["overridden"] else ("Reached" if q_info["reached"] else f"{format_bytes(q_info['remaining_bytes'])} left")
-                    tk.Label(q_hdr, text=f"DAILY QUOTA  ({format_data_quota(q_info['quota_mb'])})", font=("Segoe UI", 8, "bold"), bg=C["card2"], fg=C["purple"]).pack(side="left")
-                    tk.Label(q_hdr, text=f"{format_bytes(q_info['used_bytes'])} / {format_data_quota(q_info['quota_mb'])} ({q_info['pct'] * 100:.0f}%)  •  {st_note}", font=("Consolas", 8, "bold"), bg=C["card2"], fg=C["warn"] if q_info["paused"] else C["sub"]).pack(side="right")
-                    qm = tk.Canvas(q_box, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
-                    qm.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 8))
-                    q_clr = C["err"] if q_info["paused"] else (C["warn"] if q_info["pct"] >= 0.8 else C["purple"])
-                    qm.bind("<Configure>", lambda e, c=qm, p=q_info["pct"], fc=q_clr, tc=C["prog_bg"]: draw_capsule_bar(c, p, tc, fc, width=e.width, height=e.height))
+                tk.Label(box, text=m_val, font=("Consolas", 12, "bold"), bg=C["card2"], fg=m_clr).pack(pady=(6, 1))
+                tk.Label(box, text=m_lbl, font=("Segoe UI", 7), bg=C["card2"], fg=C["sub"]).pack(pady=(0, 6))
+
+        q_info = evaluate_daily_quota(
+            today.get("bytes", 0),
+            self._current_quota_mb(),
+            overridden_date=self._quota_override_date,
+        )
+        if q_info["enabled"]:
+            q_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            q_card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+            q_card.grid_columnconfigure(0, weight=1)
+            q_hdr = tk.Frame(q_card, bg=C["card"])
+            q_hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 4))
+            st_note = "Overridden today" if q_info["overridden"] else ("Reached" if q_info["reached"] else f"{format_bytes(q_info['remaining_bytes'])} left")
+            tk.Label(q_hdr, text=f"DAILY QUOTA  ({format_data_quota(q_info['quota_mb'])})", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).pack(side="left")
+            tk.Label(q_hdr, text=f"{format_bytes(q_info['used_bytes'])} / {format_data_quota(q_info['quota_mb'])} ({q_info['pct'] * 100:.0f}%)  •  {st_note}", font=("Consolas", 8, "bold"), bg=C["card"], fg=C["warn"] if q_info["paused"] else C["sub"]).pack(side="right")
+            qm = tk.Canvas(q_card, bg=C["prog_bg"], height=6, bd=0, highlightthickness=0)
+            qm.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+            q_clr = C["err"] if q_info["paused"] else (C["warn"] if q_info["pct"] >= 0.8 else C["purple"])
+            qm.bind("<Configure>", lambda e, c=qm, p=q_info["pct"], fc=q_clr, tc=C["prog_bg"]: draw_capsule_bar(c, p, tc, fc, width=e.width, height=e.height))
 
         # 2-column visual analytics row: 7-Day Chart + File Category Breakdown
         analytics = tk.Frame(b, bg=C["bg"])
-        analytics.grid(row=3, column=0, sticky="ew", pady=(2, 8))
+        analytics.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         analytics.grid_columnconfigure(0, weight=1)
         analytics.grid_columnconfigure(1, weight=1)
 
@@ -8101,9 +8239,54 @@ class App(tk.Tk):
         sf.grid(row=1, column=0, sticky="nsew")
         b = sf.inner
 
+        # 0. Software Updates (GitHub Auto-Update) Card
+        upd_card = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        upd_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        upd_card.grid_columnconfigure(0, weight=1)
+        tk.Frame(upd_card, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
+        upd_hdr = tk.Frame(upd_card, bg=C["card"])
+        upd_hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 4))
+        tk.Label(upd_hdr, text=f"SOFTWARE UPDATES (GITHUB AUTO-UPDATE  •  {GITHUB_REPO})", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        tk.Label(upd_hdr, textvariable=self.v_update_status, font=("Consolas", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right")
+        upd_row = tk.Frame(upd_card, bg=C["card"])
+        upd_row.grid(row=2, column=0, sticky="ew", padx=14, pady=(2, 10))
+        tk.Checkbutton(
+            upd_row,
+            text="  Automatically check GitHub for updates on startup (preserves all settings & history)",
+            variable=self.v_auto_check_updates,
+            command=self._apply_s,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left")
+        self._big_btn(
+            upd_row,
+            "↑  Update Now",
+            self._open_update_modal,
+            bg=C["accent"],
+            fg=C["btn_fg_dark"],
+            hover=C["accent_hover"],
+            padx=12,
+            pady=5,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right", padx=(6, 0))
+        self._big_btn(
+            upd_row,
+            "Check for Updates",
+            lambda: self._check_updates_async(silent=False),
+            bg=C["tag"],
+            fg=C["text"],
+            padx=12,
+            pady=5,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
+
         # 1. Inline Telegram Credentials Card
-        tg = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
-        tg.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tg = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tg.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         tg.grid_columnconfigure(0, weight=1)
         tk.Frame(tg, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
         tk.Label(tg, text="TELEGRAM CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
@@ -8197,6 +8380,8 @@ class App(tk.Tk):
             bg=C["card2"],
             fg=C["sub"],
             anchor="w",
+            wraplength=680,
+            justify="left",
         ).grid(row=2, column=0, sticky="w", padx=10, pady=(4, 2))
         self._caption_preview_var = tk.StringVar(value="")
         self._caption_preview_lbl = tk.Label(
@@ -8221,7 +8406,7 @@ class App(tk.Tk):
 
         # 2. Google Drive Connection Card
         drive = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        drive.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        drive.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         drive.grid_columnconfigure(0, weight=1)
         tk.Frame(drive, bg=C["accent2"], height=3).grid(row=0, column=0, sticky="ew")
         tk.Label(drive, text="GOOGLE DRIVE CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
@@ -8256,7 +8441,7 @@ class App(tk.Tk):
 
         # 3. Network & Bandwidth Control
         network = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        network.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        network.grid(row=3, column=0, sticky="ew", pady=(0, 10))
         network.grid_columnconfigure(1, weight=1)
         tk.Frame(network, bg=C["done"], height=3).grid(row=0, column=0, columnspan=3, sticky="ew")
         tk.Label(network, text="NETWORK & BANDWIDTH", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["done"]).grid(row=1, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
@@ -8279,7 +8464,7 @@ class App(tk.Tk):
 
         # 4. Quiet Hours Schedule Card
         qh = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        qh.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        qh.grid(row=4, column=0, sticky="ew", pady=(0, 10))
         qh.grid_columnconfigure(3, weight=1)
         tk.Frame(qh, bg=C["purple"], height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
         tk.Label(qh, text="QUIET HOURS SCHEDULE", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
@@ -8299,7 +8484,7 @@ class App(tk.Tk):
 
         # 5. Reliability Card
         backup = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        backup.grid(row=4, column=0, sticky="ew", pady=(0, 10))
+        backup.grid(row=5, column=0, sticky="ew", pady=(0, 10))
         tk.Frame(backup, bg=C["warn"], height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
         tk.Label(backup, text="RELIABILITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["warn"]).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
         for col, (label, var) in enumerate([
@@ -8310,9 +8495,17 @@ class App(tk.Tk):
         ]):
             tk.Label(backup, text=label, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).grid(row=2, column=col, sticky="w", padx=14)
             self._style_entry(tk.Entry(backup, textvariable=var, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=11)).grid(row=3, column=col, sticky="w", padx=14, pady=(2, 10), ipady=4)
-        tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=4, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        tk.Checkbutton(backup, text="  Enable file stability check before uploading", variable=self.v_stability_enabled, bg=C["card"], fg=C["text"], selectcolor=C["tag"], activebackground=C["card"], font=("Segoe UI", 9), cursor="hand2").grid(row=4, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
+        delay_row = tk.Frame(backup, bg=C["card"])
+        delay_row.grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        tk.Label(delay_row, text="New-file upload grace delay:", font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+        delay_choices = [lbl for lbl, _ in UPLOAD_DELAY_CHOICES]
+        delay_menu = tk.OptionMenu(delay_row, self.v_upload_delay_label, *delay_choices, command=lambda _v: self._apply_s())
+        self._style_option_menu(delay_menu)
+        delay_menu.pack(side="left", padx=(10, 8))
+        tk.Label(delay_row, text="Waits after creation/edits so you can rename or edit files without lock errors", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
         rescan_row = tk.Frame(backup, bg=C["card"])
-        rescan_row.grid(row=5, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
+        rescan_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
         tk.Label(rescan_row, text="Periodic auto-rescan (catch missed files):", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         rescan_choices = [lbl for lbl, _ in AUTO_RESCAN_CHOICES]
         rescan_menu = tk.OptionMenu(rescan_row, self.v_auto_rescan_label, *rescan_choices, command=lambda _v: self._apply_s())
@@ -8330,9 +8523,9 @@ class App(tk.Tk):
             activebackground=C["card"],
             font=("Segoe UI", 9),
             cursor="hand2",
-        ).grid(row=6, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
+        ).grid(row=7, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 6))
         sched_row = tk.Frame(backup, bg=C["card"])
-        sched_row.grid(row=7, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        sched_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         tk.Checkbutton(
             sched_row,
             text="  🗓️  Daily scheduled auto-scan at (HH:MM):",
@@ -8361,7 +8554,7 @@ class App(tk.Tk):
             cursor="hand2",
         ).pack(side="left")
         prio_row = tk.Frame(backup, bg=C["card"])
-        prio_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
+        prio_row.grid(row=9, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 8))
         tk.Label(prio_row, text="Upload queue order:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         prio_choices = [lbl for lbl, _ in QUEUE_PRIORITY_CHOICES]
         prio_menu = tk.OptionMenu(prio_row, self.v_queue_priority_label, *prio_choices, command=lambda _v: self._apply_s())
@@ -8370,7 +8563,7 @@ class App(tk.Tk):
         tk.Label(prio_row, text="Quick Upload & Prioritize Next always jump to the front", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
         retry_row = tk.Frame(backup, bg=C["card"])
-        retry_row.grid(row=9, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
+        retry_row.grid(row=10, column=0, columnspan=4, sticky="w", padx=14, pady=(0, 12))
         tk.Label(retry_row, text="Auto-retry failed uploads:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
         retry_choices = [lbl for lbl, _ in AUTO_RETRY_FAILED_CHOICES]
         retry_menu = tk.OptionMenu(retry_row, self.v_auto_retry_label, *retry_choices, command=lambda _v: self._apply_s())
@@ -8388,7 +8581,7 @@ class App(tk.Tk):
             (self.v_notifications, "💬  Windows notifications", "Show tray notifications for lifecycle and network events."),
         ]
         sys_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        sys_card.grid(row=5, column=0, sticky="ew", pady=(0, 10))
+        sys_card.grid(row=6, column=0, sticky="ew", pady=(0, 10))
         sys_card.grid_columnconfigure(1, weight=1)
         tk.Frame(sys_card, bg=C["accent2"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
         tk.Label(sys_card, text="SYSTEM & STARTUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 4))
@@ -8400,26 +8593,48 @@ class App(tk.Tk):
             tk.Label(inf, text=desc, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w")
         tk.Frame(sys_card, bg=C["card"], height=8).grid(row=len(opts) + 2, column=0)
 
-        # 7. Export / Import Config & History Maintenance Card
+        # 7. Export / Import Config & History Maintenance Card (clean 4x2 equal-width grid)
         cio = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        cio.grid(row=6, column=0, sticky="ew", pady=(0, 10))
+        cio.grid(row=7, column=0, sticky="ew", pady=(0, 10))
         tk.Frame(cio, bg=C["accent"], height=3).pack(fill="x")
         tk.Label(cio, text="BACKUP & RESTORE CONFIGURATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14, pady=(10, 4))
-        tk.Label(cio, text="Export your settings to migrate to another PC, import a JSON backup, or safely reset duplicate history.", font=("Segoe UI", 9), bg=C["card"], fg=C["sub"]).pack(anchor="w", padx=14, pady=(0, 10))
+        tk.Label(
+            cio,
+            text="Export settings to migrate to another PC, import a JSON backup, run diagnostics, or safely manage upload history.",
+            font=("Segoe UI", 9),
+            bg=C["card"],
+            fg=C["sub"],
+            wraplength=680,
+            justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 10))
         cio_btns = tk.Frame(cio, bg=C["card"])
-        cio_btns.pack(anchor="w", padx=14, pady=(0, 14))
-        self._big_btn(cio_btns, "📤  Export Config", self._export_config_ui, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "📥  Import Config", self._import_config_ui, bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "🔍  Inspect / Forget Files…", self._open_history_inspector, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "🔄  Modified Files", self._open_modified_detector, bg=C["tag"], fg=C["warn"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "🧬  Find Duplicates", self._open_duplicate_finder, bg=C["tag"], fg=C["accent2"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "📊  Storage Map", self._open_storage_analyzer, bg=C["tag"], fg=C["accent"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "🩺  Health Diagnostics", self._open_health_diagnostics, bg=C["tag"], fg=C["purple"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 8))
-        self._big_btn(cio_btns, "🧹  Reset Upload History", self._reset_upload_history_ui, bg=C["tag"], fg=C["warn"], padx=14, pady=8, font=("Segoe UI", 9, "bold")).pack(side="left")
+        cio_btns.pack(fill="x", padx=14, pady=(0, 14))
+        cio_btns.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="cio")
+        cio_specs = [
+            ("📤  Export Config", self._export_config_ui, C["tag"], C["text"], C["hover"]),
+            ("📥  Import Config", self._import_config_ui, C["accent2"], "white", C["accent2_hover"]),
+            ("🔍  History Inspector", self._open_history_inspector, C["tag"], C["accent"], C["hover"]),
+            ("🔄  Modified Files", self._open_modified_detector, C["tag"], C["warn"], C["hover"]),
+            ("🧬  Find Duplicates", self._open_duplicate_finder, C["tag"], C["accent2"], C["hover"]),
+            ("📊  Storage Map", self._open_storage_analyzer, C["tag"], C["accent"], C["hover"]),
+            ("🩺  Health Diagnostics", self._open_health_diagnostics, C["tag"], C["purple"], C["hover"]),
+            ("🧹  Reset History", self._reset_upload_history_ui, C["tag"], C["warn"], C["hover"]),
+        ]
+        for b_i, (b_txt, b_cmd, b_bg, b_fg, b_hov) in enumerate(cio_specs):
+            br_i, bc_i = divmod(b_i, 4)
+            self._big_btn(
+                cio_btns, b_txt, b_cmd, bg=b_bg, fg=b_fg, hover=b_hov, padx=8, pady=7, font=("Segoe UI", 8, "bold"),
+            ).grid(
+                row=br_i,
+                column=bc_i,
+                sticky="ew",
+                padx=(0 if bc_i == 0 else 4, 0 if bc_i == 3 else 4),
+                pady=(0 if br_i == 0 else 6, 0),
+            )
 
         # 8. Keyboard Shortcuts Reference Card
         sc_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        sc_card.grid(row=7, column=0, sticky="ew", pady=(0, 14))
+        sc_card.grid(row=8, column=0, sticky="ew", pady=(0, 14))
         tk.Frame(sc_card, bg=C["purple"], height=3).pack(fill="x")
         sc_hdr = tk.Frame(sc_card, bg=C["card"])
         sc_hdr.pack(fill="x", padx=14, pady=(10, 6))
@@ -8521,6 +8736,9 @@ class App(tk.Tk):
                 self.drive_uploader.set_priority_mode(prio_mode)
             self.drive_uploader.mirror_folders = bool(self.v_drive_mirror_folders.get())
             self.drive_uploader.watch_folders = list(self.watch_folders)
+        delay_s = parse_upload_delay_seconds(self.v_upload_delay_label.get())
+        for w_h in getattr(self, "_watchers", []):
+            w_h.upload_delay = float(delay_s)
         self._save()
         self._check_quiet_hours_now()
         self._check_daily_quota_now()
@@ -8667,6 +8885,435 @@ class App(tk.Tk):
             self.v_auto_retry_label.set(
                 format_auto_retry_interval(parse_auto_retry_minutes(cfg["auto_retry_failed_minutes"]))
             )
+        if "upload_delay_seconds" in cfg:
+            self.v_upload_delay_label.set(
+                format_upload_delay(parse_upload_delay_seconds(cfg["upload_delay_seconds"]))
+            )
+        if "auto_check_updates" in cfg:
+            self.v_auto_check_updates.set(bool(cfg["auto_check_updates"]))
+        if "skipped_update_version" in cfg:
+            self._skipped_update_version = str(cfg["skipped_update_version"] or "")
+
+    # ── In-App GitHub Auto-Updater ────────────────────────────────────────────
+
+    def _refresh_update_banner(self):
+        """Show or hide the non-intrusive Dashboard update notification bar."""
+        bar = getattr(self, "_dash_update_bar", None)
+        if not bar:
+            return
+        try:
+            if not bar.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for w in bar.winfo_children():
+            w.destroy()
+        info = self._update_info
+        if (
+            not isinstance(info, dict)
+            or not info.get("update_available")
+            or (info.get("latest_version") and info.get("latest_version") == self._skipped_update_version)
+        ):
+            bar.grid_remove()
+            return
+        C = self.C
+        latest = str(info.get("latest_version") or "new release")
+        bar.configure(bg=C["card2"], highlightbackground=C["accent"], highlightthickness=1)
+        bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        bar.grid_columnconfigure(0, weight=1)
+        tk.Frame(bar, bg=C["accent"], height=2).grid(row=0, column=0, sticky="ew")
+        row = tk.Frame(bar, bg=C["card2"])
+        row.grid(row=1, column=0, sticky="ew", padx=12, pady=7)
+        row.grid_columnconfigure(0, weight=1)
+        left = tk.Frame(row, bg=C["card2"])
+        left.grid(row=0, column=0, sticky="ew")
+        tk.Label(
+            left,
+            text=f"↑  TelegramBackup {latest} is available",
+            font=("Segoe UI", 9, "bold"),
+            bg=C["card2"],
+            fg=C["accent"],
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            left,
+            text=f"   ({VERSION} → {latest} • preserves all settings)",
+            font=("Segoe UI", 8),
+            bg=C["card2"],
+            fg=C["sub"],
+            anchor="w",
+        ).pack(side="left")
+        right = tk.Frame(row, bg=C["card2"])
+        right.grid(row=0, column=1, sticky="e")
+        self._big_btn(
+            right,
+            "Update Now",
+            self._open_update_modal,
+            bg=C["accent"],
+            fg=C["btn_fg_dark"],
+            hover=C["accent_hover"],
+            padx=11,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 5))
+        rel_url = str(info.get("release_url") or RELEASES_PAGE_URL)
+        self._big_btn(
+            right,
+            "Release Notes",
+            lambda u=rel_url: webbrowser.open(u),
+            bg=C["tag"],
+            fg=C["text"],
+            padx=9,
+            pady=4,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 5))
+        self._big_btn(
+            right,
+            "Skip",
+            lambda: self._dismiss_update_banner(skip_version=True),
+            bg=C["tag"],
+            fg=C["sub"],
+            padx=8,
+            pady=4,
+            font=("Segoe UI", 8),
+        ).pack(side="left", padx=(0, 4))
+        self._big_btn(
+            right,
+            "✕",
+            lambda: self._dismiss_update_banner(skip_version=False),
+            bg=C["card2"],
+            fg=C["sub"],
+            hover=C["hover"],
+            padx=6,
+            pady=3,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+
+    def _dismiss_update_banner(self, skip_version: bool = False):
+        if skip_version and isinstance(self._update_info, dict):
+            latest = str(self._update_info.get("latest_version") or "")
+            if latest:
+                self._skipped_update_version = latest
+                self._save()
+                self._show_toast(f"Skipped update notification for {latest}", "info")
+        bar = getattr(self, "_dash_update_bar", None)
+        if bar is not None:
+            try:
+                if bar.winfo_exists():
+                    bar.grid_remove()
+            except tk.TclError:
+                pass
+        if skip_version and self.cur_step == 8:
+            self._build_sidebar()
+
+    def _check_updates_async(self, silent: bool = False):
+        """Check GitHub Releases off the Tk main thread and notify if a newer release exists."""
+        if self._checking_updates:
+            return
+        self._checking_updates = True
+        self.v_update_status.set("Checking GitHub for updates…")
+
+        def _worker():
+            res = check_for_updates(VERSION)
+            self._post_ui(self._on_update_check_done, res, silent)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_done(self, res: dict, silent: bool):
+        self._checking_updates = False
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = (res or {}).get("error", "Unable to reach GitHub")
+            self.v_update_status.set(f"Check failed ({truncate_middle(str(err), 38)})")
+            if not silent:
+                self._log(f"⚠️  Update check failed: {err}", "warn")
+                self._show_toast("Could not check GitHub for updates", "warn")
+            return
+        self._update_info = res
+        latest = str(res.get("latest_version") or VERSION)
+        if res.get("update_available"):
+            self.v_update_status.set(f"Update {latest} available (current: {VERSION})")
+            self._refresh_update_banner()
+            if self.cur_step == 8:
+                self._build_sidebar()
+            self._log(f"⬆️  Update available: TelegramBackup {latest} (running {VERSION})", "accent")
+            if (not silent) or (latest != self._skipped_update_version):
+                self._show_toast(
+                    f"TelegramBackup {latest} is available on GitHub",
+                    kind="info",
+                    duration_ms=5500,
+                    action_label="Update Now",
+                    action_cmd=self._open_update_modal,
+                )
+        else:
+            self.v_update_status.set(f"Up to date ({VERSION})")
+            self._refresh_update_banner()
+            if not silent:
+                self._show_toast(f"You're already on the latest version ({VERSION})", "done")
+
+    def _open_update_modal(self):
+        """Open the themed Software Update modal for safe one-click GitHub auto-updating."""
+        prev = getattr(self, "_last_update_dlg", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Software Update — TelegramBackup {VERSION}")
+        dlg.geometry("620x480")
+        dlg.minsize(520, 400)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+        apply_windows_titlebar_theme(dlg, self.theme_name.get() == "dark")
+        try:
+            x = self.winfo_rootx() + max(40, (self.winfo_width() - 620) // 2)
+            y = self.winfo_rooty() + max(30, (self.winfo_height() - 480) // 2)
+            dlg.geometry(f"620x480+{x}+{y}")
+        except tk.TclError:
+            pass
+
+        dlg.grid_rowconfigure(2, weight=1)
+        dlg.grid_columnconfigure(0, weight=1)
+
+        cancel_ev = threading.Event()
+        state = {"updating": False, "info": dict(self._update_info) if isinstance(self._update_info, dict) else None}
+
+        # Top 3px accent stripe
+        tk.Frame(dlg, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
+
+        # Header + safety guarantee
+        hdr = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        hdr.grid(row=1, column=0, sticky="ew", padx=16, pady=(12, 8))
+        hdr.grid_columnconfigure(0, weight=1)
+        h_top = tk.Frame(hdr, bg=C["card"])
+        h_top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        title_var = tk.StringVar(value="Checking GitHub Releases…")
+        ver_var = tk.StringVar(value=f"Current: {VERSION}")
+        tk.Label(h_top, textvariable=title_var, font=("Segoe UI", 12, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+        tk.Label(h_top, textvariable=ver_var, font=("Consolas", 9, "bold"), bg=C["tag"], fg=C["accent"], padx=8, pady=2).pack(side="right")
+        tk.Label(
+            hdr,
+            text="All user settings, credentials, watched folders, and backup history (.tgbackup_v3_* & .tgbackup_v4_stats.json) live in your home folder and are automatically snapshotted before applying any update.",
+            font=("Segoe UI", 8),
+            bg=C["card"],
+            fg=C["sub"],
+            wraplength=560,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 10))
+
+        # Release notes box
+        notes_card = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        notes_card.grid(row=2, column=0, sticky="nsew", padx=16, pady=(0, 8))
+        notes_card.grid_rowconfigure(1, weight=1)
+        notes_card.grid_columnconfigure(0, weight=1)
+        tk.Label(notes_card, text="RELEASE NOTES", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 4))
+        notes_wrap, notes_txt = self._make_themed_log_box(notes_card, font=("Segoe UI", 9))
+        notes_wrap.grid(row=1, column=0, sticky="nsew", padx=10, pady=(0, 10))
+
+        # Live download/apply progress
+        prog_box = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        prog_box.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 10))
+        prog_box.grid_columnconfigure(0, weight=1)
+        status_var = tk.StringVar(value="Ready")
+        tk.Label(prog_box, textvariable=status_var, font=("Consolas", 8), bg=C["card"], fg=C["sub"], anchor="w").grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 4))
+        pbar = LiveProgressBar(prog_box, C, height=8)
+        pbar.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 10))
+        pbar.set_progress(0.0)
+
+        # Action footer
+        foot = tk.Frame(dlg, bg=C["bg"])
+        foot.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 14))
+
+        def _set_notes(text_body: str):
+            try:
+                if not notes_txt.winfo_exists():
+                    return
+                notes_txt.config(state="normal")
+                notes_txt.delete("1.0", "end")
+                notes_txt.insert("1.0", text_body or "No release notes provided.")
+                notes_txt.config(state="disabled")
+            except tk.TclError:
+                pass
+
+        def _open_gh():
+            info = state.get("info") or {}
+            webbrowser.open(str(info.get("release_url") or RELEASES_PAGE_URL))
+
+        def _on_close_dlg():
+            cancel_ev.set()
+            try:
+                dlg.destroy()
+            except tk.TclError:
+                pass
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_close_dlg)
+
+        btn_gh = self._big_btn(foot, "Open on GitHub", _open_gh, bg=C["tag"], fg=C["text"], padx=11, pady=7, font=("Segoe UI", 8, "bold"))
+        btn_gh.pack(side="left", padx=(0, 6))
+
+        btn_skip = self._big_btn(
+            foot,
+            "Skip Version",
+            lambda: (self._dismiss_update_banner(skip_version=True), _on_close_dlg()),
+            bg=C["tag"],
+            fg=C["sub"],
+            padx=11,
+            pady=7,
+            font=("Segoe UI", 8),
+        )
+        btn_skip.pack(side="left")
+
+        btn_install = self._big_btn(
+            foot,
+            "Download & Install Update",
+            lambda: _start_install(),
+            bg=C["accent"],
+            fg=C["btn_fg_dark"],
+            hover=C["accent_hover"],
+            padx=14,
+            pady=7,
+            font=("Segoe UI", 9, "bold"),
+        )
+        btn_install.pack(side="right", padx=(6, 0))
+
+        btn_close = self._big_btn(foot, "Close", _on_close_dlg, bg=C["tag"], fg=C["text"], padx=12, pady=7, font=("Segoe UI", 8, "bold"))
+        btn_close.pack(side="right")
+
+        def _render_info(info: dict | None):
+            state["info"] = info
+            if not isinstance(info, dict) or not info.get("ok"):
+                err = (info or {}).get("error", "Not checked yet")
+                title_var.set("Unable to Check Updates")
+                ver_var.set(f"Current: {VERSION}")
+                _set_notes(f"Could not fetch release details from GitHub ({GITHUB_REPO}).\n\nDetails: {err}")
+                status_var.set("Check your internet connection and try again.")
+                btn_install.configure(text="Check Again", state="normal", command=_refresh_now)
+                btn_skip.pack_forget()
+                return
+            latest = str(info.get("latest_version") or VERSION)
+            if info.get("update_available"):
+                mode = "Windows EXE (SHA-256 verified)" if getattr(sys, "frozen", False) else "Python Source (safe whitelist)"
+                title_var.set(f"Update Available: TelegramBackup {latest}")
+                ver_var.set(f"{VERSION}  →  {latest}")
+                _set_notes(str(info.get("release_notes") or f"New release {latest} is ready on GitHub."))
+                status_var.set(f"Ready: {mode} — all settings preserved.")
+                btn_install.configure(text="Download & Install Update", state="normal", command=_start_install)
+                if not btn_skip.winfo_ismapped():
+                    btn_skip.pack(side="left")
+            else:
+                title_var.set("TelegramBackup is Up to Date")
+                ver_var.set(f"Running {VERSION}")
+                _set_notes(str(info.get("release_notes") or f"You are running the latest version ({VERSION})."))
+                status_var.set(f"Latest release on GitHub: {latest}")
+                btn_install.configure(text="Check Again", state="normal", command=_refresh_now)
+                btn_skip.pack_forget()
+
+        def _refresh_now():
+            if state["updating"]:
+                return
+            title_var.set("Checking GitHub Releases…")
+            status_var.set("Contacting github.com…")
+            btn_install.configure(state="disabled")
+
+            def _w():
+                res = check_for_updates(VERSION)
+                def _apply():
+                    self._on_update_check_done(res, silent=True)
+                    try:
+                        if dlg.winfo_exists():
+                            _render_info(res)
+                    except tk.TclError:
+                        pass
+                self._post_ui(_apply)
+
+            threading.Thread(target=_w, daemon=True).start()
+
+        def _relaunch_source_app():
+            try:
+                script_path = os.path.abspath(__file__)
+                subprocess.Popen([sys.executable, script_path], cwd=os.path.dirname(script_path))
+            except Exception as exc:
+                self._log(f"⚠️  Auto-relaunch failed: {exc}", "warn")
+            self._full_quit()
+
+        def _start_install():
+            info = state.get("info")
+            if state["updating"] or not isinstance(info, dict) or not info.get("update_available"):
+                return
+            state["updating"] = True
+            btn_install.configure(state="disabled", text="Updating…")
+            btn_skip.configure(state="disabled")
+            self._save()
+            app_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+
+            def _prog(pct: float, msg: str):
+                def _ui():
+                    try:
+                        if dlg.winfo_exists():
+                            pbar.set_progress(pct)
+                            status_var.set(msg)
+                    except tk.TclError:
+                        pass
+                self._post_ui(_ui)
+
+            def _worker():
+                try:
+                    res = prepare_and_launch_update(
+                        info,
+                        app_dir=app_dir,
+                        progress_cb=_prog,
+                        cancel_event=cancel_ev,
+                    )
+                    outcome = {
+                        "ok": True,
+                        "needs_exit": bool(res.get("needs_exit", True)),
+                        "message": f"Updated to {res.get('version') or info.get('latest_version', 'latest')} — restarting…",
+                        "error": "",
+                    }
+                except Exception as exc:
+                    outcome = {"ok": False, "needs_exit": False, "message": "", "error": str(exc)}
+
+                def _done():
+                    state["updating"] = False
+                    try:
+                        if not dlg.winfo_exists():
+                            return
+                    except tk.TclError:
+                        return
+                    if outcome.get("ok"):
+                        pbar.set_progress(1.0)
+                        status_var.set(str(outcome.get("message") or "Update installed!"))
+                        self._log(f"✅  {outcome.get('message', 'Update installed')}", "done")
+                        if outcome.get("needs_exit"):
+                            btn_close.configure(state="disabled")
+                            self.after(700, self._full_quit)
+                        else:
+                            self._show_toast("Update applied — click Restart Now", "done")
+                            btn_install.configure(text="Restart Now", state="normal", command=_relaunch_source_app)
+                    else:
+                        pbar.set_progress(0.0)
+                        err_msg = str(outcome.get("error") or "Update failed")
+                        status_var.set(f"Error: {err_msg}")
+                        self._log(f"❌  Auto-update failed: {err_msg}", "err")
+                        btn_install.configure(text="Retry Update", state="normal", command=_start_install)
+                        btn_skip.configure(state="normal")
+
+                self._post_ui(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        dlg._update_title_var = title_var
+        dlg._update_status_var = status_var
+        dlg._update_render = _render_info
+        self._last_update_dlg = dlg
+
+        if isinstance(self._update_info, dict):
+            _render_info(self._update_info)
+        else:
+            _refresh_now()
 
     # ── Backup engine & filtering helpers ─────────────────────────────────────
 
@@ -8773,6 +9420,21 @@ class App(tk.Tk):
         self._show_toast(f"Queue order: {nxt_lbl}", "info")
         if self.cur_step == 8:
             self._build_sidebar()
+
+    def _cycle_upload_delay(self):
+        vals = [s for _lbl, s in UPLOAD_DELAY_CHOICES]
+        cur = parse_upload_delay_seconds(self.v_upload_delay_label.get())
+        idx = vals.index(cur) if cur in vals else 0
+        nxt = vals[(idx + 1) % len(vals)]
+        nxt_lbl = format_upload_delay(nxt)
+        self.v_upload_delay_label.set(nxt_lbl)
+        for w_h in getattr(self, "_watchers", []):
+            w_h.upload_delay = float(nxt)
+        self._save()
+        self._log(f"⏳  New-file upload grace delay set to {nxt_lbl}.", "accent2")
+        self._show_toast(f"Upload grace delay: {nxt_lbl}", "info")
+        if self._active_tab == "main" and self.cur_step == 8:
+            self._render_page()
 
     def _current_quota_mb(self) -> int:
         custom = self.v_custom_quota.get().strip()
@@ -8928,7 +9590,7 @@ class App(tk.Tk):
         self._snooze_paused = True
         self._sync_limiter_pause()
         snz = evaluate_snooze_state(self._snooze_until)
-        self.v_status.set(f"⏱️  Snoozed ({snz['remaining_label']})")
+        self.v_status.set(f"Snoozed ({snz['remaining_label']})")
         self._refresh_snooze_button()
         self._refresh_status_colors()
         self._log(f"⏱️  Backups snoozed for {mins} min — auto-resumes automatically.", "warn")
@@ -8947,7 +9609,7 @@ class App(tk.Tk):
         self._snooze_paused = False
         self._sync_limiter_pause()
         if self.running and not self.paused and not self._quiet_paused and not self._quota_paused:
-            self.v_status.set("🟢  Watching…")
+            self.v_status.set("Watching…")
         self._refresh_snooze_button()
         self._refresh_status_colors()
         if was_snoozed and not silent:
@@ -8998,7 +9660,7 @@ class App(tk.Tk):
             self._snooze_paused = False
             self._sync_limiter_pause()
             if not self.paused and not self._quiet_paused and not self._quota_paused:
-                self.v_status.set("🟢  Watching…")
+                self.v_status.set("Watching…")
             self._refresh_snooze_button()
             self._refresh_status_colors()
             self._log("⏰  Snooze timer finished — uploads resumed automatically.", "done")
@@ -9007,7 +9669,7 @@ class App(tk.Tk):
             return
         self._snooze_paused = True
         if not self.paused and not self._quiet_paused and not self._quota_paused:
-            self.v_status.set(f"⏱️  Snoozed ({snz['remaining_label']})")
+            self.v_status.set(f"Snoozed ({snz['remaining_label']})")
         self._refresh_snooze_button()
         self._refresh_dashboard_context()
         self._schedule_snooze_tick()
@@ -9018,7 +9680,7 @@ class App(tk.Tk):
         self._quota_override_date = date.today().isoformat()
         self._quota_paused = False
         self._sync_limiter_pause()
-        self.v_status.set("⏸  Backup Paused" if self.paused else ("🌙  Quiet Hours" if self._quiet_paused else "🟢  Watching… (Quota override)"))
+        self.v_status.set("Backup Paused" if self.paused else ("Quiet Hours" if self._quiet_paused else "Watching… (Quota override)"))
         self._refresh_status_colors()
         self._refresh_dashboard_quota_meter()
         self._log("⚡  Daily upload quota overridden for today.", "accent2")
@@ -9040,7 +9702,7 @@ class App(tk.Tk):
         if q_info["paused"] and not self._quota_paused:
             self._quota_paused = True
             self._sync_limiter_pause()
-            self.v_status.set(f"📊  Daily Quota Reached ({format_data_quota(q_mb)})")
+            self.v_status.set(f"Daily Quota Reached ({format_data_quota(q_mb)})")
             self._refresh_status_colors()
             self._log(
                 f"📊  Daily upload quota reached ({format_bytes(used_b)} / {format_data_quota(q_mb)}) — uploads paused until midnight.",
@@ -9050,7 +9712,7 @@ class App(tk.Tk):
             self._quota_paused = False
             self._sync_limiter_pause()
             if not self.paused and not self._quiet_paused and not self._snooze_paused:
-                self.v_status.set("🟢  Watching…")
+                self.v_status.set("Watching…")
             self._refresh_status_colors()
             self._log("☀️  Daily upload quota cleared — uploads resumed.", "done")
 
@@ -9063,12 +9725,12 @@ class App(tk.Tk):
         self.paused = not self.paused
         self._sync_limiter_pause()
         self.v_status.set(
-            "⏸  Backup Paused"
+            "Backup Paused"
             if self.paused
             else (
-                "🌙  Quiet Hours"
+                "Quiet Hours"
                 if self._quiet_paused
-                else (f"📊  Daily Quota Reached ({format_data_quota(self._current_quota_mb())})" if self._quota_paused else "🟢  Watching…")
+                else (f"Daily Quota Reached ({format_data_quota(self._current_quota_mb())})" if self._quota_paused else "Watching…")
             )
         )
         self._refresh_status_colors()
@@ -9088,12 +9750,12 @@ class App(tk.Tk):
         self._quiet_paused = False
         self._sync_limiter_pause()
         self.v_status.set(
-            "⏸  Backup Paused"
+            "Backup Paused"
             if self.paused
             else (
-                f"📊  Daily Quota Reached ({format_data_quota(self._current_quota_mb())})"
+                f"Daily Quota Reached ({format_data_quota(self._current_quota_mb())})"
                 if self._quota_paused
-                else "🟢  Watching… (Quiet override)"
+                else "Watching… (Quiet override)"
             )
         )
         self._refresh_status_colors()
@@ -9112,14 +9774,14 @@ class App(tk.Tk):
             self._quiet_paused = True
             self._sync_limiter_pause()
             end_s = self.v_quiet_end.get().strip() or "07:00"
-            self.v_status.set(f"🌙  Quiet Hours (until {end_s})")
+            self.v_status.set(f"Quiet Hours (until {end_s})")
             self._refresh_status_colors()
             self._log(f"🌙  Quiet Hours active — uploads paused until {end_s}.", "warn")
         elif (not in_quiet or self._quiet_override) and self._quiet_paused:
             self._quiet_paused = False
             self._sync_limiter_pause()
             if not self.paused and not self._quota_paused and not self._snooze_paused:
-                self.v_status.set("🟢  Watching…")
+                self.v_status.set("Watching…")
                 self._refresh_status_colors()
                 self._log("☀️  Quiet Hours ended — uploads resumed.", "done")
 
@@ -9188,7 +9850,7 @@ class App(tk.Tk):
     def _set_status_ui(self, text):
         if self._quiet_paused or self._quota_paused or self._snooze_paused:
             return
-        self.v_status.set("🟢  " + truncate_middle(str(text), 44))
+        self.v_status.set(truncate_middle(str(text), 46))
 
     def _notify(self, title, message):
         if not self.v_notifications.get():
@@ -11373,6 +12035,7 @@ class App(tk.Tk):
             {"title": "Cycle Upload Speed Limit", "category": "Engine", "keywords": "bandwidth throttle mbps kbps", "shortcut": "", "cmd": self._cycle_quick_speed},
             {"title": "Cycle Daily Upload Quota", "category": "Engine", "keywords": "quota cap daily mb gb limit", "shortcut": "", "cmd": self._cycle_daily_quota},
             {"title": "Cycle Upload Queue Priority", "category": "Engine", "keywords": "priority order fifo smallest largest", "shortcut": "", "cmd": self._cycle_queue_priority},
+            {"title": "Cycle New-File Upload Grace Delay", "category": "Engine", "keywords": "delay wait grace rename edit lock 3m 5m", "shortcut": "", "cmd": self._cycle_upload_delay},
             {"title": "Reassemble Split Telegram Parts…", "category": "Tools", "keywords": "join merge part001 split recover restore", "shortcut": "", "cmd": self._open_split_reassembler},
             {"title": "Backup Audit Report & Recent Transfers", "category": "Tools", "keywords": "report html markdown timeline history", "shortcut": "Ctrl+R", "cmd": self._open_backup_report},
             {"title": "Storage Footprint & Large-File Analyzer", "category": "Tools", "keywords": "disk size category 50mb", "shortcut": "", "cmd": self._open_storage_analyzer},
@@ -11387,6 +12050,7 @@ class App(tk.Tk):
             {"title": "Keyboard Shortcuts & Quick Guide", "category": "Appearance", "keywords": "help shortcuts keys f1 guide", "shortcut": "F1", "cmd": self._open_shortcuts_modal},
             {"title": "Export Statistics CSV…", "category": "Data", "keywords": "csv report stats", "shortcut": "", "cmd": self._export_stats_csv_ui},
             {"title": "Export Configuration JSON…", "category": "Data", "keywords": "backup settings json", "shortcut": "", "cmd": self._export_config_ui},
+            {"title": "Check for Updates (GitHub)", "category": "System", "keywords": "update upgrade release github version", "shortcut": "", "cmd": self._open_update_modal},
         ]
 
     def _open_command_palette(self):
@@ -11844,6 +12508,9 @@ class App(tk.Tk):
         self.sinks = sinks
         file_filter = self._build_file_filter()
         watch_mod = self.v_watch_modified.get()
+        delay_s = parse_upload_delay_seconds(self.v_upload_delay_label.get())
+        self._watcher_stop = threading.Event()
+        self._watchers = []
         for folder in self.watch_folders:
             if not os.path.isdir(folder):
                 self._log(f"⚠  Missing: {folder}", "warn")
@@ -11864,7 +12531,10 @@ class App(tk.Tk):
                 tg_enabled=self.v_telegram_enabled.get(),
                 drive_enabled=self.v_drive_enabled.get(),
                 folder_ignore_patterns=dict(self.folder_ignore_patterns),
+                upload_delay=float(delay_s),
+                stop_event=self._watcher_stop,
             )
+            self._watchers.append(h)
             obs = Observer()
             obs.schedule(h, folder, recursive=self.v_sub.get())
             obs.start()
@@ -11872,7 +12542,7 @@ class App(tk.Tk):
 
         self.running = True
         self._last_auto_rescan = time.monotonic()
-        self.v_status.set("🟢  Watching…")
+        self.v_status.set("Watching…")
         self.v_current.set("Idle — watching for new files")
         self._check_quiet_hours_now()
         self._check_daily_quota_now()
@@ -11900,6 +12570,9 @@ class App(tk.Tk):
     def _stop_backup(self):
         self.cancel_event.set()
         self._scan_stop.set()
+        if getattr(self, "_watcher_stop", None) is not None:
+            self._watcher_stop.set()
+        self._watchers = []
         self.limiter.set_paused(False)
         for obs in self.observers:
             try:
@@ -11931,7 +12604,7 @@ class App(tk.Tk):
                 pass
         self._staged_archives.clear()
         cleanup_stale_splits(self._split_staging_dir, 0.0)
-        self.v_status.set("⏹  Stopped")
+        self.v_status.set("Stopped")
         self.v_current.set("Idle — backup stopped")
         self.v_destination.set("—")
         self._update_progress_bars(0.0)
@@ -12785,6 +13458,9 @@ class App(tk.Tk):
             "scheduled_scan_weekdays_only": self.v_sched_scan_weekdays.get(),
             "queue_priority": parse_queue_priority(self.v_queue_priority_label.get()),
             "auto_retry_failed_minutes": parse_auto_retry_minutes(self.v_auto_retry_label.get()),
+            "upload_delay_seconds": parse_upload_delay_seconds(self.v_upload_delay_label.get()),
+            "auto_check_updates": bool(self.v_auto_check_updates.get()),
+            "skipped_update_version": str(self._skipped_update_version or ""),
         }
 
     def _save(self):

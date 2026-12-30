@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows-exe:
@@ -38,7 +38,7 @@ jobs:
       - name: Compile-check Python sources
         shell: pwsh
         run: |
-          python -m py_compile telegram_backup_v3.py drive_backup.py bandwidth.py
+          python -m py_compile telegram_backup_v3.py drive_backup.py bandwidth.py updater.py
 
       - name: Run core tests
         shell: pwsh
@@ -54,6 +54,7 @@ jobs:
             --add-data "assets/app_icon.ico;assets" `
             --hidden-import=bandwidth `
             --hidden-import=drive_backup `
+            --hidden-import=updater `
             --hidden-import=telegram `
             --hidden-import=httpx `
             --hidden-import=watchdog.observers `
@@ -83,3 +84,28 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish GitHub Release for In-App Auto-Updater
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = python -c "import re; s=open('telegram_backup_v3.py', encoding='utf-8').read(); print(re.search(r'VERSION\s*=\s*\"(v[^\"]+)\"', s).group(1))"
+          if (-not $ver) { throw "Could not determine VERSION" }
+          $notesFile = "dist/RELEASE_NOTES.md"
+          python -c "
+          import re
+          ver = '$ver'
+          txt = open('docs/CHANGELOG.md', encoding='utf-8').read()
+          m = re.search(rf'(## \[{re.escape(ver)}\][\s\S]*?)(?=\n---|\Z)', txt)
+          body = m.group(1).strip() if m else f'TelegramBackup {ver} Windows release.'
+          open('dist/RELEASE_NOTES.md', 'w', encoding='utf-8').write(body + '\n')
+          "
+          gh release view $ver 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $ver --title "TelegramBackup $ver" --notes-file $notesFile
+            gh release upload $ver dist/TelegramBackup.exe dist/SHA256SUMS.txt --clobber
+          } else {
+            gh release create $ver dist/TelegramBackup.exe dist/SHA256SUMS.txt --title "TelegramBackup $ver" --notes-file $notesFile --latest
+          }

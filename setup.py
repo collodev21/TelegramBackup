@@ -10,13 +10,13 @@ with open("README.md", encoding="utf-8") as f:
 
 setup(
     name="telegrambackup",
-    version="5.15.0",
+    version="5.16.0",
     author="3ala",
     description="Auto-backup any folder on your PC to Telegram, Google Drive, or both",
     long_description=long_description,
     long_description_content_type="text/markdown",
     url="https://github.com/collodev21/TelegramBackup",
-    py_modules=["telegram_backup_v3", "drive_backup", "bandwidth"],
+    py_modules=["telegram_backup_v3", "drive_backup", "bandwidth", "updater"],
     python_requires=">=3.9",
     install_requires=[
         "python-telegram-bot>=21.0",

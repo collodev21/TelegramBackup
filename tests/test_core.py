@@ -22,9 +22,23 @@ from drive_backup import (
     compute_drive_relative_dirs,
 )
 from telegram import InputFile
+from updater import (
+    apply_source_zip_update,
+    backup_user_settings,
+    build_windows_exe_swap_script,
+    compute_file_sha256,
+    is_allowed_source_relpath,
+    is_newer_version,
+    parse_release_payload,
+    parse_sha256sums,
+    parse_version_tuple,
+    verify_file_sha256,
+)
 from telegram_backup_v3 import (
     CAPTION_PRESETS,
+    DEFAULT_UPLOAD_DELAY_SECONDS,
     IGNORE_PRESETS,
+    UPLOAD_DELAY_CHOICES,
     VERSION,
     FileFilter,
     FolderWatcher,
@@ -81,6 +95,8 @@ from telegram_backup_v3 import (
     format_rescan_interval,
     format_snooze_remaining,
     format_telegram_thread_id,
+    format_upload_delay,
+    format_upload_delay_compact,
     generate_backup_audit_report,
     import_config_file,
     is_in_quiet_hours,
@@ -100,6 +116,7 @@ from telegram_backup_v3 import (
     parse_rescan_interval,
     parse_snooze_minutes,
     parse_telegram_thread_id,
+    parse_upload_delay_seconds,
     preview_backup_scan,
     reassemble_split_parts,
     remove_history_keys,
@@ -1688,7 +1705,7 @@ def test_v514_folder_rules_topic_routing_and_file_age():
 
 
 def test_v515_drive_mirroring_and_auto_retry():
-    assert VERSION == "v5.15"
+    assert VERSION.startswith("v5.")
 
     with tempfile.TemporaryDirectory() as tmp:
         root_photos = Path(tmp) / "Photos"
@@ -1813,6 +1830,150 @@ def test_v515_drive_mirroring_and_auto_retry():
         assert len(eng_chk) == 1 and "15 min" in eng_chk[0]["detail"]
 
 
+def test_v516_updater_and_upload_grace_delay():
+    assert VERSION == "v5.16"
+
+    # 1. Version parsing & semver comparison
+    assert parse_version_tuple("v5.16") == (5, 16)
+    assert parse_version_tuple("5.16.1") == (5, 16, 1)
+    assert is_newer_version("v5.17", "v5.16") is True
+    assert is_newer_version("v5.16", "v5.16") is False
+    assert is_newer_version("v5.15", "v5.16") is False
+    assert is_newer_version("v5.16.1", "v5.16") is True
+    assert is_newer_version("v6.0", "v5.99") is True
+
+    # 2. SHA-256 parsing, verification & release payload parsing
+    with tempfile.TemporaryDirectory() as tmp:
+        exe_file = Path(tmp) / "TelegramBackup.exe"
+        exe_file.write_bytes(b"MZ_FAKE_PE_BINARY_PAYLOAD")
+        digest = compute_file_sha256(str(exe_file))
+        parsed_sum = parse_sha256sums(f"{digest}  TelegramBackup.exe\n# comment\ninvalid line\n", "TelegramBackup.exe")
+        assert parsed_sum == digest
+        assert parse_sha256sums(f"{digest}  other.exe\n", "TelegramBackup.exe") is None
+        assert verify_file_sha256(str(exe_file), digest) is True
+        assert verify_file_sha256(str(exe_file), "0" * 64) is False
+
+        payload = {
+            "tag_name": "v5.17",
+            "html_url": "https://github.com/collodev21/TelegramBackup/releases/tag/v5.17",
+            "body": "### What's New\n- Faster uploads",
+            "published_at": "2026-12-31T00:00:00Z",
+            "zipball_url": "https://api.github.com/repos/collodev21/TelegramBackup/zipball/v5.17",
+            "assets": [
+                {"name": "TelegramBackup.exe", "browser_download_url": "https://example.com/TelegramBackup.exe", "size": 12345},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt", "size": 99},
+            ],
+        }
+        parsed = parse_release_payload(payload, current_version="v5.16")
+        assert parsed["ok"] is True
+        assert parsed["latest_version"] == "v5.17"
+        assert parsed["update_available"] is True
+        assert parsed["exe_url"] == "https://example.com/TelegramBackup.exe"
+        assert parsed["checksum_url"] == "https://example.com/SHA256SUMS.txt"
+
+        # 3. Settings backup snapshot preserves config without altering original
+        cfg_file = Path(tmp) / ".tgbackup_v3_config.json"
+        cfg_file.write_text('{"token": "secret", "theme": "dark"}', encoding="utf-8")
+        snap_path = backup_user_settings(str(tmp))
+        assert snap_path and Path(snap_path).is_file()
+        assert Path(snap_path).read_text(encoding="utf-8") == cfg_file.read_text(encoding="utf-8")
+
+        # 4. Source zip safe whitelist extraction (rejects traversal & preserves user files)
+        assert is_allowed_source_relpath("telegram_backup_v3.py") is True
+        assert is_allowed_source_relpath("updater.py") is True
+        assert is_allowed_source_relpath("assets/app_icon.ico") is True
+        assert is_allowed_source_relpath(".git/config") is False
+        assert is_allowed_source_relpath(".tgbackup_v3_config.json") is False
+        assert is_allowed_source_relpath("../evil.py") is False
+
+        app_dir = Path(tmp) / "app"
+        app_dir.mkdir()
+        (app_dir / "telegram_backup_v3.py").write_text("# old", encoding="utf-8")
+        user_cfg = app_dir / ".tgbackup_v3_config.json"
+        user_cfg.write_text('{"keep": true}', encoding="utf-8")
+
+        zip_path = Path(tmp) / "update.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("TelegramBackup-main/telegram_backup_v3.py", "# new v5.17")
+            zf.writestr("TelegramBackup-main/updater.py", "# updater")
+            zf.writestr("TelegramBackup-main/.tgbackup_v3_config.json", '{"overwrite": true}')
+            zf.writestr("TelegramBackup-main/../escape.txt", "bad")
+            zf.writestr("TelegramBackup-main/.git/HEAD", "ref: main")
+
+        updated = apply_source_zip_update(str(zip_path), str(app_dir))
+        assert "telegram_backup_v3.py" in updated and "updater.py" in updated
+        assert (app_dir / "telegram_backup_v3.py").read_text(encoding="utf-8") == "# new v5.17"
+        assert user_cfg.read_text(encoding="utf-8") == '{"keep": true}'
+        assert not (Path(tmp) / "escape.txt").exists()
+        assert not (app_dir / ".git").exists()
+
+        # 5. Windows EXE post-exit swap script generation
+        script = build_windows_exe_swap_script(
+            current_exe=r"C:\Apps\TelegramBackup.exe",
+            staged_exe=r"C:\Temp\TelegramBackup.new.exe",
+            pid=4242,
+        )
+        assert "4242" in script and "TelegramBackup.exe" in script and "TelegramBackup.exe.old" in script
+
+        # 6. Upload Grace Delay helpers & FolderWatcher rename/edit behavior
+        assert DEFAULT_UPLOAD_DELAY_SECONDS == 180
+        assert parse_upload_delay_seconds("Off (Instant)") == 0
+        assert parse_upload_delay_seconds("30 sec") == 30
+        assert parse_upload_delay_seconds("3 min") == 180
+        assert parse_upload_delay_seconds("5 min") == 300
+        assert parse_upload_delay_seconds("5m") == 300
+        assert format_upload_delay(0) == "Off (Instant)"
+        assert format_upload_delay(180) == "3 min"
+        assert format_upload_delay(300) == "5 min"
+        assert format_upload_delay_compact(0) == "Off"
+        assert format_upload_delay_compact(30) == "30s"
+        assert format_upload_delay_compact(180) == "3m"
+
+        # Test: renaming a file during grace period cancels the old name & uploads only the renamed file
+        watch_dir = Path(tmp) / "watched"
+        watch_dir.mkdir()
+        orig = watch_dir / "New Document.txt"
+        renamed = watch_dir / "Final Report.txt"
+        orig.write_text("draft", encoding="utf-8")
+
+        sink = Sink()
+        stop_ev = threading.Event()
+        fw = FolderWatcher(
+            [sink],
+            [],
+            lambda *_: None,
+            stability_enabled=False,
+            upload_delay=0.35,
+            stop_event=stop_ev,
+        )
+        fw.on_created(type("E", (), {"is_directory": False, "src_path": str(orig)})())
+        time.sleep(0.1)
+        assert sink.items == []  # still waiting in grace period, not locked/uploaded yet!
+        orig.rename(renamed)
+        fw.on_moved(type("E", (), {"is_directory": False, "src_path": str(orig), "dest_path": str(renamed)})())
+        time.sleep(0.55)
+        assert sink.items == [str(renamed)]  # old name never enqueued, renamed file uploaded cleanly!
+
+        # Test: stop_event cancels pending grace-period waits immediately
+        sink2 = Sink()
+        stop_ev2 = threading.Event()
+        fw2 = FolderWatcher(
+            [sink2],
+            [],
+            lambda *_: None,
+            stability_enabled=False,
+            upload_delay=10.0,
+            stop_event=stop_ev2,
+        )
+        f3 = watch_dir / "cancelled.txt"
+        f3.write_text("hello", encoding="utf-8")
+        fw2.on_created(type("E", (), {"is_directory": False, "src_path": str(f3)})())
+        time.sleep(0.08)
+        stop_ev2.set()
+        time.sleep(0.15)
+        assert sink2.items == []
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -1834,4 +1995,5 @@ if __name__ == "__main__":
     test_v513_large_file_split_and_timed_snooze()
     test_v514_folder_rules_topic_routing_and_file_age()
     test_v515_drive_mirroring_and_auto_retry()
+    test_v516_updater_and_upload_grace_delay()
     print("core tests passed")
