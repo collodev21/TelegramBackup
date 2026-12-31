@@ -308,9 +308,15 @@ def _exercise_dashboard():
         assert exported["upload_delay_seconds"] == 180
         assert "auto_check_updates" in exported
         assert "skipped_update_version" in exported
+        assert exported["eco_mode_enabled"] is True
+        assert exported["eco_wake_interval_minutes"] == 30
+        assert exported["eco_active_limit_minutes"] == 2
+        assert exported["eco_power_throttle"] is True
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
         assert any(e["title"] == "Check for Updates (GitHub)" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Cycle New-File Upload Grace Delay" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Eco Sync Now (Wake & Upload)" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Trim Process Memory (Free Unused RAM)" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Detect Modified Since Backup" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Backup Audit Report & Recent Transfers" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Zip & Upload Folder…" for e in app._get_command_palette_entries())
@@ -521,6 +527,13 @@ def _exercise_dashboard():
         app._refresh_update_banner()
         app._cycle_upload_delay()
         assert app.v_upload_delay_label.get() == "5 min"
+        # Exercise Eco Sleep-Cycle badge toggle & RAM trim in Dashboard / Settings
+        assert hasattr(app, "_dash_eco_badge") and app._dash_eco_badge.winfo_exists()
+        app._toggle_eco_mode()
+        assert app.v_eco_mode.get() is False
+        app._toggle_eco_mode()
+        assert app.v_eco_mode.get() is True
+        app._trim_ram_now()
         app._set_theme("light")
         app.update_idletasks()
         assert app.theme_name.get() == "light"

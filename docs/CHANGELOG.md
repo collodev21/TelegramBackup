@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.17] — 2026-12-31
+
+### Added
+- **PC-Friendly Eco Sleep-Cycle Mode & 2-Minute Active Duty-Cycle Guard (`eco_mode_enabled`, `eco_wake_interval_minutes`, `eco_active_limit_minutes`, `ECO_WAKE_INTERVAL_CHOICES`, `ECO_ACTIVE_LIMIT_CHOICES`, `evaluate_eco_cycle_state`, `_enter_eco_sleep`, `_wake_eco_cycle`, `_trigger_eco_sync_now`)**: Stops continuous full-drive CPU and disk churn for all-day background use. In Eco Mode (default ON), TelegramBackup wakes on a schedule (`15 min`, **`30 min` default**, `1 hour`, or `2 hours`), runs a lightweight `os.scandir()` pass that respects `upload_delay_seconds` without opening file handles, uploads for at most **`2 minutes`** (`1m` / `2m` / `5m` / `10m` / `Unlimited`), flushes history once, tears down worker threads, trims RAM, and enters Deep Sleep (~0% CPU) until the next cycle or one-click **⚡ Sync Now** (in Dashboard Hero, Watching card, System Tray, and `Ctrl+K` Command Palette). You can still switch to **Real-Time Watching** anytime in 1 click.
+- **Windows Efficiency Mode (EcoQoS) & Idle RAM Trimmer (`apply_windows_eco_mode`, `trim_process_memory`, `get_process_memory_mb`, `cleanup_stale_history_tmps`)**: Automatically lowers background priority / Windows 10–11 EcoQoS throttling when idle or minimized (`eco_power_throttle`), releases unused Python/Tk working-set memory back to Windows upon sleeping or hiding to tray, and cleans orphaned `.tgbackup_v3_*.tmp.*` history temp files older than 24 hours.
+
+### Performance & UI Polish
+- **Eliminated 35 MB History JSON Rewrite Storm & Unnecessary Disk Walks**: Increased `HistoryStore` & `DriveUploader` flush debounce from `3s` to **`45s`** (still flushing cleanly on stop/quit/removal), removed `sorted()` over 130k+ Drive history keys on periodic saves, switched `.tgbackup_v3_drive_history.json` writes to compact JSON (`separators=(",", ":")`), raised idle worker queue timeouts to `1.5s`, throttled background folder-count scans to every 10 minutes (only when the window is visible on Dashboard/Sources) + 5-minute tray-restore throttling, and slowed hidden/sleeping UI event polling from `80 ms` to **`650 ms`**.
+- **Power & Eco Dashboard Badges + Settings Power Card**: Added live clickable `Eco 30m • 2m` Hero badge, `RAM XX MB` telemetry pill, Hero Eco Sleep/Syncing banner with one-click **⚡ Sync Now** / **Real-Time** controls, System Tray **⚡ Sync Now** & mode switcher, `evaluate_backup_readiness` Eco diagnostics check, and a new **POWER & ECO SLEEP-CYCLE** card in **Settings** across both Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.16] — 2026-12-30
 
 ### Added

@@ -1,26 +1,26 @@
 """
-TelegramBackup v5.16
+TelegramBackup v5.17
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
-New files are detected instantly via filesystem watching and uploaded automatically.
+New files are detected and uploaded automatically without hogging CPU, disk, or RAM.
 
 Author  : 3ala
-Version : 5.16
+Version : 5.17
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.16 Highlights:
-  - In-App GitHub Auto-Update Notifications & Safe One-Click Updater (updater.py):
-    silently checks GitHub Releases off the Tk main thread, shows a non-intrusive
-    Dashboard banner & Sidebar badge when a new version ships, downloads with live
-    progress, verifies SHA-256 checksums for Windows EXEs, snapshots user config
-    before applying, and restarts cleanly without ever losing settings or history.
-  - Complete Modern GUI Redesign (Dark & Light Themes):
-    Windows 11 native dark/light titlebar sync, refined Obsidian/Emerald & Fluent
-    Light palettes, zero-clipping Sidebar fitting all controls & theme toggle,
-    Dashboard proportioned so Live Activity is always visible with non-overlapping
-    telemetry, 2-row readable Backup Sources cards, side-by-side Statistics KPIs,
-    dark-safe disabled inputs, and flat themed scrollbars across all logs & views.
+v5.17 Highlights:
+  - PC-Friendly Eco Sleep-Cycle Mode & 2-Minute Active Duty-Cycle Guard:
+    Wakes every 30 minutes (configurable 15m/30m/1h/2h), uploads for at most
+    2 minutes, flushes history once, tears down idle workers, trims RAM, and
+    returns to ~0% CPU Deep Sleep until the next cycle or one-click Sync Now.
+  - Windows Efficiency Mode (EcoQoS) & Idle Working-Set Memory Trimmer:
+    Enables Windows BelowNormal priority + EcoQoS power throttling, cleans
+    stale history temp files, and releases idle Python/Tk heap back to Windows.
+  - Eliminated 35 MB History JSON Rewrite Storm & Excessive Disk Scans:
+    45s compact history debouncing, no periodic 130k-item sorting, 1.5s idle
+    worker waits, 10-minute throttled UI folder counting, and adaptive 650 ms
+    background UI event polling when minimized or sleeping.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -30,6 +30,7 @@ import asyncio
 import csv
 import ctypes
 import fnmatch
+import gc
 import hashlib
 import heapq
 import html
@@ -106,7 +107,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.16"
+VERSION      = "v5.17"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -287,6 +288,123 @@ def apply_windows_titlebar_theme(window, dark: bool = True):
         pass
 
 
+def apply_windows_eco_mode(enable: bool = True) -> bool:
+    """Apply or clear Windows Below-Normal priority and EcoQoS power throttling."""
+    if sys.platform != "win32":
+        return False
+    applied = False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        h_proc = kernel32.GetCurrentProcess()
+        prio = 0x00004000 if enable else 0x00000020  # BELOW_NORMAL vs NORMAL
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetPriorityClass.restype = ctypes.c_int
+        if kernel32.SetPriorityClass(h_proc, prio):
+            applied = True
+
+        class _POWER_THROTTLING(ctypes.Structure):
+            _fields_ = [
+                ("Version", ctypes.c_uint32),
+                ("ControlMask", ctypes.c_uint32),
+                ("StateMask", ctypes.c_uint32),
+            ]
+
+        state = _POWER_THROTTLING(
+            Version=1,
+            ControlMask=0x1,  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            StateMask=0x1 if enable else 0x0,
+        )
+        kernel32.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetProcessInformation.restype = ctypes.c_int
+        # ProcessPowerThrottling == 4
+        if kernel32.SetProcessInformation(h_proc, 4, ctypes.byref(state), ctypes.sizeof(state)):
+            applied = True
+    except Exception:
+        pass
+    return applied
+
+
+def trim_process_memory(collect_gc: bool = True) -> bool:
+    """Run garbage collection and ask Windows to trim unused working-set pages."""
+    if collect_gc:
+        try:
+            gc.collect()
+        except Exception:
+            pass
+    if sys.platform != "win32":
+        return bool(collect_gc)
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+        kernel32.SetProcessWorkingSetSize.restype = ctypes.c_int
+        h_proc = kernel32.GetCurrentProcess()
+        return bool(kernel32.SetProcessWorkingSetSize(h_proc, ctypes.c_size_t(-1), ctypes.c_size_t(-1)))
+    except Exception:
+        return False
+
+
+def get_process_memory_mb() -> float:
+    """Return current resident working-set memory in MB (0.0 on unsupported platforms)."""
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint32),
+                ("PageFaultCount", ctypes.c_uint32),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        counters = _PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(counters)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        h_proc = kernel32.GetCurrentProcess()
+        fn = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+        if fn is None:
+            fn = ctypes.windll.psapi.GetProcessMemoryInfo
+        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        if fn(h_proc, ctypes.byref(counters), counters.cb):
+            return round(counters.WorkingSetSize / (1024 * 1024), 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def cleanup_stale_history_tmps(dir_path: str | None = None, max_age_hours: float = 24.0) -> int:
+    """Remove leftover orphaned ``.tgbackup_v*.json.tmp.*`` files older than ``max_age_hours``."""
+    target = dir_path or os.path.expanduser("~")
+    if not target or not os.path.isdir(target):
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    removed = 0
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                name = entry.name
+                if not name.startswith(".tgbackup_v") or ".json.tmp." not in name:
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime <= cutoff:
+                        os.unlink(entry.path)
+                        removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return removed
+
+
 def resource_path(relative_path: str) -> str:
     """Resolve bundled asset path for both source runs and PyInstaller one-file EXE."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -304,7 +422,10 @@ def atomic_write_json(path: str, payload, indent=None):
     tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=indent)
+            if indent is None:
+                json.dump(payload, handle, separators=(",", ":"))
+            else:
+                json.dump(payload, handle, indent=indent)
             handle.flush()
             try:
                 os.fsync(handle.fileno())
@@ -356,7 +477,7 @@ def save_hist(s, path=HISTORY_FILE):
 class HistoryStore:
     """Thread-safe debounced atomic JSON store for uploaded file keys."""
 
-    def __init__(self, path: str = HISTORY_FILE, debounce_seconds: float = 3.0):
+    def __init__(self, path: str = HISTORY_FILE, debounce_seconds: float = 45.0):
         self.path = path
         self.debounce_seconds = max(0.0, float(debounce_seconds))
         self._lock = threading.Lock()
@@ -1319,6 +1440,183 @@ def parse_upload_delay_seconds(value, default: int = 0) -> int:
     return max(0, min(3600, int(default or 0)))
 
 
+DEFAULT_ECO_WAKE_MINUTES = 30
+DEFAULT_ECO_ACTIVE_LIMIT_MINUTES = 2
+
+ECO_WAKE_INTERVAL_CHOICES = [
+    ("15 min", 15),
+    ("30 min", 30),
+    ("1 hour", 60),
+    ("2 hours", 120),
+]
+
+ECO_ACTIVE_LIMIT_CHOICES = [
+    ("1 min", 1),
+    ("2 min", 2),
+    ("5 min", 5),
+    ("10 min", 10),
+    ("Unlimited", 0),
+]
+
+
+def format_eco_wake_interval(minutes: int) -> str:
+    """Format Eco Sleep-Cycle wake interval in minutes for Settings dropdowns."""
+    mins = max(5, min(1440, int(minutes or DEFAULT_ECO_WAKE_MINUTES)))
+    for label, val in ECO_WAKE_INTERVAL_CHOICES:
+        if val == mins:
+            return label
+    if mins % 60 == 0:
+        hrs = mins // 60
+        return f"{hrs} hour" if hrs == 1 else f"{hrs} hours"
+    return f"{mins} min"
+
+
+def parse_eco_wake_minutes(value, default: int = DEFAULT_ECO_WAKE_MINUTES) -> int:
+    """Parse an Eco wake interval label or number into clamped minutes (5..1440)."""
+    fallback = max(5, min(1440, int(default or DEFAULT_ECO_WAKE_MINUTES)))
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, (int, float)):
+        return max(5, min(1440, int(round(value))))
+    text = str(value or "").strip().lower()
+    if not text:
+        return fallback
+    for label, mins in ECO_WAKE_INTERVAL_CHOICES:
+        if text == label.lower():
+            return mins
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours)$", text)
+    if m:
+        return max(5, min(1440, int(round(float(m.group(1)) * 60))))
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes)?$", text)
+    if m:
+        return max(5, min(1440, int(round(float(m.group(1))))))
+    return fallback
+
+
+def format_eco_active_limit(minutes: int) -> str:
+    """Format the per-wake active upload duty-cycle budget in minutes."""
+    mins = max(0, min(60, int(minutes or 0)))
+    if mins <= 0:
+        return "Unlimited"
+    for label, val in ECO_ACTIVE_LIMIT_CHOICES:
+        if val == mins:
+            return label
+    return f"{mins} min"
+
+
+def parse_eco_active_minutes(value, default: int = DEFAULT_ECO_ACTIVE_LIMIT_MINUTES) -> int:
+    """Parse the active duty-cycle limit label or number into minutes (0 = Unlimited, max 60)."""
+    fallback = max(0, min(60, int(default if default is not None else DEFAULT_ECO_ACTIVE_LIMIT_MINUTES)))
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, (int, float)):
+        return max(0, min(60, int(round(value))))
+    text = str(value or "").strip().lower()
+    if not text:
+        return fallback
+    if text in {"off", "none", "unlimited", "0", "0m"}:
+        return 0
+    for label, mins in ECO_ACTIVE_LIMIT_CHOICES:
+        if text == label.lower():
+            return mins
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes)?$", text)
+    if m:
+        return max(0, min(60, int(round(float(m.group(1))))))
+    return fallback
+
+
+def format_eco_countdown(seconds: float) -> str:
+    """Format an Eco sleep or active-budget countdown concisely (e.g. '29m', '1m 42s')."""
+    secs = max(0, int(round(float(seconds or 0.0))))
+    if secs <= 0:
+        return "0s"
+    hours, rem = divmod(secs, 3600)
+    mins, sec = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m"
+    if mins >= 10:
+        return f"{mins}m"
+    if mins > 0:
+        return f"{mins}m {sec:02d}s"
+    return f"{sec}s"
+
+
+def evaluate_eco_cycle_state(
+    enabled: bool,
+    state: str,
+    wake_interval_minutes: int = DEFAULT_ECO_WAKE_MINUTES,
+    active_limit_minutes: int = DEFAULT_ECO_ACTIVE_LIMIT_MINUTES,
+    cycle_started_at: float | None = None,
+    next_wake_at: float | None = None,
+    active_queue_count: int = 0,
+    scan_in_progress: bool = False,
+    now_ts: float | None = None,
+    idle_drain_seconds: float = 12.0,
+) -> dict:
+    """Pure state evaluator for Eco Sleep-Cycle wake/sleep transitions & 2-min duty cap."""
+    now = time.time() if now_ts is None else float(now_ts)
+    wake_m = parse_eco_wake_minutes(wake_interval_minutes)
+    limit_m = parse_eco_active_minutes(active_limit_minutes)
+    if not enabled:
+        return {
+            "enabled": False,
+            "state": "real_time",
+            "wake_minutes": wake_m,
+            "active_limit_minutes": limit_m,
+            "active_elapsed_seconds": 0.0,
+            "active_remaining_seconds": 0.0,
+            "sleep_remaining_seconds": 0.0,
+            "active_cap_reached": False,
+            "should_wake": False,
+            "should_sleep_idle": False,
+            "badge_label": "Real-Time",
+        }
+
+    norm_state = "syncing" if str(state or "").lower() == "syncing" else "sleeping"
+    if norm_state == "syncing":
+        elapsed = max(0.0, now - float(cycle_started_at)) if cycle_started_at is not None else 0.0
+        cap_s = float(limit_m) * 60.0 if limit_m > 0 else 0.0
+        rem_s = max(0.0, cap_s - elapsed) if cap_s > 0 else 0.0
+        cap_reached = bool(cap_s > 0 and elapsed >= cap_s)
+        idle_done = bool(
+            not cap_reached
+            and not scan_in_progress
+            and int(active_queue_count or 0) <= 0
+            and elapsed >= max(0.0, float(idle_drain_seconds))
+        )
+        badge = f"Sync {format_eco_countdown(rem_s)}" if cap_s > 0 else "Eco Sync"
+        return {
+            "enabled": True,
+            "state": "syncing",
+            "wake_minutes": wake_m,
+            "active_limit_minutes": limit_m,
+            "active_elapsed_seconds": elapsed,
+            "active_remaining_seconds": rem_s,
+            "sleep_remaining_seconds": 0.0,
+            "active_cap_reached": cap_reached,
+            "should_wake": False,
+            "should_sleep_idle": idle_done,
+            "badge_label": badge,
+        }
+
+    sleep_rem = max(0.0, float(next_wake_at) - now) if next_wake_at is not None else 0.0
+    should_wake = bool(next_wake_at is None or now >= float(next_wake_at))
+    badge = f"Eco {wake_m}m • {limit_m}m" if limit_m > 0 else f"Eco {wake_m}m"
+    return {
+        "enabled": True,
+        "state": "sleeping",
+        "wake_minutes": wake_m,
+        "active_limit_minutes": limit_m,
+        "active_elapsed_seconds": 0.0,
+        "active_remaining_seconds": 0.0,
+        "sleep_remaining_seconds": sleep_rem,
+        "active_cap_reached": False,
+        "should_wake": should_wake,
+        "should_sleep_idle": False,
+        "badge_label": badge,
+    }
+
+
 AUTO_RETRY_FAILED_CHOICES = [
     ("Off", 0),
     ("5 min", 5),
@@ -1959,6 +2257,10 @@ def evaluate_backup_readiness(
     quota_overridden_date: str | None = None,
     snooze_until: float | None = None,
     auto_retry_failed_minutes: int = 0,
+    eco_mode_enabled: bool = False,
+    eco_state: str = "real_time",
+    eco_wake_minutes: int = DEFAULT_ECO_WAKE_MINUTES,
+    eco_active_limit_minutes: int = DEFAULT_ECO_ACTIVE_LIMIT_MINUTES,
 ) -> dict:
     """Evaluate overall backup readiness and produce actionable diagnostic checks."""
     folders = list(watch_folders or [])
@@ -2127,11 +2429,20 @@ def evaluate_backup_readiness(
     else:
         retry_m = parse_auto_retry_minutes(auto_retry_failed_minutes)
         retry_note = f" Auto-retry failed: {format_auto_retry_interval(retry_m)}." if retry_m > 0 else ""
+        if eco_mode_enabled:
+            cap_txt = f", {eco_active_limit_minutes}m cap" if int(eco_active_limit_minutes or 0) > 0 else ""
+            eco_note = (
+                f"Eco Sleep ({eco_wake_minutes}m interval{cap_txt}) — "
+                + ("Deep Sleep (~0% CPU)" if eco_state == "sleeping" else "Active sync cycle")
+            )
+            detail_msg = f"{eco_note} ({q_pend:,} pending, 0 failed).{retry_note}"
+        else:
+            detail_msg = f"Watching live ({q_pend:,} pending, 0 failed).{retry_note}"
         checks.append({
             "id": "queue_engine",
             "title": "Engine & Queue",
             "status": "ok",
-            "detail": f"Watching live ({q_pend:,} pending, 0 failed).{retry_note}",
+            "detail": detail_msg,
             "action": "",
         })
 
@@ -3826,7 +4137,7 @@ class Uploader(threading.Thread):
         self.thread_id = parse_telegram_thread_id(thread_id)
         self.folder_threads = dict(folder_threads) if isinstance(folder_threads, dict) else {}
         self.q = PriorityPathQueue(mode=priority_mode)
-        self.history = HistoryStore(history_path, debounce_seconds=3.0)
+        self.history = HistoryStore(history_path, debounce_seconds=45.0)
         self.uploaded = self.history._items  # backward-compatible attribute
         self.active = True
         self.DELAY = 1.5
@@ -3988,7 +4299,7 @@ class Uploader(threading.Thread):
         async with Bot(token=self.token, request=request) as bot:
             while self.active:
                 try:
-                    path = self.q.get(timeout=0.4)
+                    path = self.q.get(timeout=1.5)
                 except queue.Empty:
                     self.history.flush(force=False)
                     continue
@@ -4793,6 +5104,16 @@ class App(tk.Tk):
         self._update_info: dict | None = None
         self._checking_updates = False
         self._last_update_dlg = None
+
+        # v5.17 Eco Sleep-Cycle & Power Saver config
+        self.v_eco_mode = tk.BooleanVar(value=bool(cfg.get("eco_mode_enabled", True)))
+        init_eco_wake = parse_eco_wake_minutes(cfg.get("eco_wake_interval_minutes", DEFAULT_ECO_WAKE_MINUTES))
+        init_eco_active = parse_eco_active_minutes(cfg.get("eco_active_limit_minutes", DEFAULT_ECO_ACTIVE_LIMIT_MINUTES))
+        self.v_eco_wake_label = tk.StringVar(value=format_eco_wake_interval(init_eco_wake))
+        self.v_eco_active_label = tk.StringVar(value=format_eco_active_limit(init_eco_active))
+        self.v_eco_power_throttle = tk.BooleanVar(value=bool(cfg.get("eco_power_throttle", True)))
+        init_ram = get_process_memory_mb()
+        self.v_ram_status = tk.StringVar(value=(f"{init_ram:.0f} MB" if init_ram > 0 else "Low-RAM Mode"))
         self.v_stability_enabled = tk.BooleanVar(value=cfg.get("stability_enabled", True))
         self.v_stability_delay = tk.StringVar(value=str(cfg.get("stability_delay", 2)))
         self.v_retry_count = tk.StringVar(value=str(cfg.get("retry_count", 5)))
@@ -4953,6 +5274,12 @@ class App(tk.Tk):
         self._last_auto_rescan = time.monotonic()
         self._last_auto_retry_failed = time.monotonic()
         self._last_scheduled_scan_date = None
+        self._last_fc_update_ts = 0.0
+        self._scanning_folders = False
+        self._eco_state = "real_time"
+        self._eco_cycle_started_at: float | None = None
+        self._eco_next_wake_at: float | None = None
+        self._eco_after_id = None
         self._dash_log_errors_only = tk.BooleanVar(value=False)
         self._current_item_size = 0
         self._current_upload_path = ""
@@ -4994,13 +5321,19 @@ class App(tk.Tk):
             if start_min:
                 self.after(150, self._apply_start_minimized)
         if start_min:
-            self.after(300000, self._refresh_fc)
+            self.after(600000, self._refresh_fc)
         else:
             self._refresh_fc()
         threading.Thread(
-            target=lambda: (cleanup_stale_archives(self._archive_staging_dir, 24.0), cleanup_stale_splits(self._split_staging_dir, 24.0)),
+            target=lambda: (
+                cleanup_stale_archives(self._archive_staging_dir, 24.0),
+                cleanup_stale_splits(self._split_staging_dir, 24.0),
+                cleanup_stale_history_tmps(os.path.dirname(HISTORY_FILE), 24.0),
+            ),
             daemon=True,
         ).start()
+        if self.v_eco_power_throttle.get():
+            apply_windows_eco_mode(True)
         self.after(100, self._poll_ui_events)
         self.after(5000, self._quiet_hours_tick)
         self.after(30000, self._auto_rescan_tick)
@@ -5202,6 +5535,25 @@ class App(tk.Tk):
             accent_c = C["err"]
             btn_txt = "Check Now"
             btn_cmd = lambda: threading.Thread(target=self._network_probe, daemon=True).start()
+        elif self.running and self.v_eco_mode.get() and self._eco_state == "sleeping":
+            eco_ev = self._current_eco_eval()
+            ram_val = self.v_ram_status.get()
+            ram_txt = f"  •  {ram_val} RAM" if ram_val.endswith("MB") else ""
+            msg = f"🔋  Eco Sleep (~0% CPU) — next sync in {format_eco_countdown(eco_ev['sleep_remaining_seconds'])}{ram_txt}"
+            accent_c = C["accent"]
+            btn_txt = "⚡ Sync Now"
+            btn_cmd = self._trigger_eco_sync_now
+        elif self.running and self.v_eco_mode.get() and self._eco_state == "syncing":
+            eco_ev = self._current_eco_eval()
+            cap_note = (
+                f"{format_eco_countdown(eco_ev['active_remaining_seconds'])} left of {eco_ev['active_limit_minutes']}m budget"
+                if eco_ev["active_limit_minutes"] > 0
+                else "active cycle"
+            )
+            msg = f"⚡  Eco Sync Active — {cap_note}"
+            accent_c = C["accent2"]
+            btn_txt = "Sleep Now"
+            btn_cmd = lambda: self._enter_eco_sleep("manual")
         elif q_sum["errors"] > 0:
             msg = f"⚠️  {q_sum['errors']:,} failed upload(s) in Activity & Queue"
             accent_c = C["warn"]
@@ -5247,6 +5599,10 @@ class App(tk.Tk):
             clr = C["err"]
             border_clr = C["err"]
             hero_bar_clr = C["err"]
+        elif self.v_eco_mode.get() and self._eco_state == "sleeping":
+            clr = C["accent"]
+            border_clr = C["accent"]
+            hero_bar_clr = C["accent"]
         elif health == "Attention":
             clr = C["done"]
             border_clr = C["warn"]
@@ -6530,6 +6886,27 @@ class App(tk.Tk):
             )
             ret_b.pack(side="left", padx=(0, 5))
             self._attach_tooltip(ret_b, f"Auto-retry failed uploads every {format_auto_retry_interval(retry_m)}")
+        eco_on = bool(self.v_eco_mode.get())
+        eco_wake_m = parse_eco_wake_minutes(self.v_eco_wake_label.get())
+        eco_cap_m = parse_eco_active_minutes(self.v_eco_active_label.get())
+        eco_txt = (f"Eco {eco_wake_m}m • {eco_cap_m}m" if eco_cap_m > 0 else f"Eco {eco_wake_m}m") if eco_on else "Real-Time"
+        eco_b = tk.Label(
+            hero_badges,
+            text=eco_txt,
+            font=("Consolas", 8, "bold"),
+            bg=C["tag"],
+            fg=C["done"] if eco_on else C["sub"],
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+        eco_b.pack(side="left", padx=(0, 5))
+        eco_b.bind("<Button-1>", lambda _e: self._toggle_eco_mode())
+        self._dash_eco_badge = eco_b
+        self._attach_tooltip(
+            eco_b,
+            f"PC-Friendly Mode: {'Eco Sleep-Cycle ON (click to switch to Real-Time)' if eco_on else 'Real-Time Watching (click to enable 30m/2m Eco Sleep-Cycle)'}",
+        )
         tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 8, "bold"), bg=C["tag"], fg=C["accent"], padx=8, pady=2, width=11, anchor="center").pack(side="left")
 
         mid_row = tk.Frame(status_card, bg=C["card"])
@@ -6690,6 +7067,12 @@ class App(tk.Tk):
         )
         btn_prev.pack(side="right")
         self._attach_tooltip(btn_prev, "Dry-run scan: see eligible, duplicate, and filtered files without uploading")
+        btn_sync = self._big_btn(
+            watch_hdr, "⚡ Sync Now", self._trigger_eco_sync_now,
+            bg=C["tag"], fg=C["done"], padx=8, pady=2, font=("Segoe UI", 8, "bold"),
+        )
+        btn_sync.pack(side="right", padx=(0, 5))
+        self._attach_tooltip(btn_sync, "Wake Eco Sleep cycle (or start backup) and sync pending files right now")
 
         sum_line = tk.Frame(left_col, bg=C["card"])
         sum_line.pack(fill="x", padx=12, pady=(0, 1))
@@ -8571,6 +8954,88 @@ class App(tk.Tk):
         retry_menu.pack(side="left", padx=(10, 8))
         tk.Label(retry_row, text="Automatically re-queue failed items when online & unpaused", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
+        # 5b. Power & Eco Sleep-Cycle Card (PC-friendly CPU/RAM Saver)
+        eco_card = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
+        eco_card.grid(row=6, column=0, sticky="ew", pady=(0, 10))
+        eco_card.grid_columnconfigure(0, weight=1)
+        tk.Frame(eco_card, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
+        eco_hdr = tk.Frame(eco_card, bg=C["card"])
+        eco_hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 4))
+        tk.Label(eco_hdr, text="POWER & ECO SLEEP-CYCLE (PC-FRIENDLY CPU / RAM SAVER)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        tk.Label(eco_hdr, textvariable=self.v_ram_status, font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["done"], padx=7, pady=1).pack(side="right")
+        tk.Label(eco_hdr, text="RAM:", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right", padx=(6, 4))
+
+        tk.Checkbutton(
+            eco_card,
+            text="  🔋  Enable Eco Sleep-Cycle Mode (sleep at ~0% CPU & sync in short scheduled bursts instead of watching all day)",
+            variable=self.v_eco_mode,
+            command=self._on_eco_setting_changed,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(2, 6))
+
+        eco_r1 = tk.Frame(eco_card, bg=C["card"])
+        eco_r1.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 6))
+        tk.Label(eco_r1, text="Wake & sync every:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        eco_wake_menu = tk.OptionMenu(
+            eco_r1,
+            self.v_eco_wake_label,
+            *[lbl for lbl, _ in ECO_WAKE_INTERVAL_CHOICES],
+            command=lambda _v: self._apply_s(),
+        )
+        self._style_option_menu(eco_wake_menu)
+        eco_wake_menu.pack(side="left", padx=(8, 18))
+
+        tk.Label(eco_r1, text="Max active duty per cycle:", font=("Segoe UI", 9), bg=C["card"], fg=C["text"]).pack(side="left")
+        eco_lim_menu = tk.OptionMenu(
+            eco_r1,
+            self.v_eco_active_label,
+            *[lbl for lbl, _ in ECO_ACTIVE_LIMIT_CHOICES],
+            command=lambda _v: self._apply_s(),
+        )
+        self._style_option_menu(eco_lim_menu)
+        eco_lim_menu.pack(side="left", padx=(8, 8))
+
+        eco_r2 = tk.Frame(eco_card, bg=C["card"])
+        eco_r2.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
+        tk.Checkbutton(
+            eco_r2,
+            text="  🛡️  Windows Efficiency Mode (EcoQoS + Below-Normal priority + idle RAM trim)",
+            variable=self.v_eco_power_throttle,
+            command=self._apply_s,
+            bg=C["card"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left")
+        self._big_btn(
+            eco_r2,
+            "⚡  Sync Now",
+            self._trigger_eco_sync_now,
+            bg=C["accent"],
+            fg=C["btn_fg_dark"],
+            hover=C["accent_hover"],
+            padx=11,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right", padx=(6, 0))
+        self._big_btn(
+            eco_r2,
+            "🧹  Trim RAM",
+            self._trim_ram_now,
+            bg=C["tag"],
+            fg=C["accent2"],
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
+
         # 6. System Options
         opts = [
             (self.v_autostart, "🚀  Start with Windows", "Adds TelegramBackup to Windows startup registry."),
@@ -8581,7 +9046,7 @@ class App(tk.Tk):
             (self.v_notifications, "💬  Windows notifications", "Show tray notifications for lifecycle and network events."),
         ]
         sys_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        sys_card.grid(row=6, column=0, sticky="ew", pady=(0, 10))
+        sys_card.grid(row=7, column=0, sticky="ew", pady=(0, 10))
         sys_card.grid_columnconfigure(1, weight=1)
         tk.Frame(sys_card, bg=C["accent2"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
         tk.Label(sys_card, text="SYSTEM & STARTUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 4))
@@ -8595,7 +9060,7 @@ class App(tk.Tk):
 
         # 7. Export / Import Config & History Maintenance Card (clean 4x2 equal-width grid)
         cio = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        cio.grid(row=7, column=0, sticky="ew", pady=(0, 10))
+        cio.grid(row=8, column=0, sticky="ew", pady=(0, 10))
         tk.Frame(cio, bg=C["accent"], height=3).pack(fill="x")
         tk.Label(cio, text="BACKUP & RESTORE CONFIGURATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14, pady=(10, 4))
         tk.Label(
@@ -8634,7 +9099,7 @@ class App(tk.Tk):
 
         # 8. Keyboard Shortcuts Reference Card
         sc_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
-        sc_card.grid(row=8, column=0, sticky="ew", pady=(0, 14))
+        sc_card.grid(row=9, column=0, sticky="ew", pady=(0, 14))
         tk.Frame(sc_card, bg=C["purple"], height=3).pack(fill="x")
         sc_hdr = tk.Frame(sc_card, bg=C["card"])
         sc_hdr.pack(fill="x", padx=14, pady=(10, 6))
@@ -8739,6 +9204,8 @@ class App(tk.Tk):
         delay_s = parse_upload_delay_seconds(self.v_upload_delay_label.get())
         for w_h in getattr(self, "_watchers", []):
             w_h.upload_delay = float(delay_s)
+        apply_windows_eco_mode(bool(self.v_eco_power_throttle.get()))
+        self._refresh_ram_status()
         self._save()
         self._check_quiet_hours_now()
         self._check_daily_quota_now()
@@ -8893,6 +9360,18 @@ class App(tk.Tk):
             self.v_auto_check_updates.set(bool(cfg["auto_check_updates"]))
         if "skipped_update_version" in cfg:
             self._skipped_update_version = str(cfg["skipped_update_version"] or "")
+        if "eco_mode_enabled" in cfg:
+            self.v_eco_mode.set(bool(cfg["eco_mode_enabled"]))
+        if "eco_wake_interval_minutes" in cfg:
+            self.v_eco_wake_label.set(
+                format_eco_wake_interval(parse_eco_wake_minutes(cfg["eco_wake_interval_minutes"]))
+            )
+        if "eco_active_limit_minutes" in cfg:
+            self.v_eco_active_label.set(
+                format_eco_active_limit(parse_eco_active_minutes(cfg["eco_active_limit_minutes"]))
+            )
+        if "eco_power_throttle" in cfg:
+            self.v_eco_power_throttle.set(bool(cfg["eco_power_throttle"]))
 
     # ── In-App GitHub Auto-Updater ────────────────────────────────────────────
 
@@ -9840,7 +10319,10 @@ class App(tk.Tk):
         except tk.TclError:
             return
         try:
-            self.after(80, self._poll_ui_events)
+            is_vis = self._is_window_visible()
+            is_sleeping = bool(self.running and self.v_eco_mode.get() and self._eco_state == "sleeping")
+            delay_ms = 650 if (not is_vis or is_sleeping) else 80
+            self.after(delay_ms, self._poll_ui_events)
         except tk.TclError:
             pass
 
@@ -11025,6 +11507,10 @@ class App(tk.Tk):
                     quota_overridden_date=self._quota_override_date,
                     snooze_until=self._snooze_until,
                     auto_retry_failed_minutes=parse_auto_retry_minutes(self.v_auto_retry_label.get()),
+                    eco_mode_enabled=bool(self.v_eco_mode.get()),
+                    eco_state=str(self._eco_state or "real_time"),
+                    eco_wake_minutes=parse_eco_wake_minutes(self.v_eco_wake_label.get()),
+                    eco_active_limit_minutes=parse_eco_active_minutes(self.v_eco_active_label.get()),
                 )
                 if not stop_ev.is_set():
                     self._post_ui(_render_report, report)
@@ -12036,6 +12522,9 @@ class App(tk.Tk):
             {"title": "Cycle Daily Upload Quota", "category": "Engine", "keywords": "quota cap daily mb gb limit", "shortcut": "", "cmd": self._cycle_daily_quota},
             {"title": "Cycle Upload Queue Priority", "category": "Engine", "keywords": "priority order fifo smallest largest", "shortcut": "", "cmd": self._cycle_queue_priority},
             {"title": "Cycle New-File Upload Grace Delay", "category": "Engine", "keywords": "delay wait grace rename edit lock 3m 5m", "shortcut": "", "cmd": self._cycle_upload_delay},
+            {"title": "Eco Sync Now (Wake & Upload)", "category": "Engine", "keywords": "eco sync wake upload now cpu", "shortcut": "", "cmd": self._trigger_eco_sync_now},
+            {"title": "Switch to Real-Time Mode" if self.v_eco_mode.get() else "Enable Eco Sleep-Cycle Mode (30m / 2m)", "category": "Engine", "keywords": "eco sleep cycle power saver cpu ram 30m 2m", "shortcut": "", "cmd": self._toggle_eco_mode},
+            {"title": "Trim Process Memory (Free Unused RAM)", "category": "System", "keywords": "ram memory trim gc free", "shortcut": "", "cmd": self._trim_ram_now},
             {"title": "Reassemble Split Telegram Parts…", "category": "Tools", "keywords": "join merge part001 split recover restore", "shortcut": "", "cmd": self._open_split_reassembler},
             {"title": "Backup Audit Report & Recent Transfers", "category": "Tools", "keywords": "report html markdown timeline history", "shortcut": "Ctrl+R", "cmd": self._open_backup_report},
             {"title": "Storage Footprint & Large-File Analyzer", "category": "Tools", "keywords": "disk size category 50mb", "shortcut": "", "cmd": self._open_storage_analyzer},
@@ -12404,36 +12893,49 @@ class App(tk.Tk):
         dlg.bind("<Escape>", lambda _e: (stop_ev.set(), dlg.destroy()))
         self._last_reassemble_dlg = dlg
 
-    # ── Start / Stop / Quick Upload / Async Scandir Scans ─────────────────────
+    # ── Start / Stop / Eco Sleep-Cycle / Quick Upload / Async Scandir Scans ──
 
-    def _start_backup(self):
-        if self.running:
-            return
+    def _current_eco_eval(self, now_ts: float | None = None) -> dict:
+        q_sum = summarize_queue_items(self.queue_items)
+        return evaluate_eco_cycle_state(
+            enabled=bool(self.v_eco_mode.get()),
+            state=self._eco_state,
+            wake_interval_minutes=parse_eco_wake_minutes(self.v_eco_wake_label.get()),
+            active_limit_minutes=parse_eco_active_minutes(self.v_eco_active_label.get()),
+            cycle_started_at=self._eco_cycle_started_at,
+            next_wake_at=self._eco_next_wake_at,
+            active_queue_count=q_sum["pending"],
+            scan_in_progress=self._scanning_folders,
+            now_ts=now_ts,
+        )
+
+    def _refresh_ram_status(self):
+        mb = get_process_memory_mb()
+        if mb > 0:
+            self.v_ram_status.set(f"{mb:.0f} MB")
+
+    def _trim_ram_now(self):
+        trim_process_memory(collect_gc=True)
+        self._refresh_ram_status()
+        ram_lbl = self.v_ram_status.get()
+        self._log(f"🧹  Memory trimmed — working set: {ram_lbl}.", "sub")
+        self._show_toast(f"RAM trimmed ({ram_lbl})", "done")
+
+    def _cancel_eco_timer(self):
+        if getattr(self, "_eco_after_id", None) is not None:
+            try:
+                self.after_cancel(self._eco_after_id)
+            except tk.TclError:
+                pass
+            self._eco_after_id = None
+
+    def _start_workers(self) -> bool:
+        """Start enabled destination worker threads (Telegram Uploader / DriveUploader)."""
         self.cancel_event.clear()
         self._scan_stop.clear()
         self.limiter.reset()
         self.limiter.set_limit(self._current_limit())
         self.limiter.set_paused(False)
-        self.paused = False
-        self._quiet_paused = False
-        self._quiet_override = False
-
-        if not self.watch_folders:
-            self._log("⚠  Add at least one folder first.", "warn")
-            return
-        if not self.v_telegram_enabled.get() and not self.v_drive_enabled.get():
-            self._log("⚠  Enable Telegram Backup, Google Drive Backup, or both.", "warn")
-            return
-        if self.v_telegram_enabled.get() and not (self.v_token.get().strip() and self.v_chat.get().strip()):
-            self._log("⚠  Telegram is enabled but token or chat ID is missing.", "warn")
-            return
-        if self.v_drive_enabled.get() and not self.v_drive_credentials.get().strip():
-            self._log("⚠  Google Drive is enabled but credentials.json is missing.", "warn")
-            return
-        if self.v_drive_enabled.get() and not drive_available():
-            self._log("⚠  " + drive_install_hint(), "warn")
-            return
-
         sinks = []
         prio_mode = parse_queue_priority(self.v_queue_priority_label.get())
         if self.v_telegram_enabled.get():
@@ -12499,13 +13001,20 @@ class App(tk.Tk):
                 sinks.append(self.drive_uploader)
             except Exception as exc:
                 self._log(f"❌  Google Drive setup failed: {exc}", "err")
-                return
+                self._stop_workers()
+                return False
         else:
             self.drive_uploader = None
 
         if not sinks:
-            return
+            return False
         self.sinks = sinks
+        return True
+
+    def _start_observers(self):
+        """Attach live watchdog observers to active folders (used in Real-Time mode)."""
+        if self.observers:
+            return
         file_filter = self._build_file_filter()
         watch_mod = self.v_watch_modified.get()
         delay_s = parse_upload_delay_seconds(self.v_upload_delay_label.get())
@@ -12516,7 +13025,7 @@ class App(tk.Tk):
                 self._log(f"⚠  Missing: {folder}", "warn")
                 continue
             h = FolderWatcher(
-                sinks,
+                self.sinks,
                 file_filter.exts,
                 self._log,
                 self.v_stability_enabled.get(),
@@ -12540,34 +13049,8 @@ class App(tk.Tk):
             obs.start()
             self.observers.append(obs)
 
-        self.running = True
-        self._last_auto_rescan = time.monotonic()
-        self.v_status.set("Watching…")
-        self.v_current.set("Idle — watching for new files")
-        self._check_quiet_hours_now()
-        self._check_daily_quota_now()
-        self._notify("Backup started", "TelegramBackup is now watching your folders.")
-        self._network_tick()
-
-        enabled_names = []
-        if self.v_telegram_enabled.get():
-            enabled_names.append("Telegram")
-        if self.v_drive_enabled.get():
-            enabled_names.append("Google Drive")
-        self._log(
-            f"▶  {len(self.watch_folders)} folder(s) watched  •  {', '.join(enabled_names)}  •  "
-            f"{'all types' if not file_filter.exts else str(len(file_filter.exts)) + ' ext'}"
-            f"{'  •  Smart Ignore ON' if file_filter.smart_ignore else ''}",
-            "done",
-        )
-        self._refresh_action_buttons()
-        self._refresh_status_colors()
-        if self.v_scan_on_startup.get():
-            active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
-            if active_folders:
-                self._scan_folders_async(active_folders, label="startup scan", silent_empty=True)
-
-    def _stop_backup(self):
+    def _stop_workers(self):
+        """Stop observers and upload worker threads cleanly, flushing history once."""
         self.cancel_event.set()
         self._scan_stop.set()
         if getattr(self, "_watcher_stop", None) is not None:
@@ -12583,18 +13066,261 @@ class App(tk.Tk):
         self.observers = []
         if self.uploader:
             self.uploader.stop()
-            self.uploader.join(timeout=3)
+            self.uploader.join(timeout=4)
             self.uploader = None
         if self.drive_uploader:
             self.drive_uploader.stop()
-            self.drive_uploader.join(timeout=3)
+            self.drive_uploader.join(timeout=4)
             self.drive_uploader = None
         self.sinks = []
+
+    def _enter_eco_sleep(self, reason: str = "idle"):
+        """Tear down active workers & observers, trim RAM, and sleep until next scheduled wake."""
+        if not self.running or not self.v_eco_mode.get():
+            return
+        self._cancel_eco_timer()
+        self._stop_workers()
+        self._eco_state = "sleeping"
+        self._eco_cycle_started_at = None
+        wake_m = parse_eco_wake_minutes(self.v_eco_wake_label.get())
+        self._eco_next_wake_at = time.time() + wake_m * 60.0
+        self.stats.flush()
+        if len(self.queue_order) > 250:
+            self.queue_order = self.queue_order[-250:]
+            keep = set(self.queue_order)
+            for stale in list(self.queue_items):
+                if stale not in keep:
+                    self.queue_items.pop(stale, None)
+        trim_process_memory(collect_gc=True)
+        if self.v_eco_power_throttle.get():
+            apply_windows_eco_mode(True)
+        self._refresh_ram_status()
+        if not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused:
+            self.v_status.set(f"Eco Sleep ({format_eco_countdown(wake_m * 60)})")
+        self.v_current.set("Deep Sleep (~0% CPU) — next sync in " + format_eco_countdown(wake_m * 60))
+        self.v_destination.set("—")
+        self._update_progress_bars(0.0)
+        self._refresh_status_colors()
+        why = "2-min CPU/RAM budget reached" if reason == "budget_reached" else ("cycle paused" if reason == "manual" else "sync complete")
+        self._log(f"🔋  Entered Eco Deep Sleep ({why}) — next wake in {format_eco_wake_interval(wake_m)}.", "sub")
+        self._eco_after_id = self.after(15000, self._eco_cycle_tick)
+
+    def _wake_eco_cycle(self, reason: str = "scheduled", run_scan: bool = True, silent_empty: bool = False):
+        """Wake from Eco Deep Sleep, start workers, run bounded sync cycle (<= active budget)."""
+        if not self.running:
+            return
+        self._cancel_eco_timer()
+        if not self.sinks:
+            if not self._start_workers():
+                self.running = False
+                self._refresh_action_buttons()
+                self._refresh_status_colors()
+                return
+        self._eco_state = "syncing"
+        self._eco_cycle_started_at = time.time()
+        self._eco_next_wake_at = None
+        if self.v_eco_power_throttle.get():
+            apply_windows_eco_mode(True)
+        lim_m = parse_eco_active_minutes(self.v_eco_active_label.get())
+        self.v_status.set("Syncing…" if lim_m <= 0 else f"Syncing ({lim_m}m cap)")
+        self.v_current.set("Eco wake cycle active — scanning for new files")
+        self._check_quiet_hours_now()
+        self._check_daily_quota_now()
+        self._refresh_status_colors()
+        if run_scan and not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused:
+            active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
+            if active_folders:
+                delay_s = float(parse_upload_delay_seconds(self.v_upload_delay_label.get()))
+                self._scan_folders_async(
+                    active_folders,
+                    label=f"eco sync ({reason})",
+                    silent_empty=silent_empty,
+                    min_mtime_age=delay_s,
+                )
+        self._eco_after_id = self.after(5000, self._eco_cycle_tick)
+
+    def _eco_cycle_tick(self):
+        self._eco_after_id = None
+        if not self.running or not self.v_eco_mode.get() or self._quitting:
+            return
+        ev = self._current_eco_eval()
+        if ev["state"] == "syncing":
+            if ev["active_cap_reached"]:
+                self._enter_eco_sleep("budget_reached")
+                return
+            if ev["should_sleep_idle"]:
+                self._enter_eco_sleep("idle")
+                return
+            if not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused:
+                if ev["active_limit_minutes"] > 0:
+                    self.v_status.set(f"Sync ({format_eco_countdown(ev['active_remaining_seconds'])} left)")
+            if self._is_window_visible():
+                self._refresh_dashboard_context()
+            self._eco_after_id = self.after(5000, self._eco_cycle_tick)
+            return
+
+        # Sleeping
+        if ev["should_wake"]:
+            if self.paused or self._quiet_paused or self._quota_paused or self._snooze_paused:
+                wake_m = parse_eco_wake_minutes(self.v_eco_wake_label.get())
+                self._eco_next_wake_at = time.time() + wake_m * 60.0
+                self._eco_after_id = self.after(15000, self._eco_cycle_tick)
+                return
+            self._wake_eco_cycle("scheduled", run_scan=True, silent_empty=True)
+            return
+
+        if not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused:
+            self.v_status.set(f"Eco Sleep ({format_eco_countdown(ev['sleep_remaining_seconds'])})")
+        self._refresh_ram_status()
+        if self._is_window_visible():
+            self._refresh_dashboard_context()
+        self._eco_after_id = self.after(15000, self._eco_cycle_tick)
+
+    def _trigger_eco_sync_now(self):
+        """Immediately wake Eco Sleep cycle (or run scan) for user-triggered sync."""
+        if not self.running:
+            self._start_backup()
+            if self.running and not self.v_eco_mode.get():
+                self._upload_all()
+            return
+        if self.v_eco_mode.get():
+            if self._eco_state == "sleeping":
+                self._wake_eco_cycle("manual", run_scan=True, silent_empty=False)
+            else:
+                self._eco_cycle_started_at = time.time()
+                self._upload_all()
+        else:
+            self._upload_all()
+
+    def _on_eco_setting_changed(self):
+        self._save()
+        self._apply_eco_runtime_mode()
+        self._render_page()
+
+    def _toggle_eco_mode(self):
+        self.v_eco_mode.set(not bool(self.v_eco_mode.get()))
+        self._save()
+        self._apply_eco_runtime_mode()
+        mode_name = "Eco Sleep-Cycle Mode" if self.v_eco_mode.get() else "Real-Time Watching"
+        self._show_toast(f"Switched to {mode_name}", "done" if self.v_eco_mode.get() else "info")
+        self._render_page()
+
+    def _apply_eco_runtime_mode(self):
+        apply_windows_eco_mode(bool(self.v_eco_power_throttle.get()))
+        if not self.running:
+            return
+        if self.v_eco_mode.get():
+            # Tear down continuous observers cleanly & switch into Eco sleep/sync cycle
+            if self._watcher_stop is not None:
+                self._watcher_stop.set()
+            for obs in self.observers:
+                try:
+                    obs.stop()
+                    obs.join(timeout=3)
+                except Exception:
+                    pass
+            self.observers = []
+            self._watchers = []
+            if self._eco_state == "real_time":
+                self._eco_state = "syncing"
+                self._eco_cycle_started_at = time.time()
+                self._eco_after_id = self.after(5000, self._eco_cycle_tick)
+            self._log("🔋  Switched to Eco Sleep-Cycle Mode (~0% idle CPU/disk).", "accent2")
+        else:
+            self._cancel_eco_timer()
+            self._eco_state = "real_time"
+            self._eco_next_wake_at = None
+            if not self.sinks:
+                self._start_workers()
+            self._start_observers()
+            self.v_status.set("Watching…")
+            self.v_current.set("Idle — watching for new files")
+            self._refresh_status_colors()
+            self._log("⚡  Switched to Real-Time Watching Mode.", "accent2")
+
+    def _start_backup(self):
+        if self.running:
+            return
+        self.paused = False
+        self._quiet_paused = False
+        self._quiet_override = False
+
+        if not self.watch_folders:
+            self._log("⚠  Add at least one folder first.", "warn")
+            return
+        if not self.v_telegram_enabled.get() and not self.v_drive_enabled.get():
+            self._log("⚠  Enable Telegram Backup, Google Drive Backup, or both.", "warn")
+            return
+        if self.v_telegram_enabled.get() and not (self.v_token.get().strip() and self.v_chat.get().strip()):
+            self._log("⚠  Telegram is enabled but token or chat ID is missing.", "warn")
+            return
+        if self.v_drive_enabled.get() and not self.v_drive_credentials.get().strip():
+            self._log("⚠  Google Drive is enabled but credentials.json is missing.", "warn")
+            return
+        if self.v_drive_enabled.get() and not drive_available():
+            self._log("⚠  " + drive_install_hint(), "warn")
+            return
+
+        apply_windows_eco_mode(bool(self.v_eco_power_throttle.get()))
+        self.running = True
+        self._last_auto_rescan = time.monotonic()
+
+        file_filter = self._build_file_filter()
+        enabled_names = []
+        if self.v_telegram_enabled.get():
+            enabled_names.append("Telegram")
+        if self.v_drive_enabled.get():
+            enabled_names.append("Google Drive")
+
+        if self.v_eco_mode.get():
+            wake_m = parse_eco_wake_minutes(self.v_eco_wake_label.get())
+            cap_m = parse_eco_active_minutes(self.v_eco_active_label.get())
+            cap_txt = f"{cap_m}m active cap" if cap_m > 0 else "unlimited cap"
+            self._log(
+                f"🔋  Eco Mode active ({len(self.watch_folders)} folder(s) • {', '.join(enabled_names)} • sync every {wake_m}m, {cap_txt}).",
+                "done",
+            )
+            self._notify("Backup started (Eco Mode)", f"Syncs every {wake_m} min with {cap_txt}.")
+            self._refresh_action_buttons()
+            self._wake_eco_cycle("startup", run_scan=True, silent_empty=not bool(self.v_scan_on_startup.get()))
+            self._network_tick()
+            return
+
+        if not self._start_workers():
+            self.running = False
+            return
+        self._eco_state = "real_time"
+        self._start_observers()
+        self.v_status.set("Watching…")
+        self.v_current.set("Idle — watching for new files")
+        self._check_quiet_hours_now()
+        self._check_daily_quota_now()
+        self._notify("Backup started", "TelegramBackup is now watching your folders.")
+        self._network_tick()
+        self._log(
+            f"▶  {len(self.watch_folders)} folder(s) watched  •  {', '.join(enabled_names)}  •  "
+            f"{'all types' if not file_filter.exts else str(len(file_filter.exts)) + ' ext'}"
+            f"{'  •  Smart Ignore ON' if file_filter.smart_ignore else ''}",
+            "done",
+        )
+        self._refresh_action_buttons()
+        self._refresh_status_colors()
+        if self.v_scan_on_startup.get():
+            active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
+            if active_folders:
+                self._scan_folders_async(active_folders, label="startup scan", silent_empty=True)
+
+    def _stop_backup(self):
+        self._cancel_eco_timer()
+        self._stop_workers()
         self.running = False
         self.paused = False
         self._quiet_paused = False
         self._quiet_override = False
         self._quota_paused = False
+        self._eco_state = "real_time"
+        self._eco_cycle_started_at = None
+        self._eco_next_wake_at = None
         self._cancel_snooze(silent=True)
         for zp in list(self._staged_archives):
             try:
@@ -12668,6 +13394,8 @@ class App(tk.Tk):
             if not self.running:
                 messagebox.showwarning("Not configured", "Please configure at least one destination before uploading.")
                 return
+        elif self.v_eco_mode.get() and self._eco_state == "sleeping":
+            self._wake_eco_cycle("quick_upload", run_scan=False, silent_empty=True)
         queued = 0
         for p in paths:
             if os.path.isfile(p):
@@ -12690,6 +13418,8 @@ class App(tk.Tk):
             if not self.running:
                 messagebox.showwarning("Not configured", "Please configure at least one destination before uploading.")
                 return
+        elif self.v_eco_mode.get() and self._eco_state == "sleeping":
+            self._wake_eco_cycle("zip_upload", run_scan=False, silent_empty=True)
         file_filter = self._build_file_filter()
         folder_ignores = dict(self.folder_ignore_patterns)
         recursive = self.v_sub.get()
@@ -12753,15 +13483,25 @@ class App(tk.Tk):
         if not self.running:
             self._log("⚠  Start backup first.", "warn")
             return
+        if self.v_eco_mode.get() and self._eco_state == "sleeping":
+            self._wake_eco_cycle("manual", run_scan=True, silent_empty=False)
+            return
         active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
         if not active_folders:
             self._log("⚠  All watched folders are currently paused.", "warn")
             return
         self._scan_folders_async(active_folders, label=f"{len(active_folders)} folder(s)")
 
-    def _scan_folders_async(self, folders: list[str], label: str = "folders", silent_empty: bool = False):
+    def _scan_folders_async(
+        self,
+        folders: list[str],
+        label: str = "folders",
+        silent_empty: bool = False,
+        min_mtime_age: float = 0.0,
+    ):
         """Async os.scandir() upload scanner — never freezes UI even on 100k+ files."""
         self._last_auto_rescan = time.monotonic()
+        self._scanning_folders = True
         file_filter = self._build_file_filter()
         recursive = self.v_sub.get()
         folder_dests = dict(self.folder_destinations)
@@ -12771,44 +13511,60 @@ class App(tk.Tk):
         tg_sink = self.uploader
         gd_sink = self.drive_uploader
         stop_ev = self._scan_stop
+        min_age = max(0.0, float(min_mtime_age or 0.0))
         if not silent_empty:
             self._log(f"🔍  Scanning {label} in background…", "accent2")
 
         def worker():
             queued = 0
             skipped = 0
-            for folder in folders:
-                if stop_ev.is_set():
-                    break
-                use_tg, use_gd = resolve_folder_route(
-                    folder,
-                    folder_dests,
-                    tg_enabled=tg_enabled,
-                    drive_enabled=drive_enabled,
-                )
-                folder_sinks = []
-                if use_tg and tg_sink is not None:
-                    folder_sinks.append(tg_sink)
-                if use_gd and gd_sink is not None:
-                    folder_sinks.append(gd_sink)
-                if not folder_sinks:
-                    continue
-                eff_filter = resolve_folder_filter(folder, file_filter, folder_ignores)
-                skip_dir = lambda d, ef=eff_filter: not ef.should_descend(d)
-                for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_ev, skip_dir_cb=skip_dir):
-                    ok, _reason = eff_filter.should_include_file(fpath)
-                    if not ok:
-                        skipped += 1
+            deferred = 0
+            now_scan = time.time()
+            try:
+                for folder in folders:
+                    if stop_ev.is_set():
+                        break
+                    use_tg, use_gd = resolve_folder_route(
+                        folder,
+                        folder_dests,
+                        tg_enabled=tg_enabled,
+                        drive_enabled=drive_enabled,
+                    )
+                    folder_sinks = []
+                    if use_tg and tg_sink is not None:
+                        folder_sinks.append(tg_sink)
+                    if use_gd and gd_sink is not None:
+                        folder_sinks.append(gd_sink)
+                    if not folder_sinks:
                         continue
-                    for sink in folder_sinks:
-                        sink.enqueue(fpath)
-                    queued += 1
-                    if queued % 500 == 0:
-                        self._log(f"📤  Scanning {label}… queued {queued:,} files so far", "sub")
+                    eff_filter = resolve_folder_filter(folder, file_filter, folder_ignores)
+                    skip_dir = lambda d, ef=eff_filter: not ef.should_descend(d)
+                    for fpath in iter_files_scandir(folder, recursive=recursive, stop_event=stop_ev, skip_dir_cb=skip_dir):
+                        ok, _reason = eff_filter.should_include_file(fpath)
+                        if not ok:
+                            skipped += 1
+                            continue
+                        if min_age > 0.0:
+                            try:
+                                mtime = os.path.getmtime(fpath)
+                                if (now_scan - mtime) < min_age:
+                                    deferred += 1
+                                    continue
+                            except OSError:
+                                continue
+                        for sink in folder_sinks:
+                            sink.enqueue(fpath)
+                        queued += 1
+                        if queued % 500 == 0:
+                            self._log(f"📤  Scanning {label}… queued {queued:,} files so far", "sub")
+            finally:
+                self._scanning_folders = False
             if queued > 0 or not silent_empty:
+                def_note = f" ({deferred:,} brand-new deferred by grace delay)" if deferred else ""
                 self._log(
                     f"📤  Scan complete ({label}): queued {queued:,} file(s)"
-                    + (f" ({skipped:,} filtered out)" if skipped else "") + ".",
+                    + (f" ({skipped:,} filtered out)" if skipped else "")
+                    + def_note + ".",
                     "accent2",
                 )
 
@@ -13174,6 +13930,8 @@ class App(tk.Tk):
                         except tk.TclError:
                             pass
                     self._recompute_health_status()
+                    self._last_fc_update_ts = time.monotonic()
+                    self._refresh_ram_status()
                 self._post_ui(_apply)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -13190,9 +13948,10 @@ class App(tk.Tk):
     def _refresh_fc(self):
         if self._quitting:
             return
-        if self._is_window_visible():
-            self._update_fc_async()
-        self.after(300000, self._refresh_fc)
+        if self._is_window_visible() and self._active_tab in {"main", "folders"}:
+            if (time.monotonic() - self._last_fc_update_ts) >= 300.0 or not self.folder_counts:
+                self._update_fc_async()
+        self.after(600000, self._refresh_fc)
 
     # ── System Tray (uses bundled app_icon.ico with Pillow fallback) ──────────
 
@@ -13241,6 +14000,7 @@ class App(tk.Tk):
                 pystray.MenuItem(f"📡 TelegramBackup {VERSION}", None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Open", self._tray_open, default=True),
+                pystray.MenuItem("⚡ Sync Now", lambda _i, _it: self.after(0, self._trigger_eco_sync_now)),
                 pystray.MenuItem("Pause / Resume", lambda _i, _it: self.after(0, self._pause_resume)),
                 pystray.MenuItem("Snooze 15 min", lambda _i, _it: self.after(0, lambda: self._snooze_backup(15))),
                 pystray.MenuItem("Snooze 30 min", lambda _i, _it: self.after(0, lambda: self._snooze_backup(30))),
@@ -13256,7 +14016,14 @@ class App(tk.Tk):
             print(f"Tray: {e}")
 
     def _tray_open(self, _i=None, _it=None):
-        self.after(0, lambda: (self.deiconify(), self.lift(), self.focus_force(), self._update_fc_async()))
+        def _show():
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+            self._refresh_ram_status()
+            if (time.monotonic() - self._last_fc_update_ts) > 300.0 or not self.folder_counts:
+                self._update_fc_async()
+        self.after(0, _show)
 
     def _tray_quit(self, _i=None, _it=None):
         self._quitting = True
@@ -13277,6 +14044,7 @@ class App(tk.Tk):
             else:
                 self.iconify()
                 self._log("🔔  Minimized to taskbar. (pip install pystray for tray icon)", "sub")
+            trim_process_memory(collect_gc=True)
             return
         if self.v_bg_mode.get() and self.running:
             self.withdraw()
@@ -13459,6 +14227,10 @@ class App(tk.Tk):
             "queue_priority": parse_queue_priority(self.v_queue_priority_label.get()),
             "auto_retry_failed_minutes": parse_auto_retry_minutes(self.v_auto_retry_label.get()),
             "upload_delay_seconds": parse_upload_delay_seconds(self.v_upload_delay_label.get()),
+            "eco_mode_enabled": bool(self.v_eco_mode.get()),
+            "eco_wake_interval_minutes": parse_eco_wake_minutes(self.v_eco_wake_label.get()),
+            "eco_active_limit_minutes": parse_eco_active_minutes(self.v_eco_active_label.get()),
+            "eco_power_throttle": bool(self.v_eco_power_throttle.get()),
             "auto_check_updates": bool(self.v_auto_check_updates.get()),
             "skipped_update_version": str(self._skipped_update_version or ""),
         }

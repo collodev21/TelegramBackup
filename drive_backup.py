@@ -64,7 +64,7 @@ def choose_drive_chunk_size(limiter=None) -> int:
     return units * MIN_DRIVE_CHUNK
 
 
-def _atomic_write_json(path, payload):
+def _atomic_write_json(path, payload, compact=False):
     """Write JSON atomically via temp file + fsync + os.replace."""
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
@@ -72,7 +72,10 @@ def _atomic_write_json(path, payload):
     tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
     try:
         with open(tmp_path, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
+            if compact:
+                json.dump(payload, handle, separators=(",", ":"))
+            else:
+                json.dump(payload, handle, indent=2)
             handle.flush()
             try:
                 os.fsync(handle.fileno())
@@ -98,7 +101,7 @@ def _load_history(path=DRIVE_HISTORY_FILE):
 
 
 def _save_history(values, path=DRIVE_HISTORY_FILE):
-    _atomic_write_json(path, sorted(values))
+    _atomic_write_json(path, list(values), compact=True)
 
 
 def compute_drive_relative_dirs(file_path, watch_folders=None) -> list[str]:
@@ -292,7 +295,7 @@ class GoogleDriveClient:
 class DriveUploader(threading.Thread):
     """Background queue that uploads new files to Google Drive."""
 
-    HISTORY_DEBOUNCE_SECONDS = 3.0
+    HISTORY_DEBOUNCE_SECONDS = 45.0
 
     def __init__(self, client, folder_id, callbacks, limiter=None, cancel_event=None,
                  history_path=DRIVE_HISTORY_FILE, priority_mode="fifo",
@@ -372,7 +375,7 @@ class DriveUploader(threading.Thread):
         try:
             while self.active:
                 try:
-                    path = self.queue.get(timeout=0.4)
+                    path = self.queue.get(timeout=1.5)
                 except queue.Empty:
                     self._flush_history(force=False)
                     continue

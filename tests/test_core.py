@@ -18,6 +18,8 @@ from drive_backup import (
     UNLIMITED_DRIVE_CHUNK,
     DriveUploader,
     GoogleDriveClient,
+    _load_history as _load_drive_history,
+    _save_history as _save_drive_history,
     choose_drive_chunk_size,
     compute_drive_relative_dirs,
 )
@@ -36,6 +38,8 @@ from updater import (
 )
 from telegram_backup_v3 import (
     CAPTION_PRESETS,
+    DEFAULT_ECO_ACTIVE_LIMIT_MINUTES,
+    DEFAULT_ECO_WAKE_MINUTES,
     DEFAULT_UPLOAD_DELAY_SECONDS,
     IGNORE_PRESETS,
     UPLOAD_DELAY_CHOICES,
@@ -52,6 +56,7 @@ from telegram_backup_v3 import (
     clamp_split_chunk_mb,
     cleanup_split_parts,
     cleanup_stale_archives,
+    cleanup_stale_history_tmps,
     cleanup_stale_splits,
     clear_upload_history,
     collect_pending_files,
@@ -64,6 +69,7 @@ from telegram_backup_v3 import (
     estimate_eta,
     evaluate_backup_readiness,
     evaluate_daily_quota,
+    evaluate_eco_cycle_state,
     evaluate_snooze_state,
     export_config_file,
     export_backup_report_html,
@@ -86,6 +92,9 @@ from telegram_backup_v3 import (
     find_missing_history_keys,
     format_data_quota,
     format_diagnostics_report,
+    format_eco_active_limit,
+    format_eco_countdown,
+    format_eco_wake_interval,
     format_folder_dest_label,
     format_limit,
     format_auto_retry_interval,
@@ -98,6 +107,7 @@ from telegram_backup_v3 import (
     format_upload_delay,
     format_upload_delay_compact,
     generate_backup_audit_report,
+    get_process_memory_mb,
     import_config_file,
     is_in_quiet_hours,
     iter_files_scandir,
@@ -107,6 +117,8 @@ from telegram_backup_v3 import (
     merge_ignore_patterns,
     normalize_folder_dest_mode,
     parse_data_quota,
+    parse_eco_active_minutes,
+    parse_eco_wake_minutes,
     parse_extensions,
     parse_history_record,
     parse_limit,
@@ -130,6 +142,7 @@ from telegram_backup_v3 import (
     sort_queue_items,
     split_file_into_chunks,
     summarize_queue_items,
+    trim_process_memory,
     truncate_middle,
 )
 
@@ -1831,7 +1844,7 @@ def test_v515_drive_mirroring_and_auto_retry():
 
 
 def test_v516_updater_and_upload_grace_delay():
-    assert VERSION == "v5.16"
+    assert VERSION.startswith("v5.")
 
     # 1. Version parsing & semver comparison
     assert parse_version_tuple("v5.16") == (5, 16)
@@ -1974,6 +1987,101 @@ def test_v516_updater_and_upload_grace_delay():
         assert sink2.items == []
 
 
+def test_v517_eco_sleep_cycle_and_performance_optimizations():
+    assert VERSION == "v5.17"
+    assert DEFAULT_ECO_WAKE_MINUTES == 30
+    assert DEFAULT_ECO_ACTIVE_LIMIT_MINUTES == 2
+
+    # 1. Eco wake & active limit parsers / formatters
+    assert parse_eco_wake_minutes("15 min") == 15
+    assert parse_eco_wake_minutes("30 min") == 30
+    assert parse_eco_wake_minutes("1 hour") == 60
+    assert parse_eco_wake_minutes("2 hours") == 120
+    assert parse_eco_wake_minutes(1) == 5  # clamped >= 5m
+    assert format_eco_wake_interval(30) == "30 min"
+    assert format_eco_wake_interval(60) == "1 hour"
+    assert format_eco_wake_interval(120) == "2 hours"
+
+    assert parse_eco_active_minutes("1 min") == 1
+    assert parse_eco_active_minutes("2 min") == 2
+    assert parse_eco_active_minutes("Unlimited") == 0
+    assert parse_eco_active_minutes("0") == 0
+    assert format_eco_active_limit(0) == "Unlimited"
+    assert format_eco_active_limit(2) == "2 min"
+    assert format_eco_countdown(102) == "1m 42s"
+    assert format_eco_countdown(1800) == "30m"
+
+    # 2. Pure Eco sleep-cycle state machine & 2-min hard cap
+    off_ev = evaluate_eco_cycle_state(False, "sleeping", 30, 2, now_ts=1000.0)
+    assert off_ev["enabled"] is False and off_ev["state"] == "real_time"
+
+    sync_early = evaluate_eco_cycle_state(
+        True, "syncing", 30, 2,
+        cycle_started_at=1000.0, active_queue_count=3, scan_in_progress=False, now_ts=1050.0,
+    )
+    assert sync_early["active_cap_reached"] is False
+    assert sync_early["should_sleep_idle"] is False
+    assert abs(sync_early["active_remaining_seconds"] - 70.0) < 1e-6
+
+    sync_capped = evaluate_eco_cycle_state(
+        True, "syncing", 30, 2,
+        cycle_started_at=1000.0, active_queue_count=5, scan_in_progress=True, now_ts=1120.5,
+    )
+    assert sync_capped["active_cap_reached"] is True
+
+    sync_idle = evaluate_eco_cycle_state(
+        True, "syncing", 30, 2,
+        cycle_started_at=1000.0, active_queue_count=0, scan_in_progress=False, now_ts=1015.0,
+    )
+    assert sync_idle["should_sleep_idle"] is True
+
+    slp_wait = evaluate_eco_cycle_state(True, "sleeping", 30, 2, next_wake_at=2800.0, now_ts=1000.0)
+    assert slp_wait["should_wake"] is False and slp_wait["sleep_remaining_seconds"] == 1800.0
+    slp_wake = evaluate_eco_cycle_state(True, "sleeping", 30, 2, next_wake_at=2800.0, now_ts=2801.0)
+    assert slp_wake["should_wake"] is True
+
+    # 3. 45s debounced HistoryStore & compact Drive history saves + stale .tmp cleanup
+    with tempfile.TemporaryDirectory() as tmp:
+        hs = HistoryStore(str(Path(tmp) / "tg_hist.json"))
+        assert hs.debounce_seconds == 45.0
+        assert DriveUploader.HISTORY_DEBOUNCE_SECONDS == 45.0
+
+        gd_path = str(Path(tmp) / "gd_hist.json")
+        sample = {"b::1::2", "a::3::4"}
+        _save_drive_history(sample, gd_path)
+        raw_txt = Path(gd_path).read_text(encoding="utf-8")
+        assert "\n" not in raw_txt  # compact JSON avoids 130k-line indent overhead
+        assert _load_drive_history(gd_path) == sample
+
+        real_hist = Path(tmp) / ".tgbackup_v3_history.json"
+        real_hist.write_text("[]", encoding="utf-8")
+        stale_tmp = Path(tmp) / ".tgbackup_v3_history.json.tmp.9999.1"
+        fresh_tmp = Path(tmp) / ".tgbackup_v3_history.json.tmp.9999.2"
+        stale_tmp.write_text("partial", encoding="utf-8")
+        fresh_tmp.write_text("partial", encoding="utf-8")
+        old_ts = time.time() - 48 * 3600
+        os.utime(stale_tmp, (old_ts, old_ts))
+        removed = cleanup_stale_history_tmps(tmp, max_age_hours=24.0)
+        assert removed == 1
+        assert real_hist.exists() and not stale_tmp.exists() and fresh_tmp.exists()
+
+        # 4. Safe memory trim, RAM counter & Eco readiness diagnostics
+        trim_process_memory(collect_gc=True)
+        assert get_process_memory_mb() >= 0.0
+        diag = evaluate_backup_readiness(
+            watch_folders=[tmp],
+            tg_enabled=True,
+            tg_configured=True,
+            running=True,
+            eco_mode_enabled=True,
+            eco_state="sleeping",
+            eco_wake_minutes=30,
+            eco_active_limit_minutes=2,
+        )
+        eng_chk = [c for c in diag["checks"] if c["id"] == "queue_engine"]
+        assert len(eng_chk) == 1 and "Eco Sleep" in eng_chk[0]["detail"] and "30m" in eng_chk[0]["detail"]
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -1996,4 +2104,5 @@ if __name__ == "__main__":
     test_v514_folder_rules_topic_routing_and_file_age()
     test_v515_drive_mirroring_and_auto_retry()
     test_v516_updater_and_upload_grace_delay()
+    test_v517_eco_sleep_cycle_and_performance_optimizations()
     print("core tests passed")
