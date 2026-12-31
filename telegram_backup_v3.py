@@ -1,26 +1,26 @@
 """
-TelegramBackup v5.17
+TelegramBackup v5.18
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected and uploaded automatically without hogging CPU, disk, or RAM.
 
 Author  : 3ala
-Version : 5.17
+Version : 5.18
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.17 Highlights:
-  - PC-Friendly Eco Sleep-Cycle Mode & 2-Minute Active Duty-Cycle Guard:
-    Wakes every 30 minutes (configurable 15m/30m/1h/2h), uploads for at most
-    2 minutes, flushes history once, tears down idle workers, trims RAM, and
-    returns to ~0% CPU Deep Sleep until the next cycle or one-click Sync Now.
-  - Windows Efficiency Mode (EcoQoS) & Idle Working-Set Memory Trimmer:
-    Enables Windows BelowNormal priority + EcoQoS power throttling, cleans
-    stale history temp files, and releases idle Python/Tk heap back to Windows.
-  - Eliminated 35 MB History JSON Rewrite Storm & Excessive Disk Scans:
-    45s compact history debouncing, no periodic 130k-item sorting, 1.5s idle
-    worker waits, 10-minute throttled UI folder counting, and adaptive 650 ms
-    background UI event polling when minimized or sleeping.
+v5.18 Highlights:
+  - Bulletproof Windows EXE Auto-Updater & Post-Update Proof Verification:
+    Fixed PyInstaller --onefile silent swap failure (uses native PowerShell
+    swapper with console-safe CMD fallback, removes conflicting DETACHED_PROCESS
+    flag, waits for BOTH child + PyInstaller bootloader parent PIDs, retries
+    locked swaps up to 30x with byte-size verification + rollback, clears
+    _MEIPASS2/_PYI_* bootstrap env vars, relaunches visibly with --post-update,
+    and shows an unmistakable Dashboard confirmation banner proving the new
+    version and SHA-256 are installed and running).
+  - Compact High-DPI Sidebar Fit:
+    Tightened sidebar vertical spacing so Quick Jump and Dark/Light theme controls
+    stay 100% visible even on 1366x768 / 125% DPI laptops.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -58,6 +58,8 @@ from updater import (
     GITHUB_REPO,
     RELEASES_PAGE_URL,
     check_for_updates,
+    cleanup_old_exe_backup,
+    consume_update_receipt,
     is_newer_version,
     prepare_and_launch_update,
 )
@@ -107,7 +109,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.17"
+VERSION      = "v5.18"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -5057,7 +5059,7 @@ class ToolTip:
 
 
 class App(tk.Tk):
-    def __init__(self, start_minimized_arg: bool = False):
+    def __init__(self, start_minimized_arg: bool = False, post_update_arg: bool = False):
         enable_high_dpi()
         super().__init__()
         self.title(f"TelegramBackup {VERSION}  •  {AUTHOR}")
@@ -5065,6 +5067,8 @@ class App(tk.Tk):
         self.minsize(960, 640)
         self.resizable(True, True)
         self._start_minimized_arg = bool(start_minimized_arg)
+        self._post_update_arg = bool(post_update_arg)
+        self._update_receipt = consume_update_receipt(VERSION)
 
         cfg = load_cfg()
         theme_val = cfg.get("theme", "dark")
@@ -5315,7 +5319,21 @@ class App(tk.Tk):
         self._bind_shortcuts()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        start_min = bool(self.cur_step == 8 and (self.v_start_minimized.get() or self._start_minimized_arg))
+        # After an auto-update relaunch, always show the window visibly so the user sees proof
+        post_upd = bool(self._post_update_arg or self._update_receipt is not None)
+        start_min = bool(
+            not post_upd
+            and self.cur_step == 8
+            and (self.v_start_minimized.get() or self._start_minimized_arg)
+        )
+        if self._update_receipt:
+            if self._update_receipt.get("verified"):
+                fr = self._update_receipt.get("from_version") or "previous"
+                self._log(f"✅  Update verified: upgraded {fr} → {VERSION} (all settings preserved).", "done")
+                self.after(600, lambda: self._show_toast(f"Updated to TelegramBackup {VERSION}!", "done", duration_ms=5000))
+            else:
+                tgt = self._update_receipt.get("to_version", "newer version")
+                self._log(f"⚠️  Update to {tgt} did not complete — still running {VERSION}.", "warn")
         if self.cur_step == 8:
             self.after(400, self._start_backup)
             if start_min:
@@ -5329,6 +5347,7 @@ class App(tk.Tk):
                 cleanup_stale_archives(self._archive_staging_dir, 24.0),
                 cleanup_stale_splits(self._split_staging_dir, 24.0),
                 cleanup_stale_history_tmps(os.path.dirname(HISTORY_FILE), 24.0),
+                cleanup_old_exe_backup(),
             ),
             daemon=True,
         ).start()
@@ -6006,7 +6025,7 @@ class App(tk.Tk):
                     fg=C["accent"] if act else C["sub"],
                     anchor="center",
                 )
-                ico_lbl.pack(side="left", padx=(8, 4), pady=7)
+                ico_lbl.pack(side="left", padx=(8, 4), pady=5)
                 text_lbl = tk.Label(
                     row,
                     text=lbl,
@@ -6015,7 +6034,7 @@ class App(tk.Tk):
                     fg=fg,
                     anchor="w",
                 )
-                text_lbl.pack(side="left", fill="x", expand=True, padx=(2, 4), pady=7)
+                text_lbl.pack(side="left", fill="x", expand=True, padx=(2, 4), pady=5)
                 badge_var = self.v_folders_badge if tab == "folders" else (self.v_queue_badge if tab == "activity" else None)
                 badge_lbl = None
                 if badge_var is not None:
@@ -9376,7 +9395,7 @@ class App(tk.Tk):
     # ── In-App GitHub Auto-Updater ────────────────────────────────────────────
 
     def _refresh_update_banner(self):
-        """Show or hide the non-intrusive Dashboard update notification bar."""
+        """Show post-update proof banner or available-update banner on Dashboard row 0."""
         bar = getattr(self, "_dash_update_bar", None)
         if not bar:
             return
@@ -9387,6 +9406,90 @@ class App(tk.Tk):
             return
         for w in bar.winfo_children():
             w.destroy()
+        C = self.C
+
+        # 1. Post-update proof / failure banner (highest priority immediately after an update)
+        receipt = getattr(self, "_update_receipt", None)
+        if isinstance(receipt, dict) and receipt.get("to_version"):
+            ok = bool(receipt.get("verified"))
+            accent_c = C["done"] if ok else C["warn"]
+            bar.configure(bg=C["card2"], highlightbackground=accent_c, highlightthickness=1)
+            bar.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            bar.grid_columnconfigure(0, weight=1)
+            tk.Frame(bar, bg=accent_c, height=2).grid(row=0, column=0, sticky="ew")
+            row = tk.Frame(bar, bg=C["card2"])
+            row.grid(row=1, column=0, sticky="ew", padx=12, pady=7)
+            row.grid_columnconfigure(0, weight=1)
+            left = tk.Frame(row, bg=C["card2"])
+            left.grid(row=0, column=0, sticky="ew")
+            if ok:
+                fr = receipt.get("from_version") or "previous"
+                sha = receipt.get("sha256") or ""
+                sha_note = f" • SHA-256 {sha[:8]}" if sha else ""
+                tk.Label(
+                    left,
+                    text=f"✓  Successfully updated to TelegramBackup {VERSION}",
+                    font=("Segoe UI", 9, "bold"),
+                    bg=C["card2"],
+                    fg=C["done"],
+                    anchor="w",
+                ).pack(side="left")
+                tk.Label(
+                    left,
+                    text=f"   (upgraded from {fr}{sha_note} • all settings preserved)",
+                    font=("Segoe UI", 8),
+                    bg=C["card2"],
+                    fg=C["sub"],
+                    anchor="w",
+                ).pack(side="left")
+            else:
+                tgt = receipt.get("to_version", "")
+                tk.Label(
+                    left,
+                    text=f"⚠  Update to {tgt} did not replace the executable (still {VERSION})",
+                    font=("Segoe UI", 9, "bold"),
+                    bg=C["card2"],
+                    fg=C["warn"],
+                    anchor="w",
+                ).pack(side="left")
+            right = tk.Frame(row, bg=C["card2"])
+            right.grid(row=0, column=1, sticky="e")
+            if not ok:
+                log_dir = os.path.join(tempfile.gettempdir(), "TelegramBackup_Update")
+                self._big_btn(
+                    right,
+                    "Open Update Log",
+                    lambda d=log_dir: open_in_explorer(d),
+                    bg=C["tag"],
+                    fg=C["text"],
+                    padx=9,
+                    pady=4,
+                    font=("Segoe UI", 8),
+                ).pack(side="left", padx=(0, 5))
+                self._big_btn(
+                    right,
+                    "GitHub Releases",
+                    lambda: webbrowser.open(RELEASES_PAGE_URL),
+                    bg=C["accent"],
+                    fg=C["btn_fg_dark"],
+                    hover=C["accent_hover"],
+                    padx=9,
+                    pady=4,
+                    font=("Segoe UI", 8, "bold"),
+                ).pack(side="left", padx=(0, 5))
+            self._big_btn(
+                right,
+                "Dismiss",
+                self._dismiss_update_receipt,
+                bg=C["tag"],
+                fg=C["text"],
+                padx=9,
+                pady=4,
+                font=("Segoe UI", 8, "bold"),
+            ).pack(side="left")
+            return
+
+        # 2. Available update notification banner
         info = self._update_info
         if (
             not isinstance(info, dict)
@@ -9467,6 +9570,10 @@ class App(tk.Tk):
             pady=3,
             font=("Segoe UI", 8, "bold"),
         ).pack(side="left")
+
+    def _dismiss_update_receipt(self):
+        self._update_receipt = None
+        self._refresh_update_banner()
 
     def _dismiss_update_banner(self, skip_version: bool = False):
         if skip_version and isinstance(self._update_info, dict):
@@ -14241,8 +14348,10 @@ class App(tk.Tk):
 
 def main():
     """Entry point — used by setup.py console_scripts."""
-    minimized_flag = "--minimized" in sys.argv[1:]
-    app = App(start_minimized_arg=minimized_flag)
+    args_low = [a.lower() for a in sys.argv[1:]]
+    minimized_flag = "--minimized" in args_low
+    post_update_flag = "--post-update" in args_low
+    app = App(start_minimized_arg=minimized_flag, post_update_arg=post_update_flag)
     app.mainloop()
 
 

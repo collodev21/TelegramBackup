@@ -4,6 +4,26 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.18] — 2026-12-31
+
+### Fixed
+- **Bulletproof Windows EXE Auto-Updater (`updater.py`, `build_windows_exe_swap_ps1`, `build_windows_exe_swap_script`, `launch_windows_exe_swap`, `prepare_and_launch_update`, `_clean_relaunch_env`)**:
+  - Replaced the broken `timeout /t 1` + conflicting `DETACHED_PROCESS | CREATE_NO_WINDOW` CMD launch (where `timeout` failed immediately without a console and caused the swapper to abort before the old app exited) with a native PowerShell swap engine (`apply_update.ps1`, plus console-safe `ping`-based `apply_update.cmd` fallback) spawned cleanly via `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` + `DEVNULL`.
+  - Waits for **both** the Python child PID (`os.getpid()`) and the PyInstaller `--onefile` bootloader parent PID (`os.getppid()`) before swapping.
+  - Retries locked file replacement up to 30 times with exact byte-length verification, automatic `.old` rollback, clean relaunch even on failure, and detailed `update.log` diagnostics.
+  - Cleared inherited PyInstaller bootstrap env vars (`_MEIPASS2`, `_PYI_*`, `TCL_LIBRARY`, `TK_LIBRARY`) before relaunching so the new EXE unpacks cleanly.
+
+### Added
+- **Post-Update Proof & Visible Relaunch (`write_update_receipt`, `consume_update_receipt`, `cleanup_old_exe_backup`, `--post-update`)**: Writes a verified update receipt (previous version, target version, SHA-256) before swapping, relaunches visibly (overriding `--minimized` for the post-update launch), and displays an unmistakable Dashboard confirmation banner (`✓ Successfully updated to TelegramBackup vX.Y`) proving the new binary is installed and active — or a warning with direct **Open Update Log** / **GitHub Releases** buttons if a swap failed.
+
+### UI Polish
+- **Compact High-DPI Sidebar Fit**: Tightened sidebar navigation row padding so both `Quick Jump` and the `Dark / Light` theme switcher remain 100% visible on compact `1366×768` / `125%` DPI laptop screens.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.17] — 2026-12-31
 
 ### Added

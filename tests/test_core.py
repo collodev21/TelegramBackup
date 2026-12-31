@@ -27,14 +27,19 @@ from telegram import InputFile
 from updater import (
     apply_source_zip_update,
     backup_user_settings,
+    build_windows_exe_swap_ps1,
     build_windows_exe_swap_script,
+    cleanup_old_exe_backup,
     compute_file_sha256,
+    consume_update_receipt,
     is_allowed_source_relpath,
     is_newer_version,
+    launch_windows_exe_swap,
     parse_release_payload,
     parse_sha256sums,
     parse_version_tuple,
     verify_file_sha256,
+    write_update_receipt,
 )
 from telegram_backup_v3 import (
     CAPTION_PRESETS,
@@ -1988,7 +1993,7 @@ def test_v516_updater_and_upload_grace_delay():
 
 
 def test_v517_eco_sleep_cycle_and_performance_optimizations():
-    assert VERSION == "v5.17"
+    assert VERSION.startswith("v5.")
     assert DEFAULT_ECO_WAKE_MINUTES == 30
     assert DEFAULT_ECO_ACTIVE_LIMIT_MINUTES == 2
 
@@ -2082,6 +2087,98 @@ def test_v517_eco_sleep_cycle_and_performance_optimizations():
         assert len(eng_chk) == 1 and "Eco Sleep" in eng_chk[0]["detail"] and "30m" in eng_chk[0]["detail"]
 
 
+def test_v518_reliable_exe_swap_and_update_receipt():
+    assert VERSION == "v5.18"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Post-update proof receipt write / consume / verify & mismatch detection
+        rcpt = str(Path(tmp) / ".tgbackup_last_update.json")
+        write_update_receipt("v5.16", "v5.18", mode="exe", sha256="abcdef1234567890", receipt_path=rcpt)
+        res_ok = consume_update_receipt("v5.18", receipt_path=rcpt)
+        assert res_ok is not None and res_ok["verified"] is True
+        assert res_ok["from_version"] == "v5.16" and res_ok["sha256"] == "abcdef1234567890"
+        assert consume_update_receipt("v5.18", receipt_path=rcpt) is None  # consumed once
+
+        write_update_receipt("v5.16", "v5.18", mode="exe", receipt_path=rcpt)
+        res_fail = consume_update_receipt("v5.16", receipt_path=rcpt)
+        assert res_fail is not None and res_fail["verified"] is False
+
+        # 2. Cleanup leftover .old backup binary
+        fake_exe = Path(tmp) / "TelegramBackup.exe"
+        fake_old = Path(tmp) / "TelegramBackup.exe.old"
+        fake_exe.write_bytes(b"MZNEW")
+        fake_old.write_bytes(b"MZOLD")
+        assert cleanup_old_exe_backup(str(fake_exe)) is True
+        assert not fake_old.exists() and fake_exe.exists()
+
+        # 3. PowerShell & CMD swap scripts wait for BOTH child + parent PID, clear _MEIPASS2, strip --minimized
+        ps1_script = build_windows_exe_swap_ps1(
+            current_exe=str(fake_exe),
+            staged_exe=str(Path(tmp) / "staged.exe"),
+            pid=1111,
+            parent_pid=2222,
+            extra_args=["--minimized"],
+            log_path=str(Path(tmp) / "update.log"),
+        )
+        assert "Get-Process -Id $wpid" in ps1_script
+        assert "1111, 2222" in ps1_script
+        assert "'_MEIPASS2'" in ps1_script
+        assert "--minimized" not in ps1_script and "--post-update" in ps1_script
+
+        script = build_windows_exe_swap_script(
+            current_exe=str(fake_exe),
+            staged_exe=str(Path(tmp) / "staged.exe"),
+            pid=1111,
+            parent_pid=2222,
+            extra_args=["--minimized"],
+            log_path=str(Path(tmp) / "update.log"),
+        )
+        assert "timeout " not in script.lower()
+        assert "ping -n 2 127.0.0.1" in script
+        assert "PID eq 1111" in script and "PID eq 2222" in script
+        assert 'set "_MEIPASS2="' in script
+        assert "--minimized" not in script and "--post-update" in script
+
+        # 4. Live Windows detached execution proof: test BOTH PowerShell primary AND CMD fallback
+        if sys.platform == "win32":
+            for prefer_ps in (True, False):
+                sub_name = "ps1_run" if prefer_ps else "cmd_run"
+                target_dir = Path(tmp) / sub_name / "installed"
+                stage_dir = Path(tmp) / sub_name / "stage"
+                target_dir.mkdir(parents=True)
+                stage_dir.mkdir(parents=True)
+                target_bin = target_dir / "dummy_app.cmd"
+                staged_bin = stage_dir / "dummy_new.cmd"
+                marker_out = target_dir / "relaunched.txt"
+                target_bin.write_text("@echo OLD\r\n", encoding="utf-8")
+                staged_bin.write_text(f'@echo NEW_RAN %* > "{marker_out}"\r\n@exit /b 0\r\n', encoding="utf-8")
+
+                meta = launch_windows_exe_swap(
+                    current_exe=str(target_bin),
+                    staged_exe=str(staged_bin),
+                    pid=999999,
+                    parent_pid=999998,
+                    staging_dir=str(stage_dir),
+                    prefer_powershell=prefer_ps,
+                )
+                assert meta["engine"] == ("powershell" if prefer_ps else "cmd")
+                log_out = Path(meta["log_path"])
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline and not marker_out.is_file():
+                    time.sleep(0.25)
+                assert marker_out.is_file(), (
+                    f"Swap ({meta['engine']}) did not relaunch target! "
+                    f"Log: {log_out.read_text(encoding='utf-8', errors='replace') if log_out.exists() else 'missing'}"
+                )
+                marker_txt = marker_out.read_text(encoding="utf-8")
+                assert "NEW_RAN" in marker_txt
+                assert "--post-update" in marker_txt
+                assert "NEW_RAN" in target_bin.read_text(encoding="utf-8")
+                assert not staged_bin.exists()
+            # Brief pause so background swapper scripts finish self-cleanup before tmpdir removal
+            time.sleep(4.5)
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -2105,4 +2202,5 @@ if __name__ == "__main__":
     test_v515_drive_mirroring_and_auto_retry()
     test_v516_updater_and_upload_grace_delay()
     test_v517_eco_sleep_cycle_and_performance_optimizations()
+    test_v518_reliable_exe_swap_and_update_receipt()
     print("core tests passed")

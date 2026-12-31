@@ -534,6 +534,20 @@ def _exercise_dashboard():
         app._toggle_eco_mode()
         assert app.v_eco_mode.get() is True
         app._trim_ram_now()
+        # Exercise post-update proof confirmation banner & dismiss
+        app._update_receipt = {
+            "from_version": "v5.16",
+            "to_version": "v5.18",
+            "current_version": "v5.18",
+            "mode": "exe",
+            "sha256": "deadbeef12345678",
+            "verified": True,
+        }
+        app._refresh_update_banner()
+        app.update_idletasks()
+        assert bool(app._dash_update_bar.winfo_children())
+        app._dismiss_update_receipt()
+        assert app._update_receipt is None
         app._set_theme("light")
         app.update_idletasks()
         assert app.theme_name.get() == "light"
