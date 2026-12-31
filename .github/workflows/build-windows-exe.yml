@@ -91,21 +91,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ver = python -c "import re; s=open('telegram_backup_v3.py', encoding='utf-8').read(); print(re.search(r'VERSION\s*=\s*\"(v[^\"]+)\"', s).group(1))"
+          $ver = @'
+          import re
+          src = open("telegram_backup_v3.py", encoding="utf-8").read()
+          m = re.search(r'VERSION\s*=\s*"(v[^"]+)"', src)
+          print(m.group(1) if m else "")
+          '@ | python -
+          $ver = ($ver | Out-String).Trim()
           if (-not $ver) { throw "Could not determine VERSION" }
           $notesFile = "dist/RELEASE_NOTES.md"
-          python -c "
-          import re
-          ver = '$ver'
-          txt = open('docs/CHANGELOG.md', encoding='utf-8').read()
-          m = re.search(rf'(## \[{re.escape(ver)}\][\s\S]*?)(?=\n---|\Z)', txt)
-          body = m.group(1).strip() if m else f'TelegramBackup {ver} Windows release.'
-          open('dist/RELEASE_NOTES.md', 'w', encoding='utf-8').write(body + '\n')
-          "
-          gh release view $ver 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release edit $ver --title "TelegramBackup $ver" --notes-file $notesFile
-            gh release upload $ver dist/TelegramBackup.exe dist/SHA256SUMS.txt --clobber
+          @'
+          import re, sys
+          ver = sys.argv[1]
+          txt = open("docs/CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"(## \[{re.escape(ver)}\][\s\S]*?)(?=\n---|\Z)", txt)
+          body = m.group(1).strip() if m else f"TelegramBackup {ver} Windows release."
+          open("dist/RELEASE_NOTES.md", "w", encoding="utf-8").write(body + "\n")
+          '@ | python - $ver
+          if ($LASTEXITCODE -ne 0) { throw "Failed to generate RELEASE_NOTES.md" }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $ver --repo $env:GITHUB_REPOSITORY 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($releaseExists) {
+            gh release edit $ver --repo $env:GITHUB_REPOSITORY --title "TelegramBackup $ver" --notes-file $notesFile
+            gh release upload $ver dist/TelegramBackup.exe dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --clobber
           } else {
-            gh release create $ver dist/TelegramBackup.exe dist/SHA256SUMS.txt --title "TelegramBackup $ver" --notes-file $notesFile --latest
+            gh release create $ver dist/TelegramBackup.exe dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --title "TelegramBackup $ver" --notes-file $notesFile --latest
           }
