@@ -312,7 +312,14 @@ def _exercise_dashboard():
         assert exported["eco_wake_interval_minutes"] == 30
         assert exported["eco_active_limit_minutes"] == 2
         assert exported["eco_power_throttle"] is True
+        assert exported["power_guard_mode"] == "off"
+        assert exported["daily_digest_enabled"] is False
+        assert exported["daily_digest_time"] == "21:30"
+        assert exported["daily_digest_weekdays_only"] is False
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
+        assert any(e["title"] == "Send Daily Telegram Digest Now" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Cycle On-Battery Power Guard" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Flush Waiting Grace-Delayed Files Now" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Check for Updates (GitHub)" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Cycle New-File Upload Grace Delay" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Eco Sync Now (Wake & Upload)" for e in app._get_command_palette_entries())
@@ -548,6 +555,26 @@ def _exercise_dashboard():
         assert bool(app._dash_update_bar.winfo_children())
         app._dismiss_update_receipt()
         assert app._update_receipt is None
+        # Exercise Power Guard Hero pill, override banner & Settings Quick-Jump bar
+        assert hasattr(app, "_dash_power_badge") and app._dash_power_badge.winfo_exists()
+        app.running = True
+        app._power_paused = True
+        app._refresh_status_colors()
+        app.update_idletasks()
+        assert bool(app._dash_context_bar.winfo_children())
+        app._override_power_guard()
+        app.update_idletasks()
+        assert app._power_paused is False and app._power_override_date is not None
+        app.running = False
+        app._cycle_power_guard()
+        assert app.v_power_guard_label.get() == "Pause Anytime on Battery"
+        app._apply_config_dict({"power_guard_mode": "off"})
+        app._switch_tab("settings")
+        app.update_idletasks()
+        assert hasattr(app, "_settings_jump_bar") and app._settings_jump_bar.winfo_exists()
+        assert "system" in app._settings_sections and "eco" in app._settings_sections
+        app._scroll_settings_to("system")
+        app.update_idletasks()
         app._set_theme("light")
         app.update_idletasks()
         assert app.theme_name.get() == "light"

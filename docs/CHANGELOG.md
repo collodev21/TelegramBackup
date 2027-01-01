@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.19] — 2027-01-01
+
+### Added
+- **Laptop AC/Battery Power Guard (`POWER_GUARD_CHOICES`, `power_guard_mode`, `get_windows_power_status`, `evaluate_power_guard`, `_check_power_guard_now`, `_override_power_guard`, `_cycle_power_guard`)**: Zero-dependency Windows `GetSystemPowerStatus` monitor in **Settings → Power, Eco Sleep-Cycle & Battery Guard** that automatically pauses uploads on battery power, below `50%` / `30%` / `20%` battery charge, or when Windows Battery Saver is active, with automatic resume on AC power, a clickable Dashboard Hero AC/Battery pill, Dashboard Hero **Run on Battery Today** one-click override, and full integration with System Health Diagnostics (`evaluate_backup_readiness`).
+- **Scheduled Daily Telegram Backup Digest (`daily_digest_enabled`, `daily_digest_time`, `daily_digest_weekdays_only`, `should_send_daily_digest`, `build_telegram_digest_message`, `_send_telegram_digest_async`)**: Opt-in daily summary report sent asynchronously to your Telegram chat (plus one-click **📨 Send Digest Now** in **Settings → Telegram Connection** and `Ctrl+K` Command Palette) reporting uploaded files/data today, session & all-time totals, active folder coverage %, errors, health state, and Eco/Battery mode.
+- **Live Grace-Delay Countdown & Instant Flush (`FolderWatcher.pending_delay_snapshot`, `FolderWatcher.flush_pending_delays`, `_flush_grace_waits`)**: Surfaces files currently waiting out the new-file rename/edit grace delay in the Dashboard Hero context banner with a one-click **Upload Waiting Now** button (and `Ctrl+K` Command Palette action).
+
+### UI Polish
+- **Sticky Settings Quick-Jump Bar & 2-Column System & Startup Grid**: Added a compact horizontal section jump bar (`Updates`, `Telegram`, `Drive`, `Bandwidth`, `Quiet Hours`, `Reliability`, `Eco & Battery`, `System`, `Backup & Health`, `Shortcuts`) at the top of Settings for instant scrolling, plus a 2-column card tile layout for **System & Startup** options across both Dark and Light themes.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.18] — 2026-12-31
 
 ### Fixed

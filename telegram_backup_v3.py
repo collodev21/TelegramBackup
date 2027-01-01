@@ -1,26 +1,25 @@
 """
-TelegramBackup v5.18
+TelegramBackup v5.19
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected and uploaded automatically without hogging CPU, disk, or RAM.
 
 Author  : 3ala
-Version : 5.18
+Version : 5.19
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.18 Highlights:
-  - Bulletproof Windows EXE Auto-Updater & Post-Update Proof Verification:
-    Fixed PyInstaller --onefile silent swap failure (uses native PowerShell
-    swapper with console-safe CMD fallback, removes conflicting DETACHED_PROCESS
-    flag, waits for BOTH child + PyInstaller bootloader parent PIDs, retries
-    locked swaps up to 30x with byte-size verification + rollback, clears
-    _MEIPASS2/_PYI_* bootstrap env vars, relaunches visibly with --post-update,
-    and shows an unmistakable Dashboard confirmation banner proving the new
-    version and SHA-256 are installed and running).
-  - Compact High-DPI Sidebar Fit:
-    Tightened sidebar vertical spacing so Quick Jump and Dark/Light theme controls
-    stay 100% visible even on 1366x768 / 125% DPI laptops.
+v5.19 Highlights:
+  - Laptop AC/Battery Power Guard (power_guard_mode):
+    Zero-dependency Windows GetSystemPowerStatus monitor that pauses uploads
+    automatically on battery, below 50%/30%/20% charge, or during Windows Battery
+    Saver, with one-click Run on Battery Today override and live AC/battery pill.
+  - Scheduled Daily Telegram Backup Digest (daily_digest_enabled):
+    Opt-in daily summary sent once per day (or anytime via Send Digest Now /
+    Ctrl+K) with uploaded count, MB sent, queue errors, coverage %, and Eco/Power state.
+  - Sleek UX Upgrades across Dark & Light Themes:
+    Sticky Quick-Jump Section Bar & 2-column System & Startup grid in Settings,
+    plus live Grace-Delay Countdown indicator with 1-click Upload Waiting Now.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -109,7 +108,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.18"
+VERSION      = "v5.19"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -1717,6 +1716,232 @@ def should_auto_retry_failed(
     return (now - float(last_retry_ts or 0.0)) >= mins * 60.0
 
 
+DAILY_DIGEST_DEFAULT_TIME = "21:30"
+
+POWER_GUARD_CHOICES = [
+    ("Off (Run Always)", "off"),
+    ("Pause Anytime on Battery", "any_battery"),
+    ("Pause Below 50% Battery", "below_50"),
+    ("Pause Below 30% Battery", "below_30"),
+    ("Pause Below 20% Battery", "below_20"),
+    ("Pause on Windows Battery Saver", "battery_saver"),
+]
+
+
+def parse_power_guard_mode(value) -> str:
+    """Normalize a battery/power-guard preset label or key."""
+    if isinstance(value, bool):
+        return "any_battery" if value else "off"
+    text = str(value or "").strip().lower()
+    if not text or text in {"off", "none", "disabled", "always", "run always", "off (run always)"}:
+        return "off"
+    for label, key in POWER_GUARD_CHOICES:
+        if text == label.lower() or text == key:
+            return key
+    if "saver" in text:
+        return "battery_saver"
+    if "50" in text:
+        return "below_50"
+    if "30" in text:
+        return "below_30"
+    if "20" in text:
+        return "below_20"
+    if "battery" in text or "any" in text:
+        return "any_battery"
+    return "off"
+
+
+def format_power_guard_mode(mode) -> str:
+    """Format a normalized power-guard mode key into its UI dropdown label."""
+    key = parse_power_guard_mode(mode)
+    for label, code in POWER_GUARD_CHOICES:
+        if code == key:
+            return label
+    return "Off (Run Always)"
+
+
+def get_windows_power_status() -> dict:
+    """Query AC power / battery charge via Win32 GetSystemPowerStatus (safe on desktops/POSIX)."""
+    fallback = {
+        "supported": False,
+        "on_ac": True,
+        "on_battery": False,
+        "has_battery": False,
+        "battery_pct": None,
+        "battery_saver": False,
+    }
+    if sys.platform != "win32":
+        return fallback
+    try:
+        class _SYSTEM_POWER_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("ACLineStatus", ctypes.c_ubyte),
+                ("BatteryFlag", ctypes.c_ubyte),
+                ("BatteryLifePercent", ctypes.c_ubyte),
+                ("SystemStatusFlag", ctypes.c_ubyte),
+                ("BatteryLifeTime", ctypes.c_uint32),
+                ("BatteryFullLifeTime", ctypes.c_uint32),
+            ]
+
+        st = _SYSTEM_POWER_STATUS()
+        kernel32 = ctypes.windll.kernel32
+        fn = kernel32.GetSystemPowerStatus
+        fn.argtypes = [ctypes.POINTER(_SYSTEM_POWER_STATUS)]
+        fn.restype = ctypes.c_int
+        if not fn(ctypes.byref(st)):
+            return fallback
+        has_bat = not ((st.BatteryFlag & 128) or st.BatteryFlag == 255)
+        pct = int(st.BatteryLifePercent) if (has_bat and 0 <= st.BatteryLifePercent <= 100) else None
+        if st.ACLineStatus == 0:
+            on_ac, on_bat = False, True
+        else:
+            on_ac, on_bat = True, False
+        saver = bool(st.SystemStatusFlag & 1)
+        return {
+            "supported": True,
+            "on_ac": on_ac,
+            "on_battery": on_bat,
+            "has_battery": has_bat,
+            "battery_pct": pct,
+            "battery_saver": saver,
+        }
+    except Exception:
+        return fallback
+
+
+def evaluate_power_guard(
+    mode: str,
+    power_status: dict | None = None,
+    overridden_date: str | None = None,
+    today_str: str | None = None,
+) -> dict:
+    """Evaluate whether uploads should pause due to AC/battery power conditions."""
+    norm_mode = parse_power_guard_mode(mode)
+    st = dict(power_status or {"supported": False, "on_ac": True, "on_battery": False, "has_battery": False, "battery_pct": None, "battery_saver": False})
+    today = today_str or date.today().isoformat()
+    overridden = bool(norm_mode != "off" and overridden_date == today)
+    on_bat = bool(st.get("on_battery", False))
+    bat_pct = st.get("battery_pct")
+    bat_saver = bool(st.get("battery_saver", False))
+
+    if norm_mode == "off":
+        return {
+            "enabled": False,
+            "mode": "off",
+            "paused": False,
+            "overridden": False,
+            "on_battery": on_bat,
+            "battery_pct": bat_pct,
+            "battery_saver": bat_saver,
+            "reason": "",
+        }
+
+    triggered = False
+    reason = ""
+    if norm_mode == "any_battery" and on_bat:
+        triggered = True
+        pct_txt = f" ({bat_pct}%)" if bat_pct is not None else ""
+        reason = f"Running on battery{pct_txt}"
+    elif norm_mode in {"below_50", "below_30", "below_20"} and on_bat:
+        thresh = int(norm_mode.split("_")[1])
+        if bat_pct is not None and int(bat_pct) < thresh:
+            triggered = True
+            reason = f"Battery {bat_pct}% below {thresh}% guard"
+    elif norm_mode == "battery_saver" and bat_saver:
+        triggered = True
+        pct_txt = f" ({bat_pct}%)" if bat_pct is not None else ""
+        reason = f"Windows Battery Saver active{pct_txt}"
+
+    paused = bool(triggered and not overridden)
+    return {
+        "enabled": True,
+        "mode": norm_mode,
+        "paused": paused,
+        "overridden": overridden,
+        "on_battery": on_bat,
+        "battery_pct": bat_pct,
+        "battery_saver": bat_saver,
+        "reason": reason,
+    }
+
+
+def should_send_daily_digest(
+    enabled: bool,
+    hhmm: str,
+    last_sent_date: str | None = None,
+    now_dt: datetime | None = None,
+    weekdays_only: bool = False,
+    tg_enabled: bool = True,
+    tg_configured: bool = True,
+) -> bool:
+    """Return True when the scheduled daily Telegram backup digest should be sent."""
+    if not enabled or not tg_enabled or not tg_configured:
+        return False
+    parsed = parse_hhmm(hhmm)
+    if parsed is None:
+        return False
+    cur = now_dt or datetime.now()
+    if weekdays_only and cur.weekday() >= 5:
+        return False
+    if last_sent_date == cur.date().isoformat():
+        return False
+    return (cur.hour * 60 + cur.minute) >= (parsed[0] * 60 + parsed[1])
+
+
+def build_telegram_digest_message(
+    snapshot: dict,
+    *,
+    machine_id: str = "",
+    version: str = VERSION,
+    active_folders: int = 0,
+    total_folders: int = 0,
+    coverage_pct: float | None = None,
+    queue_pending: int = 0,
+    queue_errors: int = 0,
+    destinations: str = "Telegram",
+    health: str = "Healthy",
+    power_note: str = "",
+    now_dt: datetime | None = None,
+) -> str:
+    """Format an HTML-safe Telegram daily backup summary digest message."""
+    cur = now_dt or datetime.now()
+    snap = snapshot or {}
+    today_d = (snap.get("data") or {}).get("today") or {}
+    ses_d = (snap.get("data") or {}).get("session") or {}
+    all_d = (snap.get("data") or {}).get("all_time") or {}
+
+    t_cnt = int(today_d.get("count", 0) or 0)
+    t_bytes = format_bytes(int(today_d.get("bytes", 0) or 0))
+    s_cnt = int(ses_d.get("count", 0) or 0)
+    s_bytes = format_bytes(int(ses_d.get("bytes", 0) or 0))
+    a_cnt = int(all_d.get("count", 0) or 0)
+    a_bytes = format_bytes(int(all_d.get("bytes", 0) or 0))
+    skips = int(snap.get("skipped", 0) or 0)
+    errs = max(int(snap.get("errors", 0) or 0), int(queue_errors or 0))
+
+    cov_line = f"{coverage_pct:.0f}%" if coverage_pct is not None else "—"
+    mid = html.escape(str(machine_id or get_machine_id()))
+    ver = html.escape(str(version or VERSION))
+    dest_esc = html.escape(str(destinations or "Telegram"))
+    hlth_esc = html.escape(str(health or "Healthy"))
+    h_ico = "✅" if health == "Healthy" else ("🔴" if health == "Offline" else "⚠️")
+
+    lines = [
+        f"📊 <b>TelegramBackup {ver} — Daily Digest</b>",
+        f"🖥️ <code>{mid}</code>  •  📅 {cur.strftime('%Y-%m-%d %H:%M')}",
+        "",
+        f"• <b>Today:</b> {t_cnt:,} file(s) ({t_bytes})",
+        f"• <b>Session:</b> {s_cnt:,} file(s) ({s_bytes})  •  Skipped: {skips:,}  •  Errors: {errs:,}",
+        f"• <b>All-Time:</b> {a_cnt:,} file(s) ({a_bytes})",
+        f"• <b>Folders:</b> {int(active_folders):,}/{int(total_folders):,} active  •  Coverage: <b>{cov_line}</b>",
+        f"• <b>Pending Queue:</b> {int(queue_pending):,}  •  Destinations: {dest_esc}",
+        f"• <b>Health:</b> {h_ico} {hlth_esc}",
+    ]
+    if power_note:
+        lines.append(f"• <b>Power & Mode:</b> {html.escape(str(power_note))}")
+    return "\n".join(lines)
+
+
 def should_run_scheduled_scan(
     running: bool,
     paused: bool,
@@ -2263,6 +2488,9 @@ def evaluate_backup_readiness(
     eco_state: str = "real_time",
     eco_wake_minutes: int = DEFAULT_ECO_WAKE_MINUTES,
     eco_active_limit_minutes: int = DEFAULT_ECO_ACTIVE_LIMIT_MINUTES,
+    power_guard_mode: str = "off",
+    power_status: dict | None = None,
+    power_overridden_date: str | None = None,
 ) -> dict:
     """Evaluate overall backup readiness and produce actionable diagnostic checks."""
     folders = list(watch_folders or [])
@@ -2514,6 +2742,36 @@ def evaluate_backup_readiness(
                     f"{format_bytes(q_info['used_bytes'])} of {format_data_quota(q_info['quota_mb'])} "
                     f"used today ({q_info['pct'] * 100:.0f}%)."
                 ),
+                "action": "",
+            })
+
+    # 7. Laptop AC/Battery Power Guard (optional check when enabled)
+    p_info = evaluate_power_guard(power_guard_mode, power_status, overridden_date=power_overridden_date)
+    if p_info["enabled"]:
+        pct_note = f"{p_info['battery_pct']}%" if p_info["battery_pct"] is not None else "unknown%"
+        if p_info["paused"]:
+            checks.append({
+                "id": "power_guard",
+                "title": "AC / Battery Power Guard",
+                "status": "warn",
+                "detail": f"{p_info['reason']} — uploads paused until AC power returns.",
+                "action": "override_power",
+            })
+        elif p_info["overridden"]:
+            checks.append({
+                "id": "power_guard",
+                "title": "AC / Battery Power Guard",
+                "status": "ok",
+                "detail": f"Battery guard overridden for today ({'On Battery ' + pct_note if p_info['on_battery'] else 'AC Power'}).",
+                "action": "",
+            })
+        else:
+            src_txt = f"On Battery ({pct_note})" if p_info["on_battery"] else (f"AC Power ({pct_note})" if p_info["battery_pct"] is not None else "AC Power")
+            checks.append({
+                "id": "power_guard",
+                "title": "AC / Battery Power Guard",
+                "status": "ok",
+                "detail": f"{format_power_guard_mode(p_info['mode'])} active — currently on {src_txt}.",
                 "action": "",
             })
 
@@ -4506,8 +4764,27 @@ class FolderWatcher(FileSystemEventHandler):
         self.tg_enabled = bool(tg_enabled)
         self.drive_enabled = bool(drive_enabled)
         self._pending = set()
+        self._pending_deadlines: dict[str, float] = {}
+        self._flush_wake = threading.Event()
         self._recent_mod = {}
         self._lock = threading.Lock()
+
+    def pending_delay_snapshot(self, now_mono: float | None = None) -> list[tuple[str, float]]:
+        """Return (path, seconds_remaining) for files currently waiting in the grace period."""
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            items = [(p, max(0.0, dl - now)) for p, dl in self._pending_deadlines.items()]
+        items.sort(key=lambda pair: pair[1])
+        return items
+
+    def flush_pending_delays(self) -> int:
+        """Immediately wake any files currently waiting in the grace window so they enqueue now."""
+        with self._lock:
+            count = len(self._pending_deadlines)
+            wake_ev = self._flush_wake
+            self._flush_wake = threading.Event()
+        wake_ev.set()
+        return count
 
     def _effective_filter(self, path: str) -> FileFilter:
         if self.folder_ignore_patterns and not self.folder_path:
@@ -4596,9 +4873,14 @@ class FolderWatcher(FileSystemEventHandler):
             if delay_s > 0.0:
                 last_sig = self._file_stat_sig(p)
                 deadline = time.monotonic() + delay_s
+                with self._lock:
+                    local_wake = self._flush_wake
+                    self._pending_deadlines[p] = deadline
                 while True:
                     if self.stop_event.is_set() or self.is_paused_cb():
                         return
+                    if local_wake.is_set():
+                        break
                     if not os.path.exists(p):
                         # File was renamed or deleted during the grace window — exit quietly
                         return
@@ -4608,13 +4890,17 @@ class FolderWatcher(FileSystemEventHandler):
                         last_sig = cur_sig
                         cur_delay = max(0.0, float(self.upload_delay or 0.0))
                         deadline = time.monotonic() + cur_delay
+                        with self._lock:
+                            self._pending_deadlines[p] = deadline
                     elif last_sig is None and cur_sig is not None:
                         last_sig = cur_sig
                     remaining = deadline - time.monotonic()
                     if remaining <= 0.0:
                         break
-                    if self.stop_event.wait(min(0.5, remaining)):
-                        return
+                    if local_wake.wait(min(0.4, remaining)):
+                        break
+                with self._lock:
+                    self._pending_deadlines.pop(p, None)
 
             # 2. Short write-stability check
             if self.stability_enabled:
@@ -4639,6 +4925,7 @@ class FolderWatcher(FileSystemEventHandler):
                     sink.enqueue(p)
         finally:
             with self._lock:
+                self._pending_deadlines.pop(p, None)
                 self._pending.discard(p)
 
 
@@ -5116,6 +5403,13 @@ class App(tk.Tk):
         self.v_eco_wake_label = tk.StringVar(value=format_eco_wake_interval(init_eco_wake))
         self.v_eco_active_label = tk.StringVar(value=format_eco_active_limit(init_eco_active))
         self.v_eco_power_throttle = tk.BooleanVar(value=bool(cfg.get("eco_power_throttle", True)))
+        init_power_guard = parse_power_guard_mode(cfg.get("power_guard_mode", "off"))
+        self.v_power_guard_label = tk.StringVar(value=format_power_guard_mode(init_power_guard))
+        self.v_daily_digest_enabled = tk.BooleanVar(value=bool(cfg.get("daily_digest_enabled", False)))
+        self.v_daily_digest_time = tk.StringVar(value=str(cfg.get("daily_digest_time", DAILY_DIGEST_DEFAULT_TIME)))
+        self.v_daily_digest_weekdays = tk.BooleanVar(value=bool(cfg.get("daily_digest_weekdays_only", False)))
+        self._last_power_status = get_windows_power_status()
+        self.v_power_pill = tk.StringVar(value=self._format_power_pill_text(self._last_power_status, init_power_guard))
         init_ram = get_process_memory_mb()
         self.v_ram_status = tk.StringVar(value=(f"{init_ram:.0f} MB" if init_ram > 0 else "Low-RAM Mode"))
         self.v_stability_enabled = tk.BooleanVar(value=cfg.get("stability_enabled", True))
@@ -5238,6 +5532,8 @@ class App(tk.Tk):
         self._quiet_override = False
         self._quota_paused = False
         self._quota_override_date = None
+        self._power_paused = False
+        self._power_override_date = None
         self._snooze_until: float | None = None
         self._snooze_paused = False
         self._snooze_after_id = None
@@ -5278,6 +5574,10 @@ class App(tk.Tk):
         self._last_auto_rescan = time.monotonic()
         self._last_auto_retry_failed = time.monotonic()
         self._last_scheduled_scan_date = None
+        self._last_digest_date = None
+        self._sending_digest = False
+        self._settings_sf = None
+        self._settings_sections: dict[str, tk.Widget] = {}
         self._last_fc_update_ts = 0.0
         self._scanning_folders = False
         self._eco_state = "real_time"
@@ -5511,6 +5811,38 @@ class App(tk.Tk):
         self.v_summary.set(f"Queue: {self.v_queue.get()}  •  Speed: {self.v_speed.get()}  •  Health: {health}")
         self._refresh_status_colors()
 
+    @staticmethod
+    def _format_power_pill_text(st: dict | None, guard_mode: str = "off") -> str:
+        s = st or {}
+        if not s.get("has_battery"):
+            return "🔌 AC Guard" if guard_mode != "off" else "🔌 AC"
+        pct = s.get("battery_pct")
+        pct_s = f"{pct}%" if pct is not None else "?"
+        if s.get("on_battery"):
+            return f"🪫 {pct_s}"
+        return f"🔌 {pct_s}"
+
+    def _collect_grace_waiting(self) -> list[tuple[str, float]]:
+        out: list[tuple[str, float]] = []
+        now = time.monotonic()
+        for w_h in getattr(self, "_watchers", []):
+            if hasattr(w_h, "pending_delay_snapshot"):
+                out.extend(w_h.pending_delay_snapshot(now_mono=now))
+        out.sort(key=lambda pair: pair[1])
+        return out
+
+    def _flush_grace_waits(self):
+        flushed = 0
+        for w_h in getattr(self, "_watchers", []):
+            if hasattr(w_h, "flush_pending_delays"):
+                flushed += int(w_h.flush_pending_delays() or 0)
+        if flushed > 0:
+            self._log(f"⚡  Flushed grace delay for {flushed} waiting file(s) — queueing now.", "accent2")
+            self._show_toast(f"Queued {flushed} waiting file(s) immediately", "done")
+        else:
+            self._show_toast("No files currently in grace delay", "info")
+        self._refresh_dashboard_context()
+
     def _refresh_dashboard_context(self):
         bar = getattr(self, "_dash_context_bar", None)
         if not bar:
@@ -5549,6 +5881,14 @@ class App(tk.Tk):
             accent_c = C["purple"]
             btn_txt = "Override Today"
             btn_cmd = self._override_daily_quota
+        elif self.running and self._power_paused:
+            g_mode = parse_power_guard_mode(self.v_power_guard_label.get())
+            p_eval = evaluate_power_guard(g_mode, self._last_power_status, overridden_date=self._power_override_date)
+            why_bat = p_eval.get("reason") or "Running on battery power"
+            msg = f"🪫  Power Guard active ({why_bat}) — uploads paused until AC power returns"
+            accent_c = C["warn"]
+            btn_txt = "Run on Battery Today"
+            btn_cmd = self._override_power_guard
         elif self.running and self.v_health.get() == "Offline":
             msg = "📡  Internet connection unavailable — waiting to resume automatically"
             accent_c = C["err"]
@@ -5562,22 +5902,33 @@ class App(tk.Tk):
             accent_c = C["accent"]
             btn_txt = "⚡ Sync Now"
             btn_cmd = self._trigger_eco_sync_now
-        elif self.running and self.v_eco_mode.get() and self._eco_state == "syncing":
-            eco_ev = self._current_eco_eval()
-            cap_note = (
-                f"{format_eco_countdown(eco_ev['active_remaining_seconds'])} left of {eco_ev['active_limit_minutes']}m budget"
-                if eco_ev["active_limit_minutes"] > 0
-                else "active cycle"
-            )
-            msg = f"⚡  Eco Sync Active — {cap_note}"
-            accent_c = C["accent2"]
-            btn_txt = "Sleep Now"
-            btn_cmd = lambda: self._enter_eco_sleep("manual")
-        elif q_sum["errors"] > 0:
-            msg = f"⚠️  {q_sum['errors']:,} failed upload(s) in Activity & Queue"
-            accent_c = C["warn"]
-            btn_txt = "Inspect Errors →"
-            btn_cmd = lambda: self._jump_to_queue_filter("Errors")
+        else:
+            grace_waiting = self._collect_grace_waiting() if self.running else []
+            if grace_waiting:
+                soonest_p, soonest_s = grace_waiting[0]
+                msg = (
+                    f"⏳  {len(grace_waiting)} file(s) in rename/edit grace delay "
+                    f"({os.path.basename(soonest_p)} ready in {int(round(soonest_s))}s)"
+                )
+                accent_c = C["accent2"]
+                btn_txt = "Upload Waiting Now"
+                btn_cmd = self._flush_grace_waits
+            elif self.running and self.v_eco_mode.get() and self._eco_state == "syncing":
+                eco_ev = self._current_eco_eval()
+                cap_note = (
+                    f"{format_eco_countdown(eco_ev['active_remaining_seconds'])} left of {eco_ev['active_limit_minutes']}m budget"
+                    if eco_ev["active_limit_minutes"] > 0
+                    else "active cycle"
+                )
+                msg = f"⚡  Eco Sync Active — {cap_note}"
+                accent_c = C["accent2"]
+                btn_txt = "Sleep Now"
+                btn_cmd = lambda: self._enter_eco_sleep("manual")
+            elif q_sum["errors"] > 0:
+                msg = f"⚠️  {q_sum['errors']:,} failed upload(s) in Activity & Queue"
+                accent_c = C["warn"]
+                btn_txt = "Inspect Errors →"
+                btn_cmd = lambda: self._jump_to_queue_filter("Errors")
         if not msg:
             bar.grid_remove()
             return
@@ -5610,7 +5961,7 @@ class App(tk.Tk):
             clr = C["warn"]
             border_clr = C["purple"]
             hero_bar_clr = C["purple"]
-        elif self.paused or self._snooze_paused:
+        elif self.paused or self._snooze_paused or self._power_paused:
             clr = C["warn"]
             border_clr = C["warn"]
             hero_bar_clr = C["warn"]
@@ -6925,6 +7276,26 @@ class App(tk.Tk):
         self._attach_tooltip(
             eco_b,
             f"PC-Friendly Mode: {'Eco Sleep-Cycle ON (click to switch to Real-Time)' if eco_on else 'Real-Time Watching (click to enable 30m/2m Eco Sleep-Cycle)'}",
+        )
+        pg_mode = parse_power_guard_mode(self.v_power_guard_label.get())
+        self._last_power_status = get_windows_power_status()
+        self.v_power_pill.set(self._format_power_pill_text(self._last_power_status, pg_mode))
+        pwr_b = tk.Label(
+            hero_badges,
+            textvariable=self.v_power_pill,
+            font=("Consolas", 8, "bold"),
+            bg=C["tag"],
+            fg=C["warn"] if self._power_paused else (C["accent2"] if pg_mode != "off" else C["sub"]),
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+        pwr_b.pack(side="left", padx=(0, 5))
+        pwr_b.bind("<Button-1>", lambda _e: self._cycle_power_guard())
+        self._dash_power_badge = pwr_b
+        self._attach_tooltip(
+            pwr_b,
+            f"AC / Battery Power Guard: {format_power_guard_mode(pg_mode)} (click to cycle mode)",
         )
         tk.Label(hero_badges, textvariable=self.v_destination, font=("Segoe UI", 8, "bold"), bg=C["tag"], fg=C["accent"], padx=8, pady=2, width=11, anchor="center").pack(side="left")
 
@@ -8630,20 +9001,53 @@ class App(tk.Tk):
 
     def _tab_settings(self, outer):
         C = self.C
-        outer.grid_rowconfigure(1, weight=1)
+        outer.grid_rowconfigure(2, weight=1)
         hdr = self._page_header(outer, "Settings", "Configure destinations, credentials, bandwidth, Quiet Hours, and backups", row=0)
         h_btns = tk.Frame(hdr, bg=C["bg"])
         h_btns.grid(row=0, column=1, rowspan=2, sticky="e")
         self._big_btn(h_btns, "🧙 Setup Wizard", self._goto_wizard, bg=C["tag"], fg=C["text"], padx=12, pady=9, font=("Segoe UI", 9)).pack(side="left", padx=(0, 6))
         self._big_btn(h_btns, "💾  Save Settings", self._apply_s, bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=18, pady=9, font=("Segoe UI", 10, "bold")).pack(side="left")
 
+        # Sticky Settings Quick-Section Jump Bar
+        jump_bar = tk.Frame(outer, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+        jump_bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        self._settings_jump_bar = jump_bar
+        tk.Label(jump_bar, text="JUMP TO:", font=("Segoe UI", 7, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="left", padx=(10, 6), pady=5)
+        for sec_key, sec_lbl in [
+            ("updates", "Updates"),
+            ("telegram", "Telegram"),
+            ("drive", "Drive"),
+            ("network", "Bandwidth"),
+            ("quiet", "Quiet Hours"),
+            ("reliability", "Reliability"),
+            ("eco", "Eco & Battery"),
+            ("system", "System"),
+            ("backup", "Backup & Health"),
+            ("shortcuts", "Shortcuts"),
+        ]:
+            jb = self._big_btn(
+                jump_bar,
+                sec_lbl,
+                lambda sk=sec_key: self._scroll_settings_to(sk),
+                bg=C["tag"],
+                fg=C["text"],
+                hover=C["hover"],
+                padx=8,
+                pady=2,
+                font=("Segoe UI", 8, "bold"),
+            )
+            jb.pack(side="left", padx=(0, 4), pady=4)
+
         sf = ScrollableFrame(outer, bg=C["bg"])
-        sf.grid(row=1, column=0, sticky="nsew")
+        sf.grid(row=2, column=0, sticky="nsew")
+        self._settings_sf = sf
+        self._settings_sections = {}
         b = sf.inner
 
         # 0. Software Updates (GitHub Auto-Update) Card
         upd_card = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
         upd_card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["updates"] = upd_card
         upd_card.grid_columnconfigure(0, weight=1)
         tk.Frame(upd_card, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
         upd_hdr = tk.Frame(upd_card, bg=C["card"])
@@ -8689,6 +9093,7 @@ class App(tk.Tk):
         # 1. Inline Telegram Credentials Card
         tg = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         tg.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["telegram"] = tg
         tg.grid_columnconfigure(0, weight=1)
         tk.Frame(tg, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
         tk.Label(tg, text="TELEGRAM CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
@@ -8806,9 +9211,62 @@ class App(tk.Tk):
         self._caption_template_trace_id = self.v_caption_template.trace_add("write", lambda *_: self._update_caption_preview())
         self._update_caption_preview()
 
+        # Scheduled Daily Telegram Backup Digest
+        dig_box = tk.Frame(tg, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+        dig_box.grid(row=13, column=0, sticky="ew", padx=14, pady=(0, 12))
+        dig_box.grid_columnconfigure(0, weight=1)
+        dig_top = tk.Frame(dig_box, bg=C["card2"])
+        dig_top.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
+        tk.Checkbutton(
+            dig_top,
+            text="  📊  Send Daily Telegram Backup Digest at (HH:MM):",
+            variable=self.v_daily_digest_enabled,
+            command=self._apply_s,
+            bg=C["card2"],
+            fg=C["text"],
+            selectcolor=C["tag"],
+            activebackground=C["card2"],
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        ).pack(side="left")
+        self._style_entry(tk.Entry(
+            dig_top, textvariable=self.v_daily_digest_time, font=("Consolas", 9), bg=C["inp"], fg=C["text"], relief="flat", width=7,
+        )).pack(side="left", padx=(8, 10), ipady=4)
+        tk.Checkbutton(
+            dig_top,
+            text="  Weekdays only",
+            variable=self.v_daily_digest_weekdays,
+            command=self._apply_s,
+            bg=C["card2"],
+            fg=C["sub"],
+            selectcolor=C["tag"],
+            activebackground=C["card2"],
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        ).pack(side="left")
+        self._big_btn(
+            dig_top,
+            "📨  Send Digest Now",
+            lambda: self._send_telegram_digest_async(manual=True),
+            bg=C["tag"],
+            fg=C["accent"],
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
+        tk.Label(
+            dig_box,
+            text="Sends one compact daily status report (uploaded count, data sent, coverage %, and Eco/Battery health) to your Telegram chat.",
+            font=("Segoe UI", 8),
+            bg=C["card2"],
+            fg=C["sub"],
+            anchor="w",
+        ).grid(row=1, column=0, sticky="w", padx=10, pady=(0, 8))
+
         # 2. Google Drive Connection Card
         drive = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         drive.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["drive"] = drive
         drive.grid_columnconfigure(0, weight=1)
         tk.Frame(drive, bg=C["accent2"], height=3).grid(row=0, column=0, sticky="ew")
         tk.Label(drive, text="GOOGLE DRIVE CONNECTION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, sticky="w", padx=14, pady=(10, 4))
@@ -8844,6 +9302,7 @@ class App(tk.Tk):
         # 3. Network & Bandwidth Control
         network = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         network.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["network"] = network
         network.grid_columnconfigure(1, weight=1)
         tk.Frame(network, bg=C["done"], height=3).grid(row=0, column=0, columnspan=3, sticky="ew")
         tk.Label(network, text="NETWORK & BANDWIDTH", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["done"]).grid(row=1, column=0, columnspan=3, sticky="w", padx=14, pady=(10, 6))
@@ -8867,6 +9326,7 @@ class App(tk.Tk):
         # 4. Quiet Hours Schedule Card
         qh = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         qh.grid(row=4, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["quiet"] = qh
         qh.grid_columnconfigure(3, weight=1)
         tk.Frame(qh, bg=C["purple"], height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
         tk.Label(qh, text="QUIET HOURS SCHEDULE", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["purple"]).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
@@ -8887,6 +9347,7 @@ class App(tk.Tk):
         # 5. Reliability Card
         backup = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         backup.grid(row=5, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["reliability"] = backup
         tk.Frame(backup, bg=C["warn"], height=3).grid(row=0, column=0, columnspan=4, sticky="ew")
         tk.Label(backup, text="RELIABILITY", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["warn"]).grid(row=1, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 6))
         for col, (label, var) in enumerate([
@@ -8973,14 +9434,17 @@ class App(tk.Tk):
         retry_menu.pack(side="left", padx=(10, 8))
         tk.Label(retry_row, text="Automatically re-queue failed items when online & unpaused", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
 
-        # 5b. Power & Eco Sleep-Cycle Card (PC-friendly CPU/RAM Saver)
+        # 5b. Power & Eco Sleep-Cycle Card (PC-friendly CPU/RAM Saver & Battery Guard)
         eco_card = tk.Frame(b, bg=C["card"], highlightbackground=C["accent"], highlightthickness=1)
         eco_card.grid(row=6, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["eco"] = eco_card
         eco_card.grid_columnconfigure(0, weight=1)
         tk.Frame(eco_card, bg=C["accent"], height=3).grid(row=0, column=0, sticky="ew")
         eco_hdr = tk.Frame(eco_card, bg=C["card"])
         eco_hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 4))
-        tk.Label(eco_hdr, text="POWER & ECO SLEEP-CYCLE (PC-FRIENDLY CPU / RAM SAVER)", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        tk.Label(eco_hdr, text="POWER, ECO SLEEP-CYCLE & BATTERY GUARD", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        tk.Label(eco_hdr, textvariable=self.v_power_pill, font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["accent2"], padx=7, pady=1).pack(side="right", padx=(6, 0))
+        tk.Label(eco_hdr, text="POWER:", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right", padx=(10, 4))
         tk.Label(eco_hdr, textvariable=self.v_ram_status, font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["done"], padx=7, pady=1).pack(side="right")
         tk.Label(eco_hdr, text="RAM:", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right", padx=(6, 4))
 
@@ -9020,9 +9484,22 @@ class App(tk.Tk):
         eco_lim_menu.pack(side="left", padx=(8, 8))
 
         eco_r2 = tk.Frame(eco_card, bg=C["card"])
-        eco_r2.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
-        tk.Checkbutton(
+        eco_r2.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 6))
+        tk.Label(eco_r2, text="Laptop battery guard:", font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["text"]).pack(side="left")
+        pwr_menu = tk.OptionMenu(
             eco_r2,
+            self.v_power_guard_label,
+            *[lbl for lbl, _ in POWER_GUARD_CHOICES],
+            command=lambda _v: self._apply_s(),
+        )
+        self._style_option_menu(pwr_menu)
+        pwr_menu.pack(side="left", padx=(8, 10))
+        tk.Label(eco_r2, text="Automatically pauses uploads on battery power (instant resume on AC)", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
+
+        eco_r3 = tk.Frame(eco_card, bg=C["card"])
+        eco_r3.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 12))
+        tk.Checkbutton(
+            eco_r3,
             text="  🛡️  Windows Efficiency Mode (EcoQoS + Below-Normal priority + idle RAM trim)",
             variable=self.v_eco_power_throttle,
             command=self._apply_s,
@@ -9034,7 +9511,7 @@ class App(tk.Tk):
             cursor="hand2",
         ).pack(side="left")
         self._big_btn(
-            eco_r2,
+            eco_r3,
             "⚡  Sync Now",
             self._trigger_eco_sync_now,
             bg=C["accent"],
@@ -9045,7 +9522,7 @@ class App(tk.Tk):
             font=("Segoe UI", 8, "bold"),
         ).pack(side="right", padx=(6, 0))
         self._big_btn(
-            eco_r2,
+            eco_r3,
             "🧹  Trim RAM",
             self._trim_ram_now,
             bg=C["tag"],
@@ -9055,7 +9532,7 @@ class App(tk.Tk):
             font=("Segoe UI", 8, "bold"),
         ).pack(side="right")
 
-        # 6. System Options
+        # 6. System Options (Modern 2-column compact tile grid)
         opts = [
             (self.v_autostart, "🚀  Start with Windows", "Adds TelegramBackup to Windows startup registry."),
             (self.v_start_minimized, "▣  Start minimized", "Launches quietly in the system tray (or taskbar if tray is off)."),
@@ -9066,20 +9543,40 @@ class App(tk.Tk):
         ]
         sys_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         sys_card.grid(row=7, column=0, sticky="ew", pady=(0, 10))
-        sys_card.grid_columnconfigure(1, weight=1)
+        self._settings_sections["system"] = sys_card
+        sys_card.grid_columnconfigure((0, 1), weight=1, uniform="sys_col")
         tk.Frame(sys_card, bg=C["accent2"], height=3).grid(row=0, column=0, columnspan=2, sticky="ew")
-        tk.Label(sys_card, text="SYSTEM & STARTUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 4))
-        for i, (var, lbl, desc) in enumerate(opts, start=2):
-            tk.Checkbutton(sys_card, variable=var, command=self._apply_s, bg=C["card"], selectcolor=C["tag"], activebackground=C["card"], cursor="hand2").grid(row=i, column=0, padx=(14, 6), pady=6)
-            inf = tk.Frame(sys_card, bg=C["card"])
-            inf.grid(row=i, column=1, sticky="ew", pady=6, padx=(0, 14))
-            tk.Label(inf, text=lbl, font=("Segoe UI", 10, "bold"), bg=C["card"], fg=C["text"]).pack(anchor="w")
-            tk.Label(inf, text=desc, font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(anchor="w")
-        tk.Frame(sys_card, bg=C["card"], height=8).grid(row=len(opts) + 2, column=0)
+        tk.Label(sys_card, text="SYSTEM & STARTUP", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent2"]).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 6))
+        for idx_o, (var, lbl, desc) in enumerate(opts):
+            r_o, c_o = divmod(idx_o, 2)
+            tile = tk.Frame(sys_card, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+            tile.grid(
+                row=r_o + 2,
+                column=c_o,
+                sticky="nsew",
+                padx=(14 if c_o == 0 else 5, 5 if c_o == 0 else 14),
+                pady=(0, 8),
+            )
+            tile.grid_columnconfigure(1, weight=1)
+            tk.Checkbutton(
+                tile,
+                variable=var,
+                command=self._apply_s,
+                bg=C["card2"],
+                selectcolor=C["tag"],
+                activebackground=C["card2"],
+                cursor="hand2",
+            ).grid(row=0, column=0, padx=(8, 4), pady=8, sticky="n")
+            inf = tk.Frame(tile, bg=C["card2"])
+            inf.grid(row=0, column=1, sticky="ew", pady=7, padx=(0, 8))
+            tk.Label(inf, text=lbl, font=("Segoe UI", 9, "bold"), bg=C["card2"], fg=C["text"], anchor="w").pack(anchor="w")
+            tk.Label(inf, text=desc, font=("Segoe UI", 8), bg=C["card2"], fg=C["sub"], wraplength=280, justify="left", anchor="w").pack(anchor="w")
+        tk.Frame(sys_card, bg=C["card"], height=4).grid(row=(len(opts) + 1) // 2 + 2, column=0)
 
         # 7. Export / Import Config & History Maintenance Card (clean 4x2 equal-width grid)
         cio = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         cio.grid(row=8, column=0, sticky="ew", pady=(0, 10))
+        self._settings_sections["backup"] = cio
         tk.Frame(cio, bg=C["accent"], height=3).pack(fill="x")
         tk.Label(cio, text="BACKUP & RESTORE CONFIGURATION", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(anchor="w", padx=14, pady=(10, 4))
         tk.Label(
@@ -9119,6 +9616,7 @@ class App(tk.Tk):
         # 8. Keyboard Shortcuts Reference Card
         sc_card = tk.Frame(b, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
         sc_card.grid(row=9, column=0, sticky="ew", pady=(0, 14))
+        self._settings_sections["shortcuts"] = sc_card
         tk.Frame(sc_card, bg=C["purple"], height=3).pack(fill="x")
         sc_hdr = tk.Frame(sc_card, bg=C["card"])
         sc_hdr.pack(fill="x", padx=14, pady=(10, 6))
@@ -9195,6 +9693,162 @@ class App(tk.Tk):
         plain = re.sub(r"</?(b|i|code|u|s|pre)>", "", rendered)
         var.set("Preview:\n" + plain)
 
+    def _scroll_settings_to(self, section_key: str):
+        sf = getattr(self, "_settings_sf", None)
+        target = (getattr(self, "_settings_sections", None) or {}).get(section_key)
+        if sf is None or target is None:
+            return
+        try:
+            if not sf.winfo_exists() or not target.winfo_exists():
+                return
+            sf.update_idletasks()
+            total_h = max(1, int(sf.inner.winfo_height()))
+            view_h = max(1, int(sf.canvas.winfo_height()))
+            if total_h <= view_h:
+                sf.canvas.yview_moveto(0.0)
+                return
+            y_pos = max(0, int(target.winfo_y()) - 4)
+            frac = min(1.0, y_pos / max(1, total_h))
+            sf.canvas.yview_moveto(frac)
+        except tk.TclError:
+            pass
+
+    def _cycle_power_guard(self):
+        modes = [k for _lbl, k in POWER_GUARD_CHOICES]
+        cur = parse_power_guard_mode(self.v_power_guard_label.get())
+        nxt = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else modes[0]
+        nxt_lbl = format_power_guard_mode(nxt)
+        self.v_power_guard_label.set(nxt_lbl)
+        self._last_power_status = get_windows_power_status()
+        self.v_power_pill.set(self._format_power_pill_text(self._last_power_status, nxt))
+        self._check_power_guard_now()
+        self._save()
+        btn = getattr(self, "_dash_power_badge", None)
+        try:
+            if btn and btn.winfo_exists():
+                btn.configure(
+                    fg=self.C["warn"] if self._power_paused else (self.C["accent2"] if nxt != "off" else self.C["sub"]),
+                )
+        except tk.TclError:
+            pass
+        self._log(f"🪫  Laptop battery guard set to: {nxt_lbl}.", "accent2")
+        self._show_toast(f"Battery Guard: {nxt_lbl}", "info")
+
+    def _override_power_guard(self):
+        if not self.running or not self._power_paused:
+            return
+        self._power_override_date = date.today().isoformat()
+        self._power_paused = False
+        self._sync_limiter_pause()
+        self.v_status.set("Backup Paused" if self.paused else ("Quiet Hours" if self._quiet_paused else "Watching… (Battery override)"))
+        self._refresh_status_colors()
+        self._log("🔋  Battery Power Guard overridden for today.", "accent2")
+        self._show_toast("Battery Power Guard overridden for today", "info")
+
+    def _check_power_guard_now(self):
+        g_mode = parse_power_guard_mode(self.v_power_guard_label.get())
+        self._last_power_status = get_windows_power_status()
+        self.v_power_pill.set(self._format_power_pill_text(self._last_power_status, g_mode))
+        if not self.running:
+            self._power_paused = False
+            return
+        p_info = evaluate_power_guard(g_mode, self._last_power_status, overridden_date=self._power_override_date)
+        if not p_info["enabled"]:
+            self._power_override_date = None
+        elif self._power_override_date and self._power_override_date != date.today().isoformat():
+            self._power_override_date = None
+        if p_info["paused"] and not self._power_paused:
+            self._power_paused = True
+            self._sync_limiter_pause()
+            self.v_status.set(f"Paused ({p_info['reason'] or 'On Battery'})")
+            self._refresh_status_colors()
+            self._log(f"🪫  Power Guard active ({p_info['reason']}) — uploads paused until AC returns.", "warn")
+        elif not p_info["paused"] and self._power_paused:
+            self._power_paused = False
+            self._sync_limiter_pause()
+            if not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused:
+                self.v_status.set("Watching…")
+            self._refresh_status_colors()
+            self._log("🔌  AC power restored (or guard cleared) — uploads resumed.", "done")
+
+    def _send_telegram_digest_async(self, manual: bool = False):
+        if self._sending_digest:
+            if manual:
+                self._show_toast("Digest send already in progress…", "info")
+            return
+        tok = self.v_token.get().strip()
+        chat = self.v_chat.get().strip()
+        if not tok or not chat:
+            if manual:
+                messagebox.showwarning("Telegram not configured", "Configure Bot Token and Chat ID first to send a digest.")
+            return
+        self._sending_digest = True
+        snap = self.stats.snapshot()
+        q_sum = summarize_queue_items(self.queue_items)
+        dest_list = []
+        if self.v_telegram_enabled.get():
+            dest_list.append("Telegram")
+        if self.v_drive_enabled.get():
+            dest_list.append("Google Drive")
+        active_cnt = sum(1 for f in self.watch_folders if f not in self.paused_folders)
+        cov_pct = float(self._overall_coverage_pct) if self._overall_coverage_ready else None
+        eco_txt = (
+            f"Eco ({parse_eco_wake_minutes(self.v_eco_wake_label.get())}m/{parse_eco_active_minutes(self.v_eco_active_label.get())}m)"
+            if self.v_eco_mode.get()
+            else "Real-Time"
+        )
+        pwr_txt = self._format_power_pill_text(self._last_power_status, parse_power_guard_mode(self.v_power_guard_label.get()))
+        msg = build_telegram_digest_message(
+            snap,
+            machine_id=get_machine_id(),
+            version=VERSION,
+            active_folders=active_cnt,
+            total_folders=len(self.watch_folders),
+            coverage_pct=cov_pct,
+            queue_pending=q_sum["pending"],
+            queue_errors=q_sum["errors"],
+            destinations=" + ".join(dest_list) or "Telegram",
+            health=self.v_health.get(),
+            power_note=f"{eco_txt} • {pwr_txt}",
+        )
+        tid = parse_telegram_thread_id(self.v_telegram_thread_id.get())
+        if manual:
+            self._log("📨  Sending Daily Telegram Backup Digest…", "accent2")
+
+        def _worker():
+            ok = False
+            err_msg = ""
+            loop = asyncio.new_event_loop()
+            try:
+                async def _send():
+                    async with Bot(token=tok) as bot:
+                        kw = {"chat_id": chat, "text": msg, "parse_mode": "HTML"}
+                        if tid is not None:
+                            kw["message_thread_id"] = tid
+                        await bot.send_message(**kw)
+                loop.run_until_complete(_send())
+                ok = True
+            except Exception as exc:
+                err_msg = str(exc)
+            finally:
+                loop.close()
+
+            def _done():
+                self._sending_digest = False
+                if ok:
+                    self._last_digest_date = date.today().isoformat()
+                    self._log("✅  Daily Telegram Backup Digest sent.", "done")
+                    if manual:
+                        self._show_toast("Telegram digest sent!", "done")
+                else:
+                    self._log(f"⚠️  Failed to send Telegram digest: {err_msg}", "warn")
+                    if manual:
+                        self._show_toast(f"Digest failed: {err_msg[:50]}", "err")
+
+            self._post_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _apply_and_reconnect(self):
         self._apply_s()
         if self.running:
@@ -9228,6 +9882,7 @@ class App(tk.Tk):
         self._save()
         self._check_quiet_hours_now()
         self._check_daily_quota_now()
+        self._check_power_guard_now()
         self._refresh_dashboard_quota_meter()
         self._log("⚙️  Settings saved.", "sub")
         self._show_toast("Settings saved", "done")
@@ -9391,6 +10046,16 @@ class App(tk.Tk):
             )
         if "eco_power_throttle" in cfg:
             self.v_eco_power_throttle.set(bool(cfg["eco_power_throttle"]))
+        if "power_guard_mode" in cfg:
+            pg = parse_power_guard_mode(cfg["power_guard_mode"])
+            self.v_power_guard_label.set(format_power_guard_mode(pg))
+            self.v_power_pill.set(self._format_power_pill_text(self._last_power_status, pg))
+        if "daily_digest_enabled" in cfg:
+            self.v_daily_digest_enabled.set(bool(cfg["daily_digest_enabled"]))
+        if "daily_digest_time" in cfg:
+            self.v_daily_digest_time.set(str(cfg["daily_digest_time"] or DAILY_DIGEST_DEFAULT_TIME))
+        if "daily_digest_weekdays_only" in cfg:
+            self.v_daily_digest_weekdays.set(bool(cfg["daily_digest_weekdays_only"]))
 
     # ── In-App GitHub Auto-Updater ────────────────────────────────────────────
 
@@ -10160,7 +10825,7 @@ class App(tk.Tk):
         self._repopulate_log()
 
     def _sync_limiter_pause(self):
-        effective = bool(self.paused or self._quiet_paused or self._quota_paused or self._snooze_paused)
+        effective = bool(self.paused or self._quiet_paused or self._quota_paused or self._snooze_paused or self._power_paused)
         self.limiter.set_paused(effective)
 
     def _snooze_backup(self, minutes: int):
@@ -10375,6 +11040,8 @@ class App(tk.Tk):
         try:
             self._check_quiet_hours_now()
             self._check_daily_quota_now()
+            self._check_power_guard_now()
+            self._refresh_dashboard_context()
             self.after(15000, self._quiet_hours_tick)
         except tk.TclError:
             pass
@@ -10437,7 +11104,7 @@ class App(tk.Tk):
         self._post_ui(self._set_status_ui, text)
 
     def _set_status_ui(self, text):
-        if self._quiet_paused or self._quota_paused or self._snooze_paused:
+        if self._quiet_paused or self._quota_paused or self._snooze_paused or self._power_paused:
             return
         self.v_status.set(truncate_middle(str(text), 46))
 
@@ -11454,6 +12121,9 @@ class App(tk.Tk):
             elif action == "override_quota":
                 self._override_daily_quota()
                 _run_async()
+            elif action == "override_power":
+                self._override_power_guard()
+                _run_async()
             elif action == "cancel_snooze":
                 self._cancel_snooze()
                 _run_async()
@@ -11490,6 +12160,7 @@ class App(tk.Tk):
                 "start_backup": "Start Backup",
                 "resume_or_override": "Resume Now",
                 "override_quota": "Override Today",
+                "override_power": "Run on Battery Today",
                 "cancel_snooze": "Resume Now",
             }
             for idx, chk in enumerate(report.get("checks", [])):
@@ -11618,6 +12289,9 @@ class App(tk.Tk):
                     eco_state=str(self._eco_state or "real_time"),
                     eco_wake_minutes=parse_eco_wake_minutes(self.v_eco_wake_label.get()),
                     eco_active_limit_minutes=parse_eco_active_minutes(self.v_eco_active_label.get()),
+                    power_guard_mode=parse_power_guard_mode(self.v_power_guard_label.get()),
+                    power_status=self._last_power_status,
+                    power_overridden_date=self._power_override_date,
                 )
                 if not stop_ev.is_set():
                     self._post_ui(_render_report, report)
@@ -12629,6 +13303,9 @@ class App(tk.Tk):
             {"title": "Cycle Daily Upload Quota", "category": "Engine", "keywords": "quota cap daily mb gb limit", "shortcut": "", "cmd": self._cycle_daily_quota},
             {"title": "Cycle Upload Queue Priority", "category": "Engine", "keywords": "priority order fifo smallest largest", "shortcut": "", "cmd": self._cycle_queue_priority},
             {"title": "Cycle New-File Upload Grace Delay", "category": "Engine", "keywords": "delay wait grace rename edit lock 3m 5m", "shortcut": "", "cmd": self._cycle_upload_delay},
+            {"title": "Flush Waiting Grace-Delayed Files Now", "category": "Engine", "keywords": "grace delay wait upload now flush", "shortcut": "", "cmd": self._flush_grace_waits},
+            {"title": "Cycle On-Battery Power Guard", "category": "Engine", "keywords": "battery ac power laptop guard saver", "shortcut": "", "cmd": self._cycle_power_guard},
+            {"title": "Send Daily Telegram Digest Now", "category": "Tools", "keywords": "digest summary report telegram message", "shortcut": "", "cmd": lambda: self._send_telegram_digest_async(manual=True)},
             {"title": "Eco Sync Now (Wake & Upload)", "category": "Engine", "keywords": "eco sync wake upload now cpu", "shortcut": "", "cmd": self._trigger_eco_sync_now},
             {"title": "Switch to Real-Time Mode" if self.v_eco_mode.get() else "Enable Eco Sleep-Cycle Mode (30m / 2m)", "category": "Engine", "keywords": "eco sleep cycle power saver cpu ram 30m 2m", "shortcut": "", "cmd": self._toggle_eco_mode},
             {"title": "Trim Process Memory (Free Unused RAM)", "category": "System", "keywords": "ram memory trim gc free", "shortcut": "", "cmd": self._trim_ram_now},
@@ -13233,8 +13910,9 @@ class App(tk.Tk):
         self.v_current.set("Eco wake cycle active — scanning for new files")
         self._check_quiet_hours_now()
         self._check_daily_quota_now()
+        self._check_power_guard_now()
         self._refresh_status_colors()
-        if run_scan and not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused:
+        if run_scan and not self.paused and not self._quiet_paused and not self._quota_paused and not self._snooze_paused and not self._power_paused:
             active_folders = [f for f in self.watch_folders if f not in self.paused_folders]
             if active_folders:
                 delay_s = float(parse_upload_delay_seconds(self.v_upload_delay_label.get()))
@@ -13351,6 +14029,7 @@ class App(tk.Tk):
         self.paused = False
         self._quiet_paused = False
         self._quiet_override = False
+        self._power_paused = False
 
         if not self.watch_folders:
             self._log("⚠  Add at least one folder first.", "warn")
@@ -13402,6 +14081,7 @@ class App(tk.Tk):
         self.v_current.set("Idle — watching for new files")
         self._check_quiet_hours_now()
         self._check_daily_quota_now()
+        self._check_power_guard_now()
         self._notify("Backup started", "TelegramBackup is now watching your folders.")
         self._network_tick()
         self._log(
@@ -13425,6 +14105,7 @@ class App(tk.Tk):
         self._quiet_paused = False
         self._quiet_override = False
         self._quota_paused = False
+        self._power_paused = False
         self._eco_state = "real_time"
         self._eco_cycle_started_at = None
         self._eco_next_wake_at = None
@@ -13726,6 +14407,15 @@ class App(tk.Tk):
                 q_sum["errors"],
             ):
                 self._retry_all_failed(auto=True)
+            if should_send_daily_digest(
+                self.v_daily_digest_enabled.get(),
+                self.v_daily_digest_time.get(),
+                self._last_digest_date,
+                weekdays_only=self.v_daily_digest_weekdays.get(),
+                tg_enabled=self.v_telegram_enabled.get(),
+                tg_configured=bool(self.v_token.get().strip() and self.v_chat.get().strip()),
+            ):
+                self._send_telegram_digest_async(manual=False)
             self.after(30000, self._auto_rescan_tick)
         except tk.TclError:
             pass
@@ -14338,6 +15028,10 @@ class App(tk.Tk):
             "eco_wake_interval_minutes": parse_eco_wake_minutes(self.v_eco_wake_label.get()),
             "eco_active_limit_minutes": parse_eco_active_minutes(self.v_eco_active_label.get()),
             "eco_power_throttle": bool(self.v_eco_power_throttle.get()),
+            "power_guard_mode": parse_power_guard_mode(self.v_power_guard_label.get()),
+            "daily_digest_enabled": bool(self.v_daily_digest_enabled.get()),
+            "daily_digest_time": self.v_daily_digest_time.get().strip() or DAILY_DIGEST_DEFAULT_TIME,
+            "daily_digest_weekdays_only": bool(self.v_daily_digest_weekdays.get()),
             "auto_check_updates": bool(self.v_auto_check_updates.get()),
             "skipped_update_version": str(self._skipped_update_version or ""),
         }

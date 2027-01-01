@@ -43,10 +43,12 @@ from updater import (
 )
 from telegram_backup_v3 import (
     CAPTION_PRESETS,
+    DAILY_DIGEST_DEFAULT_TIME,
     DEFAULT_ECO_ACTIVE_LIMIT_MINUTES,
     DEFAULT_ECO_WAKE_MINUTES,
     DEFAULT_UPLOAD_DELAY_SECONDS,
     IGNORE_PRESETS,
+    POWER_GUARD_CHOICES,
     UPLOAD_DELAY_CHOICES,
     VERSION,
     FileFilter,
@@ -57,6 +59,7 @@ from telegram_backup_v3 import (
     analyze_storage_footprint,
     annotate_history_existence,
     build_telegram_caption,
+    build_telegram_digest_message,
     classify_file_category,
     clamp_split_chunk_mb,
     cleanup_split_parts,
@@ -75,6 +78,7 @@ from telegram_backup_v3 import (
     evaluate_backup_readiness,
     evaluate_daily_quota,
     evaluate_eco_cycle_state,
+    evaluate_power_guard,
     evaluate_snooze_state,
     export_config_file,
     export_backup_report_html,
@@ -104,6 +108,7 @@ from telegram_backup_v3 import (
     format_limit,
     format_auto_retry_interval,
     format_max_age_days,
+    format_power_guard_mode,
     format_queue_priority,
     format_queue_progress_cell,
     format_rescan_interval,
@@ -113,6 +118,7 @@ from telegram_backup_v3 import (
     format_upload_delay_compact,
     generate_backup_audit_report,
     get_process_memory_mb,
+    get_windows_power_status,
     import_config_file,
     is_in_quiet_hours,
     iter_files_scandir,
@@ -129,6 +135,7 @@ from telegram_backup_v3 import (
     parse_limit,
     parse_auto_retry_minutes,
     parse_max_age_days,
+    parse_power_guard_mode,
     parse_queue_priority,
     parse_rescan_interval,
     parse_snooze_minutes,
@@ -144,6 +151,7 @@ from telegram_backup_v3 import (
     should_auto_retry_failed,
     should_run_auto_rescan,
     should_run_scheduled_scan,
+    should_send_daily_digest,
     sort_queue_items,
     split_file_into_chunks,
     summarize_queue_items,
@@ -2088,7 +2096,7 @@ def test_v517_eco_sleep_cycle_and_performance_optimizations():
 
 
 def test_v518_reliable_exe_swap_and_update_receipt():
-    assert VERSION == "v5.18"
+    assert VERSION.startswith("v5.")
 
     with tempfile.TemporaryDirectory() as tmp:
         # 1. Post-update proof receipt write / consume / verify & mismatch detection
@@ -2179,6 +2187,113 @@ def test_v518_reliable_exe_swap_and_update_receipt():
             time.sleep(4.5)
 
 
+def test_v519_power_guard_daily_digest_and_grace_flush():
+    assert VERSION == "v5.19"
+
+    # 1. Power Guard parser, formatter & Win32 status probe
+    assert len(POWER_GUARD_CHOICES) >= 5
+    assert parse_power_guard_mode("Off (Run Always)") == "off"
+    assert parse_power_guard_mode("Pause Anytime on Battery") == "any_battery"
+    assert parse_power_guard_mode("Pause Below 30% Battery") == "below_30"
+    assert parse_power_guard_mode("battery_saver") == "battery_saver"
+    assert format_power_guard_mode("below_20") == "Pause Below 20% Battery"
+
+    hw_pwr = get_windows_power_status()
+    assert isinstance(hw_pwr, dict) and "on_ac" in hw_pwr and "on_battery" in hw_pwr
+
+    bat_42 = {"supported": True, "on_ac": False, "on_battery": True, "has_battery": True, "battery_pct": 42, "battery_saver": False}
+    bat_18_saver = {"supported": True, "on_ac": False, "on_battery": True, "has_battery": True, "battery_pct": 18, "battery_saver": True}
+    ac_100 = {"supported": True, "on_ac": True, "on_battery": False, "has_battery": True, "battery_pct": 100, "battery_saver": False}
+
+    assert evaluate_power_guard("off", bat_42)["paused"] is False
+    assert evaluate_power_guard("any_battery", bat_42)["paused"] is True
+    assert evaluate_power_guard("any_battery", ac_100)["paused"] is False
+    assert evaluate_power_guard("below_50", bat_42)["paused"] is True
+    assert evaluate_power_guard("below_30", bat_42)["paused"] is False
+    assert evaluate_power_guard("below_20", bat_18_saver)["paused"] is True
+    assert evaluate_power_guard("battery_saver", bat_18_saver)["paused"] is True
+    # Daily override bypasses battery pause cleanly until next day
+    ov = evaluate_power_guard("any_battery", bat_42, overridden_date="2027-01-01", today_str="2027-01-01")
+    assert ov["overridden"] is True and ov["paused"] is False
+
+    # Diagnostics integrates power guard warning + override_power action
+    with tempfile.TemporaryDirectory() as tmp:
+        diag = evaluate_backup_readiness(
+            watch_folders=[tmp],
+            tg_enabled=True,
+            tg_configured=True,
+            running=True,
+            power_guard_mode="any_battery",
+            power_status=bat_42,
+        )
+        pwr_chk = [c for c in diag["checks"] if c["id"] == "power_guard"]
+        assert len(pwr_chk) == 1 and pwr_chk[0]["status"] == "warn" and pwr_chk[0]["action"] == "override_power"
+
+        # 2. Scheduled Daily Telegram Backup Digest scheduler & HTML-safe message builder
+        fri = datetime(2027, 1, 1, 21, 35)  # Friday
+        sat = datetime(2027, 1, 2, 21, 35)  # Saturday
+        assert DAILY_DIGEST_DEFAULT_TIME == "21:30"
+        assert should_send_daily_digest(True, "21:30", last_sent_date=None, now_dt=fri) is True
+        assert should_send_daily_digest(True, "21:30", last_sent_date="2027-01-01", now_dt=fri) is False
+        assert should_send_daily_digest(True, "21:30", last_sent_date=None, now_dt=sat, weekdays_only=True) is False
+        assert should_send_daily_digest(True, "21:30", last_sent_date=None, now_dt=datetime(2027, 1, 1, 20, 0)) is False
+
+        snap = {
+            "data": {
+                "today": {"count": 12, "bytes": 5 * 1024 * 1024},
+                "session": {"count": 12, "bytes": 5 * 1024 * 1024},
+                "all_time": {"count": 120, "bytes": 50 * 1024 * 1024},
+            },
+            "skipped": 2,
+            "errors": 1,
+        }
+        msg = build_telegram_digest_message(
+            snap,
+            machine_id="PC<TEST>&1",
+            version="v5.19",
+            active_folders=3,
+            total_folders=4,
+            coverage_pct=97.0,
+            queue_pending=4,
+            queue_errors=1,
+            destinations="Telegram + Google Drive",
+            health="Attention",
+            power_note="Eco (30m/2m) • 🔌 AC",
+            now_dt=fri,
+        )
+        assert "TelegramBackup v5.19" in msg
+        assert "PC&lt;TEST&gt;&amp;1" in msg
+        assert "12 file(s)" in msg and "(5.0" in msg
+        assert "Coverage: <b>97%</b>" in msg
+        assert "Eco (30m/2m)" in msg
+
+        # 3. Live FolderWatcher pending_delay_snapshot() & flush_pending_delays()
+        wdir = Path(tmp) / "grace_live"
+        wdir.mkdir()
+        gf = wdir / "fresh_note.txt"
+        gf.write_text("hello", encoding="utf-8")
+        sink = Sink()
+        stop_ev = threading.Event()
+        fw = FolderWatcher(
+            [sink],
+            [],
+            lambda *_: None,
+            stability_enabled=False,
+            upload_delay=30.0,
+            stop_event=stop_ev,
+        )
+        fw.on_created(type("E", (), {"is_directory": False, "src_path": str(gf)})())
+        time.sleep(0.15)
+        snap_wait = fw.pending_delay_snapshot()
+        assert len(snap_wait) == 1 and snap_wait[0][0] == str(gf) and snap_wait[0][1] > 20.0
+        assert sink.items == []
+        flushed = fw.flush_pending_delays()
+        assert flushed == 1
+        assert sink.event.wait(2.5)
+        assert sink.items == [str(gf)]
+        stop_ev.set()
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -2203,4 +2318,5 @@ if __name__ == "__main__":
     test_v516_updater_and_upload_grace_delay()
     test_v517_eco_sleep_cycle_and_performance_optimizations()
     test_v518_reliable_exe_swap_and_update_receipt()
+    test_v519_power_guard_daily_digest_and_grace_flush()
     print("core tests passed")
