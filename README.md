@@ -5,7 +5,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-v5.19-10b981?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.20-10b981?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -58,6 +58,7 @@
 | ⬆️ **GitHub Auto-Updater, Grace Delay & Modern GUI** | Safe in-app GitHub Releases update notifications & one-click updater (`updater.py`) with SHA-256 EXE verification, automatic config snapshot, and zero settings loss; configurable new-file **Upload Grace Delay** (default `3 min`, `Off`–`15 min`) that resets on edits and cancels cleanly on rename so Windows never shows file-in-use lock errors; plus a full Dark/Light GUI overhaul with Windows 11 native dark titlebars, Obsidian/Emerald & Fluent Light palettes, flat themed scrollbars, and zero-clipping layouts across every screen |
 | 🔋 **Eco Sleep-Cycle Mode & Low-CPU/RAM Engine** | PC-friendly **Eco Sleep-Cycle Mode** (wakes every `30 min` by default with a strict `2 min` active duty-cycle cap, then stops workers & enters Deep Sleep at ~0% CPU until the next cycle or **Sync Now**); **45s compact JSON history debouncing** (stopping 17–18 MB rewrites every 3s), `os.scandir()` age-aware skipping for brand-new files, adaptive `650 ms` background UI polling, stale temp cleanup, Windows Efficiency Mode (`EcoQoS`) & automatic idle working-set RAM trimming |
 | 🪫 **Laptop Power Guard & Daily Telegram Digest** | Zero-dependency Windows **AC/Battery Power Guard** (`power_guard_mode`: Off / Any Battery / Below 50% / Below 30% / Below 20% / Battery Saver) with live Dashboard Hero AC/battery pill & one-click **Run on Battery Today** override; opt-in **Daily Telegram Backup Digest** (`daily_digest_enabled`) summarizing uploaded files, bytes, coverage %, errors, and power state on schedule or via **Send Digest Now** / `Ctrl+K`; sticky **Settings Quick-Jump Section Bar**, 2-column System & Startup tiles, and live grace-delay countdown with **Upload Waiting Now** |
+| 🧳 **Vault Snapshots, Disk Guard & Sources Filter** | Automatic 5-slot rolling config snapshots (`.bak1`–`.bak5`) with one-click **Restore Snapshot** modal & off-thread **Portable Vault Bundle (.zip)** exporter with explicit secret redaction (`redact_config_secrets`); **Staging & OS Drive Low-Disk-Space Guard** (`min_free_disk_mb`, `500 MB` default) protecting temp zip & split staging with live **Free Disk** telemetry and Health Diagnostics checks; plus searchable, filterable (`All`/`Active`/`Paused`/`Pending`/`Missing`) & sortable **Backup Sources** toolbar |
 | 🔧 **8-step wizard + inline settings** | Guided first-time setup plus inline Telegram & Google Drive credential management in Settings |
 
 ---

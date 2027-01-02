@@ -46,8 +46,10 @@ from telegram_backup_v3 import (
     DAILY_DIGEST_DEFAULT_TIME,
     DEFAULT_ECO_ACTIVE_LIMIT_MINUTES,
     DEFAULT_ECO_WAKE_MINUTES,
+    DEFAULT_MIN_FREE_DISK_MB,
     DEFAULT_UPLOAD_DELAY_SECONDS,
     IGNORE_PRESETS,
+    MIN_FREE_DISK_CHOICES,
     POWER_GUARD_CHOICES,
     UPLOAD_DELAY_CHOICES,
     VERSION,
@@ -72,11 +74,13 @@ from telegram_backup_v3 import (
     compute_folder_coverage,
     count_files,
     create_folder_archive,
+    create_recovery_bundle,
     detect_modified_files,
     discover_split_parts,
     estimate_eta,
     evaluate_backup_readiness,
     evaluate_daily_quota,
+    evaluate_disk_space_guard,
     evaluate_eco_cycle_state,
     evaluate_power_guard,
     evaluate_snooze_state,
@@ -98,6 +102,7 @@ from telegram_backup_v3 import (
     filter_pending_files,
     filter_queue_items,
     filter_recent_transfers,
+    filter_watch_folders,
     find_missing_history_keys,
     format_data_quota,
     format_diagnostics_report,
@@ -108,6 +113,7 @@ from telegram_backup_v3 import (
     format_limit,
     format_auto_retry_interval,
     format_max_age_days,
+    format_min_free_disk_mb,
     format_power_guard_mode,
     format_queue_priority,
     format_queue_progress_cell,
@@ -117,11 +123,14 @@ from telegram_backup_v3 import (
     format_upload_delay,
     format_upload_delay_compact,
     generate_backup_audit_report,
+    get_disk_free_mb,
     get_process_memory_mb,
     get_windows_power_status,
     import_config_file,
+    inspect_recovery_bundle,
     is_in_quiet_hours,
     iter_files_scandir,
+    list_config_snapshots,
     load_history_records,
     match_folder_dest_mode,
     matches_ignore_patterns,
@@ -135,6 +144,7 @@ from telegram_backup_v3 import (
     parse_limit,
     parse_auto_retry_minutes,
     parse_max_age_days,
+    parse_min_free_disk_mb,
     parse_power_guard_mode,
     parse_queue_priority,
     parse_rescan_interval,
@@ -143,16 +153,19 @@ from telegram_backup_v3 import (
     parse_upload_delay_seconds,
     preview_backup_scan,
     reassemble_split_parts,
+    redact_config_secrets,
     remove_history_keys,
     resolve_folder_filter,
     resolve_folder_route,
     resolve_folder_thread,
+    rotate_config_snapshot,
     scan_duplicate_files,
     should_auto_retry_failed,
     should_run_auto_rescan,
     should_run_scheduled_scan,
     should_send_daily_digest,
     sort_queue_items,
+    sort_watch_folders,
     split_file_into_chunks,
     summarize_queue_items,
     trim_process_memory,
@@ -2188,7 +2201,7 @@ def test_v518_reliable_exe_swap_and_update_receipt():
 
 
 def test_v519_power_guard_daily_digest_and_grace_flush():
-    assert VERSION == "v5.19"
+    assert VERSION.startswith("v5.")
 
     # 1. Power Guard parser, formatter & Win32 status probe
     assert len(POWER_GUARD_CHOICES) >= 5
@@ -2294,6 +2307,114 @@ def test_v519_power_guard_daily_digest_and_grace_flush():
         stop_ev.set()
 
 
+def test_v520_snapshots_recovery_vault_disk_guard_and_folder_filter():
+    assert VERSION == "v5.20"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg_file = root / ".tgbackup_v3_config.json"
+        hist_file = root / ".tgbackup_v3_history.json"
+        gd_hist_file = root / ".tgbackup_v3_drive_history.json"
+        stats_file = root / ".tgbackup_v4_stats.json"
+
+        # 1. Secret redaction & rolling 5-slot config snapshot rotation
+        cfg_v1 = {"token": "123:SECRET_BOT", "chat_id": "-100999", "drive_credentials": "C:/cred.json", "watch_folders": ["C:/A"], "theme": "dark"}
+        red = redact_config_secrets(cfg_v1)
+        assert red["token"] == "***REDACTED***" and red["chat_id"] == "***REDACTED***"
+        assert red["drive_credentials"] == "***REDACTED***" and cfg_v1["token"] == "123:SECRET_BOT"
+
+        cfg_file.write_text(json.dumps(cfg_v1), encoding="utf-8")
+        bak1 = rotate_config_snapshot(str(cfg_file), max_slots=3)
+        assert bak1 is not None and bak1.endswith(".bak1")
+        cfg_v2 = {**cfg_v1, "watch_folders": ["C:/A", "C:/B"], "theme": "light"}
+        cfg_file.write_text(json.dumps(cfg_v2), encoding="utf-8")
+        rotate_config_snapshot(str(cfg_file), max_slots=3)
+        cfg_v3 = {**cfg_v2, "watch_folders": ["C:/A", "C:/B", "C:/C"]}
+        cfg_file.write_text(json.dumps(cfg_v3), encoding="utf-8")
+
+        snaps = list_config_snapshots(str(cfg_file), max_slots=3)
+        assert len(snaps) == 2
+        assert snaps[0]["slot"] == 1 and snaps[0]["folders_count"] == 2 and snaps[0]["theme"] == "light"
+        assert snaps[1]["slot"] == 2 and snaps[1]["folders_count"] == 1 and snaps[1]["theme"] == "dark"
+
+        # 2. Portable Vault Recovery Bundle (.zip) with redacted default & explicit include_secrets
+        hist_file.write_text(json.dumps(["a::123"]), encoding="utf-8")
+        gd_hist_file.write_text(json.dumps(["a::1::2"]), encoding="utf-8")
+        stats_file.write_text(json.dumps({"today": {"uploaded": 1}}), encoding="utf-8")
+
+        vault_safe = root / "vault_safe.zip"
+        res_safe = create_recovery_bundle(
+            str(vault_safe),
+            config_dict=cfg_v3,
+            history_path=str(hist_file),
+            drive_history_path=str(gd_hist_file),
+            stats_path=str(stats_file),
+            include_secrets=False,
+        )
+        assert res_safe["secrets_included"] is False and "telegram_history.json" in res_safe["files_included"]
+        insp_safe = inspect_recovery_bundle(str(vault_safe))
+        assert insp_safe["folders_count"] == 3 and insp_safe["secrets_included"] is False
+        with zipfile.ZipFile(vault_safe, "r") as zf:
+            packed_cfg = json.loads(zf.read("config.json").decode("utf-8"))
+            assert packed_cfg["token"] == "***REDACTED***"
+
+        vault_priv = root / "vault_priv.zip"
+        create_recovery_bundle(
+            str(vault_priv),
+            config_dict=cfg_v3,
+            history_path=str(hist_file),
+            include_secrets=True,
+        )
+        with zipfile.ZipFile(vault_priv, "r") as zf:
+            priv_cfg = json.loads(zf.read("config.json").decode("utf-8"))
+            assert priv_cfg["token"] == "123:SECRET_BOT"
+
+        # 3. Staging & OS Drive Low-Disk-Space Guard
+        assert DEFAULT_MIN_FREE_DISK_MB == 500
+        assert parse_min_free_disk_mb("Off") == 0
+        assert parse_min_free_disk_mb("500 MB") == 500
+        assert parse_min_free_disk_mb("2 GB") == 2048
+        assert format_min_free_disk_mb(2048) == "2 GB"
+        assert format_min_free_disk_mb(0) == "Off"
+        assert get_disk_free_mb(str(root / "nonexistent_subdir")) > 0.0
+        assert evaluate_disk_space_guard(320.0, 500)["low"] is True
+        assert evaluate_disk_space_guard(1500.0, 500)["low"] is False
+        assert evaluate_disk_space_guard(10.0, 0)["low"] is False
+
+        watch_dir = root / "watched"
+        watch_dir.mkdir()
+        diag_low = evaluate_backup_readiness(
+            watch_folders=[str(watch_dir)],
+            tg_enabled=True,
+            tg_configured=True,
+            running=True,
+            min_free_disk_mb=500,
+            disk_free_mb=120.0,
+        )
+        d_chk = [c for c in diag_low["checks"] if c["id"] == "disk_space"]
+        assert len(d_chk) == 1 and d_chk[0]["status"] == "warn" and d_chk[0]["action"] == "open_settings"
+
+        # 4. Backup Sources search, status filter & sorting
+        f_a = str(root / "Alpha")
+        f_b = str(root / "Beta")
+        f_m = str(root / "MissingDrive")
+        os.makedirs(f_a)
+        os.makedirs(f_b)
+        folders = [f_b, f_m, f_a]
+        paused = {f_b}
+        covs = {f_a: {"pending_files": 9}, f_b: {"pending_files": 1}, f_m: {"pending_files": 0}}
+        counts = {f_a: 25, f_b: 120, f_m: 0}
+
+        assert filter_watch_folders(folders, paused, covs, status_filter="Active") == [f_a]
+        assert filter_watch_folders(folders, paused, covs, status_filter="Paused") == [f_b]
+        assert filter_watch_folders(folders, paused, covs, status_filter="Pending") == [f_b, f_a]
+        assert filter_watch_folders(folders, paused, covs, status_filter="Missing") == [f_m]
+        assert filter_watch_folders(folders, paused, covs, query="alph") == [f_a]
+        assert sort_watch_folders(folders, counts, covs, sort_mode="Pending First") == [f_a, f_b, f_m]
+        assert sort_watch_folders(folders, counts, covs, sort_mode="Most Files") == [f_b, f_a, f_m]
+        assert sort_watch_folders(folders, counts, covs, sort_mode="A–Z") == [f_a, f_b, f_m]
+
+
 if __name__ == "__main__":
     test_bandwidth_and_streaming_progress()
     test_drive_uploader_on_speed_fix_and_adaptive_chunks()
@@ -2319,4 +2440,5 @@ if __name__ == "__main__":
     test_v517_eco_sleep_cycle_and_performance_optimizations()
     test_v518_reliable_exe_swap_and_update_receipt()
     test_v519_power_guard_daily_digest_and_grace_flush()
+    test_v520_snapshots_recovery_vault_disk_guard_and_folder_filter()
     print("core tests passed")

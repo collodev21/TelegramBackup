@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 ---
 
+## [v5.20] — 2027-01-02
+
+### Added
+- **Automatic Rolling Config Snapshots & Portable Vault Recovery Bundle (`rotate_config_snapshot`, `list_config_snapshots`, `redact_config_secrets`, `create_recovery_bundle`, `inspect_recovery_bundle`, `_open_snapshot_restore_modal`, `_export_recovery_bundle_ui`)**: Automatically preserves up to 5 rolling timestamped config snapshots (`.bak1`–`.bak5`) prior to every settings save without touching history files, paired with an off-thread **Portable Vault Bundle (.zip)** exporter (`manifest.json`, `config.json` with secret redaction by default or explicit opt-in private mode, plus history & stats stores) and a 1-click **Restore Snapshot** dialog.
+- **Staging & OS Drive Low-Disk-Space Guard (`DEFAULT_MIN_FREE_DISK_MB`, `MIN_FREE_DISK_CHOICES`, `parse_min_free_disk_mb`, `format_min_free_disk_mb`, `get_disk_free_mb`, `evaluate_disk_space_guard`)**: Monitors free disk space on the staging volume (`Off`, `250 MB`, **`500 MB` default**, `1 GB`, `2 GB`, `5 GB`), aborts temporary folder-zip archives and `>50 MB` split-chunk writes cleanly before filling the OS drive, displays live **FREE DISK** telemetry in Settings, and integrates into Dashboard Hero warnings and System Health Diagnostics (`evaluate_backup_readiness`).
+
+### UI Polish
+- **Searchable, Filterable & Sortable Backup Sources Toolbar (`filter_watch_folders`, `sort_watch_folders`, `_set_folders_status_filter`)**: Added a live framed search input, clickable status pills (`All`, `Active`, `Paused`, `Pending`, `Missing`), and sorting (`Added Order`, `Pending First`, `Most Files`, `A–Z`) inside **Backup Sources** across both Dark and Light themes without rescanning disk.
+- **Settings 5×2 Backup & Vault Action Grid + Restore Snapshot Modal**: Expanded **Settings → Backup & Restore Configuration** with **🧳 Vault Bundle** and **⏪ Restore Snapshot**, plus new `Ctrl+K` Command Palette actions.
+
+### Compatibility
+- 100% backward compatible with all `.tgbackup_v3_*` config/history/token files and `.tgbackup_v4_stats.json`.
+
+---
+
 ## [v5.19] — 2027-01-01
 
 ### Added

@@ -316,7 +316,10 @@ def _exercise_dashboard():
         assert exported["daily_digest_enabled"] is False
         assert exported["daily_digest_time"] == "21:30"
         assert exported["daily_digest_weekdays_only"] is False
+        assert exported["min_free_disk_mb"] == 500
         app._apply_config_dict({"theme": "dark"})  # legacy payload without newer keys
+        assert any(e["title"] == "Export Portable Vault Bundle (.zip)…" for e in app._get_command_palette_entries())
+        assert any(e["title"] == "Restore Rolling Config Snapshot…" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Send Daily Telegram Digest Now" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Cycle On-Battery Power Guard" for e in app._get_command_palette_entries())
         assert any(e["title"] == "Flush Waiting Grace-Delayed Files Now" for e in app._get_command_palette_entries())
@@ -575,6 +578,19 @@ def _exercise_dashboard():
         assert "system" in app._settings_sections and "eco" in app._settings_sections
         app._scroll_settings_to("system")
         app.update_idletasks()
+        # Exercise Backup Sources filter/search toolbar & Rolling Config Snapshot modal
+        app._switch_tab("folders")
+        app.update_idletasks()
+        assert hasattr(app, "_folders_toolbar") and app._folders_toolbar.winfo_exists()
+        app._set_folders_status_filter("Paused")
+        assert app._folders_status_filter.get() == "Paused"
+        app._reset_folders_filters()
+        assert app._folders_status_filter.get() == "All"
+        app._open_snapshot_restore_modal()
+        app.update_idletasks()
+        sn_dlg = getattr(app, "_last_snapshot_dlg", None)
+        assert sn_dlg is not None and sn_dlg.winfo_exists()
+        sn_dlg.destroy()
         app._set_theme("light")
         app.update_idletasks()
         assert app.theme_name.get() == "light"

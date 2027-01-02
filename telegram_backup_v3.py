@@ -1,25 +1,27 @@
 """
-TelegramBackup v5.19
+TelegramBackup v5.20
 ====================
 Auto-backup any folder on your Windows PC to Telegram, Google Drive, or both.
 New files are detected and uploaded automatically without hogging CPU, disk, or RAM.
 
 Author  : 3ala
-Version : 5.19
+Version : 5.20
 License : MIT
 GitHub  : https://github.com/collodev21/TelegramBackup
 
-v5.19 Highlights:
-  - Laptop AC/Battery Power Guard (power_guard_mode):
-    Zero-dependency Windows GetSystemPowerStatus monitor that pauses uploads
-    automatically on battery, below 50%/30%/20% charge, or during Windows Battery
-    Saver, with one-click Run on Battery Today override and live AC/battery pill.
-  - Scheduled Daily Telegram Backup Digest (daily_digest_enabled):
-    Opt-in daily summary sent once per day (or anytime via Send Digest Now /
-    Ctrl+K) with uploaded count, MB sent, queue errors, coverage %, and Eco/Power state.
-  - Sleek UX Upgrades across Dark & Light Themes:
-    Sticky Quick-Jump Section Bar & 2-column System & Startup grid in Settings,
-    plus live Grace-Delay Countdown indicator with 1-click Upload Waiting Now.
+v5.20 Highlights:
+  - Rolling Config Snapshots & Portable Vault Recovery Bundle (.zip):
+    Automatically rotates up to 5 timestamped config snapshots (.bak1-.bak5) on
+    every settings change with one-click Restore Snapshot modal, plus an off-thread
+    Portable Vault Bundle (.zip) exporter with explicit secret redaction control.
+  - Staging & OS Drive Low-Disk-Space Guard (min_free_disk_mb):
+    Monitors free disk space before writing temporary zip archives or large-file
+    split chunks, surfaces low-disk warnings in Health Diagnostics & Dashboard Hero,
+    and shows live free disk telemetry in Settings.
+  - Searchable, Filterable & Sortable Backup Sources Toolbar:
+    Instantly filter watched folders (All / Active / Paused / Pending / Missing),
+    search by path, and sort by Pending First, Most Files, or A-Z across both Dark
+    and Light themes without rescanning disk.
   - 100% backward compatible with existing .tgbackup_v3_* config & history files.
 """
 
@@ -37,6 +39,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -108,7 +111,7 @@ STATS_FILE   = os.path.join(os.path.expanduser("~"), ".tgbackup_v4_stats.json")
 MAX_SIZE     = 50 * 1024 * 1024
 APP_NAME     = "TelegramBackup"
 REG_KEY      = r"Software\Microsoft\Windows\CurrentVersion\Run"
-VERSION      = "v5.19"
+VERSION      = "v5.20"
 AUTHOR       = "Made by 3ala"
 
 CAPTION_PRESETS = {
@@ -994,6 +997,292 @@ def import_config_file(path: str) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Configuration file must contain a JSON object.")
     return data
+
+
+MAX_CONFIG_SNAPSHOTS = 5
+SENSITIVE_CONFIG_KEYS = ("token", "chat_id", "drive_credentials")
+DEFAULT_MIN_FREE_DISK_MB = 500
+MIN_FREE_DISK_CHOICES = [
+    ("Off", 0),
+    ("250 MB", 250),
+    ("500 MB", 500),
+    ("1 GB", 1024),
+    ("2 GB", 2048),
+    ("5 GB", 5120),
+]
+
+
+def redact_config_secrets(config_dict: dict | None) -> dict:
+    """Return a copy of ``config_dict`` with tokens, chat IDs, and credential paths redacted."""
+    copied = json.loads(json.dumps(config_dict or {}))
+    for key in SENSITIVE_CONFIG_KEYS:
+        if copied.get(key):
+            copied[key] = "***REDACTED***"
+    return copied
+
+
+def rotate_config_snapshot(
+    config_path: str = CONFIG_FILE,
+    max_slots: int = MAX_CONFIG_SNAPSHOTS,
+) -> str | None:
+    """Rotate rolling ``.bak1``..``.bakN`` snapshots of an existing config file before overwrite."""
+    if not config_path or not os.path.isfile(config_path):
+        return None
+    slots = max(1, int(max_slots or MAX_CONFIG_SNAPSHOTS))
+    try:
+        if os.path.getsize(config_path) <= 0:
+            return None
+    except OSError:
+        return None
+    base = os.path.abspath(config_path)
+    try:
+        for idx in range(slots - 1, 0, -1):
+            src_bak = f"{base}.bak{idx}"
+            dst_bak = f"{base}.bak{idx + 1}"
+            if os.path.isfile(src_bak):
+                os.replace(src_bak, dst_bak)
+        slot1 = f"{base}.bak1"
+        tmp_snap = f"{slot1}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            shutil.copy2(base, tmp_snap)
+            os.replace(tmp_snap, slot1)
+            return slot1
+        finally:
+            if os.path.exists(tmp_snap):
+                try:
+                    os.unlink(tmp_snap)
+                except OSError:
+                    pass
+    except OSError:
+        return None
+
+
+def list_config_snapshots(
+    config_path: str = CONFIG_FILE,
+    max_slots: int = MAX_CONFIG_SNAPSHOTS,
+) -> list[dict]:
+    """List available rolling config snapshot files ordered newest-first (slot 1..N)."""
+    if not config_path:
+        return []
+    base = os.path.abspath(config_path)
+    slots = max(1, int(max_slots or MAX_CONFIG_SNAPSHOTS))
+    out: list[dict] = []
+    for idx in range(1, slots + 1):
+        bak_path = f"{base}.bak{idx}"
+        if not os.path.isfile(bak_path):
+            continue
+        try:
+            st = os.stat(bak_path)
+            size = int(st.st_size)
+            mtime = float(st.st_mtime)
+        except OSError:
+            continue
+        parsed = load_cfg(bak_path)
+        if not parsed:
+            continue
+        folders = parsed.get("watch_folders") or []
+        out.append({
+            "slot": idx,
+            "path": bak_path,
+            "size": size,
+            "mtime": mtime,
+            "modified_at": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+            "folders_count": len(folders) if isinstance(folders, list) else 0,
+            "theme": str(parsed.get("theme", "dark")),
+        })
+    return out
+
+
+def create_recovery_bundle(
+    dest_zip: str,
+    config_dict: dict | None = None,
+    config_path: str = CONFIG_FILE,
+    history_path: str = HISTORY_FILE,
+    drive_history_path: str | None = None,
+    stats_path: str = STATS_FILE,
+    include_secrets: bool = False,
+) -> dict:
+    """Atomically pack portable config, history, stats, and manifest into a recovery ``.zip`` vault."""
+    out_abs = os.path.abspath(dest_zip)
+    parent = os.path.dirname(out_abs)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_zip = f"{out_abs}.tmp.{os.getpid()}.{threading.get_ident()}"
+
+    raw_cfg = dict(config_dict) if isinstance(config_dict, dict) else load_cfg(config_path)
+    cfg_payload = json.loads(json.dumps(raw_cfg)) if include_secrets else redact_config_secrets(raw_cfg)
+    included: list[str] = ["manifest.json", "config.json"]
+
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("config.json", json.dumps(cfg_payload, indent=2))
+            for arc_name, src_path in (
+                ("telegram_history.json", history_path),
+                ("drive_history.json", drive_history_path or ""),
+                ("stats.json", stats_path),
+            ):
+                if src_path and os.path.isfile(src_path):
+                    zf.write(src_path, arcname=arc_name)
+                    included.append(arc_name)
+            manifest = {
+                "app": APP_NAME,
+                "version": VERSION,
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "machine_id": get_machine_id(),
+                "secrets_included": bool(include_secrets),
+                "files": list(included),
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2))
+        os.replace(tmp_zip, out_abs)
+        return {
+            "zip_path": out_abs,
+            "zip_bytes": os.path.getsize(out_abs),
+            "files_included": included,
+            "secrets_included": bool(include_secrets),
+        }
+    finally:
+        if os.path.exists(tmp_zip):
+            try:
+                os.unlink(tmp_zip)
+            except OSError:
+                pass
+
+
+def inspect_recovery_bundle(zip_path: str) -> dict:
+    """Read manifest and sanitized summary metadata from a recovery vault ``.zip``."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+        if "manifest.json" not in names or "config.json" not in names:
+            raise ValueError("Invalid TelegramBackup recovery bundle (missing manifest or config).")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        cfg = json.loads(zf.read("config.json").decode("utf-8"))
+        return {
+            "manifest": manifest,
+            "folders_count": len(cfg.get("watch_folders") or []),
+            "files": sorted(names),
+            "secrets_included": bool(manifest.get("secrets_included", False)),
+        }
+
+
+def parse_min_free_disk_mb(value, default: int = DEFAULT_MIN_FREE_DISK_MB) -> int:
+    """Parse a minimum free staging disk guard label or megabyte integer (0 = Off)."""
+    if isinstance(value, bool):
+        return DEFAULT_MIN_FREE_DISK_MB if value else 0
+    if isinstance(value, (int, float)):
+        return max(0, int(round(value)))
+    text = str(value or "").strip().lower()
+    if not text:
+        return max(0, int(default))
+    if text in {"off", "none", "disabled", "0", "0 mb", "0 gb"}:
+        return 0
+    for label, mb in MIN_FREE_DISK_CHOICES:
+        if text == label.lower():
+            return mb
+    try:
+        if text.endswith("gb"):
+            return max(0, int(round(float(text[:-2].strip()) * 1024)))
+        if text.endswith("mb"):
+            return max(0, int(round(float(text[:-2].strip()))))
+        return max(0, int(round(float(text))))
+    except (TypeError, ValueError):
+        return max(0, int(default))
+
+
+def format_min_free_disk_mb(mb: int | str | None) -> str:
+    """Format a minimum free disk guard megabyte threshold for dropdown display."""
+    val = parse_min_free_disk_mb(mb, default=0)
+    if val <= 0:
+        return "Off"
+    for label, preset in MIN_FREE_DISK_CHOICES:
+        if preset == val:
+            return label
+    if val % 1024 == 0:
+        return f"{val // 1024} GB"
+    return f"{val} MB"
+
+
+def get_disk_free_mb(path: str | None = None) -> float:
+    """Return free disk space in MB for ``path`` (climbing to nearest existing ancestor)."""
+    probe = os.path.abspath(str(path or tempfile.gettempdir()))
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    try:
+        usage = shutil.disk_usage(probe or os.path.expanduser("~"))
+        return round(usage.free / (1024 * 1024), 1)
+    except OSError:
+        return 0.0
+
+
+def evaluate_disk_space_guard(free_mb: float | None, threshold_mb: int) -> dict:
+    """Evaluate whether staging drive free space is below the safety threshold."""
+    thresh = max(0, int(threshold_mb or 0))
+    cur = 0.0 if free_mb is None else max(0.0, float(free_mb))
+    low = bool(thresh > 0 and free_mb is not None and cur < float(thresh))
+    free_lbl = f"{cur / 1024:.1f} GB" if cur >= 1024.0 else f"{cur:.0f} MB"
+    return {
+        "enabled": thresh > 0,
+        "threshold_mb": thresh,
+        "free_mb": round(cur, 1),
+        "free_label": free_lbl,
+        "low": low,
+    }
+
+
+def filter_watch_folders(
+    folders: list[str],
+    paused_set: set[str] | list[str] | None = None,
+    coverage_map: dict | None = None,
+    query: str = "",
+    status_filter: str = "All",
+    exists_fn=None,
+) -> list[str]:
+    """Filter watched folder paths by query substring and Active/Paused/Pending/Missing status."""
+    q = str(query or "").strip().lower()
+    st = str(status_filter or "All").strip()
+    paused = set(paused_set or ())
+    covs = coverage_map or {}
+    check_exists = exists_fn or os.path.isdir
+    out: list[str] = []
+    for folder in (folders or ()):
+        if q and q not in str(folder).lower() and q not in os.path.basename(str(folder)).lower():
+            continue
+        is_paused = folder in paused
+        exists = bool(check_exists(folder))
+        cov = covs.get(folder) or {}
+        pend = int(cov.get("pending_files", 0) or 0)
+        if st == "Active" and (is_paused or not exists):
+            continue
+        elif st == "Paused" and not is_paused:
+            continue
+        elif st == "Pending" and pend <= 0:
+            continue
+        elif st == "Missing" and exists:
+            continue
+        out.append(folder)
+    return out
+
+
+def sort_watch_folders(
+    folders: list[str],
+    counts_map: dict | None = None,
+    coverage_map: dict | None = None,
+    sort_mode: str = "Added Order",
+) -> list[str]:
+    """Return watched folders ordered by Added Order, Pending First, Most Files, or A–Z."""
+    mode = str(sort_mode or "Added Order").strip()
+    items = list(folders or ())
+    counts = counts_map or {}
+    covs = coverage_map or {}
+    if mode == "Pending First":
+        items.sort(key=lambda f: (-int((covs.get(f) or {}).get("pending_files", 0) or 0), f.lower()))
+    elif mode == "Most Files":
+        items.sort(key=lambda f: (-int(counts.get(f, 0) or 0), f.lower()))
+    elif mode == "A–Z":
+        items.sort(key=lambda f: (os.path.basename(f).lower() or f.lower(), f.lower()))
+    return items
 
 
 def estimate_eta(remaining_bytes: float, speed_bps: float) -> str:
@@ -2491,6 +2780,8 @@ def evaluate_backup_readiness(
     power_guard_mode: str = "off",
     power_status: dict | None = None,
     power_overridden_date: str | None = None,
+    min_free_disk_mb: int = 0,
+    disk_free_mb: float | None = None,
 ) -> dict:
     """Evaluate overall backup readiness and produce actionable diagnostic checks."""
     folders = list(watch_folders or [])
@@ -2772,6 +3063,26 @@ def evaluate_backup_readiness(
                 "title": "AC / Battery Power Guard",
                 "status": "ok",
                 "detail": f"{format_power_guard_mode(p_info['mode'])} active — currently on {src_txt}.",
+                "action": "",
+            })
+
+    # 8. Staging & OS Drive Free Disk Space (optional check when threshold > 0)
+    d_info = evaluate_disk_space_guard(disk_free_mb, min_free_disk_mb)
+    if d_info["enabled"]:
+        if d_info["low"]:
+            checks.append({
+                "id": "disk_space",
+                "title": "Staging Disk Space Guard",
+                "status": "warn",
+                "detail": f"Only {d_info['free_label']} free on staging drive (below {format_min_free_disk_mb(d_info['threshold_mb'])} guard) — archive/split staging paused.",
+                "action": "open_settings",
+            })
+        else:
+            checks.append({
+                "id": "disk_space",
+                "title": "Staging Disk Space Guard",
+                "status": "ok",
+                "detail": f"{d_info['free_label']} free on staging drive (guard: {format_min_free_disk_mb(d_info['threshold_mb'])}).",
                 "action": "",
             })
 
@@ -4377,7 +4688,8 @@ class Uploader(threading.Thread):
                  split_large_files: bool = False, split_chunk_mb: int = 45,
                  split_staging_dir: str | None = None,
                  thread_id: int | str | None = None,
-                 folder_threads: dict | None = None):
+                 folder_threads: dict | None = None,
+                 min_free_disk_mb: int = 0):
         super().__init__(daemon=True)
         self.token, self.chat_id = token, chat_id
         self.on_log = cbs["log"]
@@ -4396,6 +4708,7 @@ class Uploader(threading.Thread):
         self.split_staging_dir = split_staging_dir or os.path.join(tempfile.gettempdir(), "TelegramBackup_Splits")
         self.thread_id = parse_telegram_thread_id(thread_id)
         self.folder_threads = dict(folder_threads) if isinstance(folder_threads, dict) else {}
+        self.min_free_disk_mb = parse_min_free_disk_mb(min_free_disk_mb, default=0)
         self.q = PriorityPathQueue(mode=priority_mode)
         self.history = HistoryStore(history_path, debounce_seconds=45.0)
         self.uploaded = self.history._items  # backward-compatible attribute
@@ -4619,6 +4932,20 @@ class Uploader(threading.Thread):
                 msg_thread_id = resolve_folder_thread(path, self.folder_threads, self.thread_id)
 
                 if needs_split:
+                    if self.min_free_disk_mb > 0:
+                        d_guard = evaluate_disk_space_guard(
+                            get_disk_free_mb(self.split_staging_dir),
+                            self.min_free_disk_mb,
+                        )
+                        if d_guard["low"]:
+                            msg_disk = (
+                                f"Low staging disk space ({d_guard['free_label']} free < "
+                                f"{format_min_free_disk_mb(self.min_free_disk_mb)})"
+                            )
+                            self.on_log(f"💾  Skipped split for {os.path.basename(path)} — {msg_disk}", "warn")
+                            self._emit_item(path, "Telegram", "Error", 0.0, 0, msg_disk)
+                            self.on_skip("error")
+                            continue
                     self._emit_item(path, "Telegram", "Uploading", 0.0, 0, f"Splitting into {self.split_chunk_mb} MB parts…")
                     self.on_stat(f"Splitting {os.path.basename(path)}…")
                     parts = []
@@ -5410,6 +5737,10 @@ class App(tk.Tk):
         self.v_daily_digest_weekdays = tk.BooleanVar(value=bool(cfg.get("daily_digest_weekdays_only", False)))
         self._last_power_status = get_windows_power_status()
         self.v_power_pill = tk.StringVar(value=self._format_power_pill_text(self._last_power_status, init_power_guard))
+        init_min_disk = parse_min_free_disk_mb(cfg.get("min_free_disk_mb", DEFAULT_MIN_FREE_DISK_MB))
+        self.v_min_free_disk_label = tk.StringVar(value=format_min_free_disk_mb(init_min_disk))
+        init_free_mb = get_disk_free_mb(tempfile.gettempdir())
+        self.v_free_disk_status = tk.StringVar(value=evaluate_disk_space_guard(init_free_mb, init_min_disk)["free_label"])
         init_ram = get_process_memory_mb()
         self.v_ram_status = tk.StringVar(value=(f"{init_ram:.0f} MB" if init_ram > 0 else "Low-RAM Mode"))
         self.v_stability_enabled = tk.BooleanVar(value=cfg.get("stability_enabled", True))
@@ -5601,6 +5932,11 @@ class App(tk.Tk):
         self._last_shortcuts_dlg = None
         self._last_reassemble_dlg = None
         self._last_folder_rules_dlg = None
+        self._last_snapshot_dlg = None
+        self._folders_search = tk.StringVar()
+        self._folders_status_filter = tk.StringVar(value="All")
+        self._folders_sort_mode = tk.StringVar(value="Added Order")
+        self._folders_search_trace_id = None
         self._caption_template_trace_id = None
         self.ui_events = queue.Queue()
         self.log_lock = threading.Lock()
@@ -5903,8 +6239,22 @@ class App(tk.Tk):
             btn_txt = "⚡ Sync Now"
             btn_cmd = self._trigger_eco_sync_now
         else:
+            min_disk_mb = parse_min_free_disk_mb(self.v_min_free_disk_label.get())
+            d_guard = (
+                evaluate_disk_space_guard(get_disk_free_mb(self._archive_staging_dir), min_disk_mb)
+                if min_disk_mb > 0
+                else {"low": False}
+            )
             grace_waiting = self._collect_grace_waiting() if self.running else []
-            if grace_waiting:
+            if d_guard.get("low"):
+                msg = (
+                    f"💾  Low staging disk space ({d_guard['free_label']} free < "
+                    f"{format_min_free_disk_mb(min_disk_mb)} guard) — archive/split staging paused"
+                )
+                accent_c = C["warn"]
+                btn_txt = "Settings →"
+                btn_cmd = lambda: self._switch_tab("settings")
+            elif grace_waiting:
                 soonest_p, soonest_s = grace_waiting[0]
                 msg = (
                     f"⏳  {len(grace_waiting)} file(s) in rename/edit grace delay "
@@ -7631,7 +7981,7 @@ class App(tk.Tk):
 
     def _tab_folders(self, outer):
         C = self.C
-        outer.grid_rowconfigure(1, weight=1)
+        outer.grid_rowconfigure(2, weight=1)
         hdr = self._page_header(outer, "Backup Sources", "Manage watched folders, routing, ignore rules, and live coverage", row=0)
         btn_bar = tk.Frame(hdr, bg=C["bg"])
         btn_bar.grid(row=0, column=1, rowspan=2, sticky="e")
@@ -7675,10 +8025,82 @@ class App(tk.Tk):
                 bg=C["accent2"], fg="white", hover=C["accent2_hover"], padx=12, pady=7, font=("Segoe UI", 9, "bold"),
             ).pack(side="left")
 
+        # Sleek Search, Filter Pills & Sort Toolbar
+        fbar = tk.Frame(outer, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
+        fbar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        self._folders_toolbar = fbar
+        s_box, _f_entry = self._make_search_box(fbar, self._folders_search, width=22)
+        s_box.pack(side="left", padx=(8, 8), pady=6)
+        self._folders_filter_btns = {}
+        for f_st in ("All", "Active", "Paused", "Pending", "Missing"):
+            act = self._folders_status_filter.get() == f_st
+            fb = self._big_btn(
+                fbar,
+                f_st,
+                lambda st=f_st: self._set_folders_status_filter(st),
+                bg=C["accent"] if act else C["tag"],
+                fg=C["btn_fg_dark"] if act else C["text"],
+                hover=C["accent_hover"] if act else C["hover"],
+                padx=8,
+                pady=3,
+                font=("Segoe UI", 8, "bold" if act else "normal"),
+            )
+            fb.pack(side="left", padx=(0, 4), pady=6)
+            self._folders_filter_btns[f_st] = fb
+        sort_menu = tk.OptionMenu(
+            fbar,
+            self._folders_sort_mode,
+            "Added Order",
+            "Pending First",
+            "Most Files",
+            "A–Z",
+            command=lambda _v: self._repopulate_folders_list(),
+        )
+        self._style_option_menu(sort_menu)
+        sort_menu.pack(side="right", padx=(4, 8), pady=5)
+        tk.Label(fbar, text="Sort:", font=("Segoe UI", 8, "bold"), bg=C["card2"], fg=C["sub"]).pack(side="right")
+
         sf = ScrollableFrame(outer, bg=C["bg"])
-        sf.grid(row=1, column=0, sticky="nsew")
+        sf.grid(row=2, column=0, sticky="nsew")
         self._folders_container = sf.inner
+        if self._folders_search_trace_id:
+            try:
+                self._folders_search.trace_remove("write", self._folders_search_trace_id)
+            except tk.TclError:
+                pass
+        self._folders_search_trace_id = self._folders_search.trace_add("write", lambda *_: self._repopulate_folders_list())
         self._render_folder_dash(self._folders_container)
+
+    def _set_folders_status_filter(self, status_pill: str):
+        self._folders_status_filter.set(status_pill)
+        C = self.C
+        for pill, btn in getattr(self, "_folders_filter_btns", {}).items():
+            try:
+                if not btn.winfo_exists():
+                    continue
+                act = pill == status_pill
+                bg = C["accent"] if act else C["tag"]
+                fg = C["btn_fg_dark"] if act else C["text"]
+                btn.configure(bg=bg, fg=fg, font=("Segoe UI", 8, "bold" if act else "normal"))
+                btn._base_bg = bg
+                btn._hover_bg = C["accent_hover"] if act else C["hover"]
+            except tk.TclError:
+                pass
+        self._repopulate_folders_list()
+
+    def _reset_folders_filters(self):
+        self._folders_search.set("")
+        self._set_folders_status_filter("All")
+
+    def _repopulate_folders_list(self):
+        cont = getattr(self, "_folders_container", None)
+        if cont is None:
+            return
+        try:
+            if cont.winfo_exists():
+                self._render_folder_dash(cont)
+        except tk.TclError:
+            pass
 
     def _render_folder_dash(self, frame):
         C = self.C
@@ -7689,19 +8111,42 @@ class App(tk.Tk):
             empty.grid(row=0, column=0, sticky="ew", pady=8)
             tk.Label(empty, text="No folders added yet. Click 'Add Folder' to start watching.", font=("Segoe UI", 11), bg=C["card"], fg=C["sub"], pady=32).pack()
             return
+
+        visible_folders = filter_watch_folders(
+            self.watch_folders,
+            paused_set=self.paused_folders,
+            coverage_map=self.folder_coverage,
+            query=self._folders_search.get(),
+            status_filter=self._folders_status_filter.get(),
+        )
+        visible_folders = sort_watch_folders(
+            visible_folders,
+            counts_map=self.folder_counts,
+            coverage_map=self.folder_coverage,
+            sort_mode=self._folders_sort_mode.get(),
+        )
+
         sum_card = tk.Frame(frame, bg=C["card2"], highlightbackground=C["border"], highlightthickness=1)
         sum_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         sum_card.grid_columnconfigure(0, weight=1)
         sum_left = tk.Frame(sum_card, bg=C["card2"])
         sum_left.grid(row=0, column=0, sticky="w", padx=14, pady=8)
-        tk.Label(sum_left, text=f"{self.v_folders_n.get()}  •  {self.v_files_n.get()}", font=("Segoe UI", 10, "bold"), bg=C["card2"], fg=C["text"]).pack(side="left")
+        showing_note = f"Showing {len(visible_folders)}/{len(self.watch_folders)}" if len(visible_folders) != len(self.watch_folders) else self.v_folders_n.get()
+        tk.Label(sum_left, text=f"{showing_note}  •  {self.v_files_n.get()}", font=("Segoe UI", 10, "bold"), bg=C["card2"], fg=C["text"]).pack(side="left")
         tk.Label(sum_left, textvariable=self.v_coverage_n, font=("Segoe UI", 9, "bold"), bg=C["card2"], fg=C["accent"]).pack(side="left", padx=(12, 0))
         self._big_btn(
             sum_card, "Inspect All Pending", self._open_pending_explorer,
             bg=C["tag"], fg=C["accent"], padx=10, pady=4, font=("Segoe UI", 8, "bold"),
         ).grid(row=0, column=1, sticky="e", padx=12, pady=6)
 
-        for i, folder in enumerate(self.watch_folders, start=1):
+        if not visible_folders:
+            nomatch = tk.Frame(frame, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+            nomatch.grid(row=1, column=0, sticky="ew", pady=8)
+            tk.Label(nomatch, text="No watched folders match the active search or status filter.", font=("Segoe UI", 10), bg=C["card"], fg=C["sub"], pady=18).pack()
+            self._big_btn(nomatch, "Reset Filters", self._reset_folders_filters, bg=C["tag"], fg=C["accent"], padx=12, pady=5, font=("Segoe UI", 8, "bold")).pack(pady=(0, 18))
+            return
+
+        for i, folder in enumerate(visible_folders, start=1):
             is_paused = folder in self.paused_folders
             exists = os.path.isdir(folder)
             accent_c = C["warn"] if is_paused else (C["done"] if exists else C["err"])
@@ -7815,7 +8260,7 @@ class App(tk.Tk):
             ).pack(side="left", padx=4, pady=5)
             self._big_btn(
                 actions, "✕",
-                lambda x=i - 1: self._rm_folder_dash(x),
+                lambda f=folder: self._rm_folder_dash(self.watch_folders.index(f)) if f in self.watch_folders else None,
                 bg=C["tag"], fg=C["err"], padx=10, pady=5, font=("Segoe UI", 8, "bold"),
             ).pack(side="right", padx=(4, 6), pady=5)
             self._big_btn(
@@ -9443,6 +9888,8 @@ class App(tk.Tk):
         eco_hdr = tk.Frame(eco_card, bg=C["card"])
         eco_hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(10, 4))
         tk.Label(eco_hdr, text="POWER, ECO SLEEP-CYCLE & BATTERY GUARD", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["accent"]).pack(side="left")
+        tk.Label(eco_hdr, textvariable=self.v_free_disk_status, font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["text"], padx=7, pady=1).pack(side="right", padx=(6, 0))
+        tk.Label(eco_hdr, text="FREE DISK:", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right", padx=(10, 4))
         tk.Label(eco_hdr, textvariable=self.v_power_pill, font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["accent2"], padx=7, pady=1).pack(side="right", padx=(6, 0))
         tk.Label(eco_hdr, text="POWER:", font=("Segoe UI", 8, "bold"), bg=C["card"], fg=C["sub"]).pack(side="right", padx=(10, 4))
         tk.Label(eco_hdr, textvariable=self.v_ram_status, font=("Consolas", 8, "bold"), bg=C["tag"], fg=C["done"], padx=7, pady=1).pack(side="right")
@@ -9494,7 +9941,15 @@ class App(tk.Tk):
         )
         self._style_option_menu(pwr_menu)
         pwr_menu.pack(side="left", padx=(8, 10))
-        tk.Label(eco_r2, text="Automatically pauses uploads on battery power (instant resume on AC)", font=("Segoe UI", 8), bg=C["card"], fg=C["sub"]).pack(side="left")
+        tk.Label(eco_r2, text="Min free staging disk:", font=("Segoe UI", 9, "bold"), bg=C["card"], fg=C["text"]).pack(side="left", padx=(14, 0))
+        disk_menu = tk.OptionMenu(
+            eco_r2,
+            self.v_min_free_disk_label,
+            *[lbl for lbl, _ in MIN_FREE_DISK_CHOICES],
+            command=lambda _v: self._apply_s(),
+        )
+        self._style_option_menu(disk_menu)
+        disk_menu.pack(side="left", padx=(8, 0))
 
         eco_r3 = tk.Frame(eco_card, bg=C["card"])
         eco_r3.grid(row=5, column=0, sticky="ew", padx=14, pady=(0, 12))
@@ -9590,10 +10045,12 @@ class App(tk.Tk):
         ).pack(anchor="w", padx=14, pady=(0, 10))
         cio_btns = tk.Frame(cio, bg=C["card"])
         cio_btns.pack(fill="x", padx=14, pady=(0, 14))
-        cio_btns.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="cio")
+        cio_btns.grid_columnconfigure((0, 1, 2, 3, 4), weight=1, uniform="cio")
         cio_specs = [
             ("📤  Export Config", self._export_config_ui, C["tag"], C["text"], C["hover"]),
             ("📥  Import Config", self._import_config_ui, C["accent2"], "white", C["accent2_hover"]),
+            ("🧳  Vault Bundle", self._export_recovery_bundle_ui, C["tag"], C["done"], C["hover"]),
+            ("⏪  Restore Snapshot", self._open_snapshot_restore_modal, C["tag"], C["accent"], C["hover"]),
             ("🔍  History Inspector", self._open_history_inspector, C["tag"], C["accent"], C["hover"]),
             ("🔄  Modified Files", self._open_modified_detector, C["tag"], C["warn"], C["hover"]),
             ("🧬  Find Duplicates", self._open_duplicate_finder, C["tag"], C["accent2"], C["hover"]),
@@ -9602,14 +10059,14 @@ class App(tk.Tk):
             ("🧹  Reset History", self._reset_upload_history_ui, C["tag"], C["warn"], C["hover"]),
         ]
         for b_i, (b_txt, b_cmd, b_bg, b_fg, b_hov) in enumerate(cio_specs):
-            br_i, bc_i = divmod(b_i, 4)
+            br_i, bc_i = divmod(b_i, 5)
             self._big_btn(
-                cio_btns, b_txt, b_cmd, bg=b_bg, fg=b_fg, hover=b_hov, padx=8, pady=7, font=("Segoe UI", 8, "bold"),
+                cio_btns, b_txt, b_cmd, bg=b_bg, fg=b_fg, hover=b_hov, padx=6, pady=7, font=("Segoe UI", 8, "bold"),
             ).grid(
                 row=br_i,
                 column=bc_i,
                 sticky="ew",
-                padx=(0 if bc_i == 0 else 4, 0 if bc_i == 3 else 4),
+                padx=(0 if bc_i == 0 else 4, 0 if bc_i == 4 else 4),
                 pady=(0 if br_i == 0 else 6, 0),
             )
 
@@ -9878,6 +10335,10 @@ class App(tk.Tk):
         for w_h in getattr(self, "_watchers", []):
             w_h.upload_delay = float(delay_s)
         apply_windows_eco_mode(bool(self.v_eco_power_throttle.get()))
+        min_disk = parse_min_free_disk_mb(self.v_min_free_disk_label.get())
+        if self.uploader is not None:
+            self.uploader.min_free_disk_mb = min_disk
+        self.v_free_disk_status.set(evaluate_disk_space_guard(get_disk_free_mb(self._archive_staging_dir), min_disk)["free_label"])
         self._refresh_ram_status()
         self._save()
         self._check_quiet_hours_now()
@@ -9886,6 +10347,193 @@ class App(tk.Tk):
         self._refresh_dashboard_quota_meter()
         self._log("⚙️  Settings saved.", "sub")
         self._show_toast("Settings saved", "done")
+
+    def _export_recovery_bundle_ui(self):
+        out_path = filedialog.asksaveasfilename(
+            title="Export Portable Vault Recovery Bundle (.zip)",
+            defaultextension=".zip",
+            initialfile=f"telegrambackup_vault_{date.today().isoformat()}.zip",
+            filetypes=[("ZIP archives", "*.zip"), ("All files", "*.*")],
+        )
+        if not out_path:
+            return
+        ans = messagebox.askyesnocancel(
+            "Protect Secrets in Vault Bundle?",
+            "Redact sensitive bot token, chat ID, and Google credentials path inside config.json?\n\n"
+            "• YES (Recommended): Safe to store in cloud or troubleshoot without leaking secrets.\n"
+            "• NO: Include private token & credentials for full self-migration to your own PC.",
+        )
+        if ans is None:
+            return
+        include_secrets = not bool(ans)
+        cfg_snap = self._collect_config_dict()
+        self.stats.flush()
+        if self.uploader and hasattr(self.uploader, "history"):
+            self.uploader.history.flush(force=True)
+        if self.drive_uploader and hasattr(self.drive_uploader, "_flush_history"):
+            try:
+                self.drive_uploader._flush_history(force=True)
+            except Exception:
+                pass
+        try:
+            from drive_backup import DRIVE_HISTORY_FILE
+            gd_hist_path = DRIVE_HISTORY_FILE
+        except Exception:
+            gd_hist_path = None
+        self._show_toast("Creating Portable Vault Bundle…", "info")
+
+        def _worker():
+            try:
+                res = create_recovery_bundle(
+                    out_path,
+                    config_dict=cfg_snap,
+                    history_path=HISTORY_FILE,
+                    drive_history_path=gd_hist_path,
+                    stats_path=STATS_FILE,
+                    include_secrets=include_secrets,
+                )
+            except Exception as exc:
+                self._post_ui(lambda e=str(exc): (self._log(f"❌  Vault bundle export failed: {e}", "err"), messagebox.showerror("Export failed", e)))
+                return
+
+            def _done():
+                sec_note = "private secrets included" if res["secrets_included"] else "secrets redacted"
+                self._log(
+                    f"🧳  Exported Portable Vault Bundle: {os.path.basename(res['zip_path'])} "
+                    f"({format_bytes(res['zip_bytes'])}, {len(res['files_included'])} files, {sec_note}).",
+                    "done",
+                )
+                self._show_toast(f"Vault bundle exported ({format_bytes(res['zip_bytes'])})", "done")
+
+            self._post_ui(_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_snapshot_restore_modal(self):
+        """Open a modal listing rolling .bak1-.bak5 config snapshots for safe 1-click rollback."""
+        prev = getattr(self, "_last_snapshot_dlg", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except tk.TclError:
+                pass
+        C = self.C
+        dlg = tk.Toplevel(self)
+        dlg.title("Restore Rolling Configuration Snapshot")
+        dlg.geometry("680x440")
+        dlg.minsize(540, 340)
+        dlg.configure(bg=C["bg"])
+        dlg.transient(self)
+
+        tk.Frame(dlg, bg=C["accent"], height=3).pack(fill="x")
+        hdr = tk.Frame(dlg, bg=C["bg"])
+        hdr.pack(fill="x", padx=20, pady=(14, 8))
+        tk.Label(hdr, text="⏪  Rolling Configuration Snapshots", font=("Segoe UI", 15, "bold"), bg=C["bg"], fg=C["text"]).pack(anchor="w")
+        tk.Label(
+            hdr,
+            text="Automatic snapshots saved prior to settings changes (.bak1 newest → .bak5 oldest). Upload history is never touched.",
+            font=("Segoe UI", 9),
+            bg=C["bg"],
+            fg=C["sub"],
+        ).pack(anchor="w", pady=(2, 0))
+
+        tf = tk.Frame(dlg, bg=C["card"], highlightbackground=C["border"], highlightthickness=1)
+        tf.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        tf.grid_rowconfigure(0, weight=1)
+        tf.grid_columnconfigure(0, weight=1)
+        cols = ("slot", "saved", "folders", "theme", "size")
+        tree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse")
+        for col, title, w in [
+            ("slot", "Slot", 72),
+            ("saved", "Saved Timestamp", 175),
+            ("folders", "Folders", 88),
+            ("theme", "Theme", 86),
+            ("size", "Size", 90),
+        ]:
+            tree.heading(col, text=title)
+            tree.column(col, width=w, anchor="w" if col == "saved" else "center")
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=sb.set)
+        tree.tag_configure("odd", background=C["odd_row"])
+        tree.tag_configure("even", background=C["bg"])
+
+        snap_state = {"rows": [], "by_iid": {}}
+
+        def _populate():
+            tree.delete(*tree.get_children())
+            snaps = list_config_snapshots(CONFIG_FILE)
+            snap_state["rows"] = snaps
+            snap_state["by_iid"] = {}
+            if not snaps:
+                status_lbl.configure(text="No rolling snapshots yet — snapshots are created automatically whenever you save settings.", fg=C["sub"])
+                restore_btn.configure(state="disabled")
+                return
+            for idx, item in enumerate(snaps):
+                iid = str(item["slot"])
+                snap_state["by_iid"][iid] = item
+                tree.insert(
+                    "",
+                    "end",
+                    iid=iid,
+                    values=(f".bak{item['slot']}", item["modified_at"], item["folders_count"], item["theme"], format_bytes(item["size"])),
+                    tags=("odd" if idx % 2 else "even",),
+                )
+            first_iid = str(snaps[0]["slot"])
+            tree.selection_set(first_iid)
+            restore_btn.configure(state="normal")
+            status_lbl.configure(text=f"Found {len(snaps)} rolling snapshot(s). Select one to restore.", fg=C["done"])
+
+        def _restore_sel():
+            sel = tree.selection()
+            if not sel or sel[0] not in snap_state["by_iid"]:
+                return
+            rec = snap_state["by_iid"][sel[0]]
+            if not messagebox.askyesno(
+                "Restore Configuration Snapshot",
+                f"Restore settings from .bak{rec['slot']} ({rec['modified_at']}, {rec['folders_count']} folders)?\n\n"
+                "Your current settings will be rotated into .bak1 first before restoring.",
+                parent=dlg,
+            ):
+                return
+            try:
+                data = import_config_file(rec["path"])
+                self._apply_config_dict(data)
+                self._save()
+                self._apply_theme()
+                self._rebuild()
+                self._update_fc_async()
+                if self.running:
+                    self._restart_backup()
+                dlg.destroy()
+                self._log(f"⏪  Restored configuration snapshot .bak{rec['slot']} ({rec['modified_at']}).", "done")
+                self._show_toast(f"Restored config snapshot .bak{rec['slot']}", "done")
+            except Exception as exc:
+                messagebox.showerror("Restore failed", str(exc), parent=dlg)
+
+        status_lbl = tk.Label(dlg, text="", font=("Segoe UI", 9), bg=C["bg"], fg=C["sub"], anchor="w")
+        status_lbl.pack(fill="x", padx=20, pady=(0, 8))
+
+        foot = tk.Frame(dlg, bg=C["bg"])
+        foot.pack(fill="x", padx=20, pady=(0, 16))
+        restore_btn = self._big_btn(
+            foot, "⏪  Restore Selected", _restore_sel,
+            bg=C["accent"], fg=C["btn_fg_dark"], hover=C["accent_hover"], padx=16, pady=8, font=("Segoe UI", 9, "bold"),
+        )
+        restore_btn.pack(side="left")
+        self._big_btn(foot, "🔄  Refresh", _populate, bg=C["tag"], fg=C["text"], padx=12, pady=8, font=("Segoe UI", 9)).pack(side="left", padx=(8, 0))
+        self._big_btn(foot, "Close", dlg.destroy, bg=C["tag"], fg=C["text"], padx=14, pady=8, font=("Segoe UI", 9)).pack(side="right")
+
+        dlg._snap_tree = tree
+        dlg._snap_state = snap_state
+        dlg._snap_populate = _populate
+        dlg._snap_restore = _restore_sel
+        self._last_snapshot_dlg = dlg
+        tree.bind("<Double-1>", lambda _e: _restore_sel())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        _populate()
 
     def _export_config_ui(self):
         path = filedialog.asksaveasfilename(
@@ -10056,6 +10704,10 @@ class App(tk.Tk):
             self.v_daily_digest_time.set(str(cfg["daily_digest_time"] or DAILY_DIGEST_DEFAULT_TIME))
         if "daily_digest_weekdays_only" in cfg:
             self.v_daily_digest_weekdays.set(bool(cfg["daily_digest_weekdays_only"]))
+        if "min_free_disk_mb" in cfg:
+            md_mb = parse_min_free_disk_mb(cfg["min_free_disk_mb"])
+            self.v_min_free_disk_label.set(format_min_free_disk_mb(md_mb))
+            self.v_free_disk_status.set(evaluate_disk_space_guard(get_disk_free_mb(self._archive_staging_dir), md_mb)["free_label"])
 
     # ── In-App GitHub Auto-Updater ────────────────────────────────────────────
 
@@ -12292,6 +12944,8 @@ class App(tk.Tk):
                     power_guard_mode=parse_power_guard_mode(self.v_power_guard_label.get()),
                     power_status=self._last_power_status,
                     power_overridden_date=self._power_override_date,
+                    min_free_disk_mb=parse_min_free_disk_mb(self.v_min_free_disk_label.get()),
+                    disk_free_mb=get_disk_free_mb(self._archive_staging_dir),
                 )
                 if not stop_ev.is_set():
                     self._post_ui(_render_report, report)
@@ -13323,6 +13977,8 @@ class App(tk.Tk):
             {"title": "Keyboard Shortcuts & Quick Guide", "category": "Appearance", "keywords": "help shortcuts keys f1 guide", "shortcut": "F1", "cmd": self._open_shortcuts_modal},
             {"title": "Export Statistics CSV…", "category": "Data", "keywords": "csv report stats", "shortcut": "", "cmd": self._export_stats_csv_ui},
             {"title": "Export Configuration JSON…", "category": "Data", "keywords": "backup settings json", "shortcut": "", "cmd": self._export_config_ui},
+            {"title": "Export Portable Vault Bundle (.zip)…", "category": "Data", "keywords": "vault recovery zip bundle migrate redact backup", "shortcut": "", "cmd": self._export_recovery_bundle_ui},
+            {"title": "Restore Rolling Config Snapshot…", "category": "Data", "keywords": "rollback restore snapshot bak1 bak5 undo config", "shortcut": "", "cmd": self._open_snapshot_restore_modal},
             {"title": "Check for Updates (GitHub)", "category": "System", "keywords": "update upgrade release github version", "shortcut": "", "cmd": self._open_update_modal},
         ]
 
@@ -13749,6 +14405,7 @@ class App(tk.Tk):
                 split_staging_dir=self._split_staging_dir,
                 thread_id=parse_telegram_thread_id(self.v_telegram_thread_id.get()),
                 folder_threads=dict(self.folder_threads),
+                min_free_disk_mb=parse_min_free_disk_mb(self.v_min_free_disk_label.get()),
             )
             self.uploader.MAX_RETRIES = safe_int(self.v_retry_count.get(), 5, 1)
             self.uploader.DELAY = safe_float(self.v_retry_delay.get(), 1.5, 0.0)
@@ -14208,6 +14865,17 @@ class App(tk.Tk):
                 return
         elif self.v_eco_mode.get() and self._eco_state == "sleeping":
             self._wake_eco_cycle("zip_upload", run_scan=False, silent_empty=True)
+        min_disk = parse_min_free_disk_mb(self.v_min_free_disk_label.get())
+        d_guard = evaluate_disk_space_guard(get_disk_free_mb(self._archive_staging_dir), min_disk)
+        if d_guard["low"]:
+            msg_disk = (
+                f"Only {d_guard['free_label']} free on staging drive (below {format_min_free_disk_mb(min_disk)} safety guard). "
+                "Free up space or lower the limit in Settings before zipping folders."
+            )
+            self._log(f"💾  Folder archive blocked: {msg_disk}", "warn")
+            self._show_toast("Low staging disk space — archive skipped", "warn")
+            messagebox.showwarning("Low disk space", msg_disk)
+            return
         file_filter = self._build_file_filter()
         folder_ignores = dict(self.folder_ignore_patterns)
         recursive = self.v_sub.get()
@@ -15032,11 +15700,13 @@ class App(tk.Tk):
             "daily_digest_enabled": bool(self.v_daily_digest_enabled.get()),
             "daily_digest_time": self.v_daily_digest_time.get().strip() or DAILY_DIGEST_DEFAULT_TIME,
             "daily_digest_weekdays_only": bool(self.v_daily_digest_weekdays.get()),
+            "min_free_disk_mb": parse_min_free_disk_mb(self.v_min_free_disk_label.get()),
             "auto_check_updates": bool(self.v_auto_check_updates.get()),
             "skipped_update_version": str(self._skipped_update_version or ""),
         }
 
     def _save(self):
+        rotate_config_snapshot(CONFIG_FILE)
         save_cfg(self._collect_config_dict())
 
 
